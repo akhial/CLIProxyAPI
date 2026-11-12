@@ -1876,6 +1876,12 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	}
 	opts.Metadata[cliproxyexecutor.SessionAffinityProviderMetadataKey] = provider
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
+	// The Fable target outranks an established binding: a session bound to a credential
+	// it keeps this request off is rebound. "never" (globally or for this model) keeps
+	// every binding as configured.
+	if !s.rebindNeverForModel(model) {
+		ctx, auths = withoutFableExcluded(ctx, s.fallback, provider, model, auths)
+	}
 
 	isKeepalive := isAntigravityPromptCacheKeepalive(provider, auths, opts)
 	if isKeepalive {
