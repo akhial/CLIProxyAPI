@@ -66,7 +66,7 @@ func rankWeights(boost *weeklyResetBoost, auths ...*Auth) map[string]int64 {
 	for _, auth := range auths {
 		weights[auth.ID] = authWeight(auth)
 	}
-	boost.rankAuthWeights(weights, auths)
+	boost.rankAuthWeights(weights, auths, "")
 	return weights
 }
 
@@ -569,6 +569,31 @@ func TestWeightedRoundRobinSelectorPick_IgnoresWeeklyResetWithoutBoost(t *testin
 	if counts["a"] != 10 || counts["b"] != 10 {
 		t.Fatalf("plain weighted picks = %#v, want a:b=10:10", counts)
 	}
+}
+
+// ReserveCandidates (the SDK entry for hosts that admit the pick themselves) ranks an
+// unbound pick like Pick does; a bound pick keeps the binding.
+func TestWeeklyResetWeightedRoundRobinSelectorReserveCandidates(t *testing.T) {
+	t.Parallel()
+
+	boost, clock := newWeeklyResetTestBoost()
+	selector := &WeightedRoundRobinSelector{resetBoost: boost}
+	auths := []*Auth{
+		weeklyResetTestAuth("a", "claude", "1", claudeExemptQuota(clock.Now().Add(10*time.Hour), clock.Now())),
+		weeklyResetTestAuth("b", "claude", "1", claudeExemptQuota(clock.Now().Add(40*time.Hour), clock.Now())),
+	}
+	for index := 0; index < 10; index++ {
+		picked, finish := selector.ReserveCandidates("claude:model", auths, "")
+		if picked != "a" || finish == nil {
+			t.Fatalf("unbound pick #%d = %q, want a", index, picked)
+		}
+		finish(true)
+	}
+	picked, finish := selector.ReserveCandidates("claude:model", auths, "b")
+	if picked != "b" || finish == nil {
+		t.Fatalf("bound pick = %q, want b", picked)
+	}
+	finish(true)
 }
 
 func TestSchedulerPick_WeeklyResetRanking(t *testing.T) {
