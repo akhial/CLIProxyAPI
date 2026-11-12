@@ -134,7 +134,7 @@ func (s *WeightedRoundRobinSelector) reserveForRequest(ctx context.Context, prov
 	}
 	priority := inferredWeightedPoolPriority(available)
 	key := provider + ":" + canonicalModelLookupKey(weightedSelectorStateModel(ctx, model))
-	picked, pending := s.reserveWeeklyResetScoped(key, priority, transportClass, available, authID)
+	picked, pending := s.reserveWeeklyResetScoped(ctx, model, key, priority, transportClass, available, authID)
 	if picked == nil {
 		return nil, nil, &Error{Code: "auth_unavailable", Message: "no auth available with positive weight"}
 	}
@@ -924,8 +924,10 @@ func (s *weightedPoolState) boundCredits(totalWeight int64) {
 // ReserveCandidates selects from the caller's authorized, available, same-priority
 // credentials. A host can defer charging the selected key until atomic admission.
 // Call finish exactly once with the outcome of admission.
+// An unbound pick gets the weekly-reset ranking like every other weighted pick; the
+// route stands in for the model, which only the Fable target reads.
 func (s *WeightedRoundRobinSelector) ReserveCandidates(route string, candidates []*Auth, boundID string) (string, func(bool)) {
-	picked, reservation := s.reserveScoped(route, inferredWeightedPoolPriority(candidates), "", candidates, boundID)
+	picked, reservation := s.reserveWeeklyResetScoped(context.Background(), route, route, inferredWeightedPoolPriority(candidates), "", candidates, boundID)
 	if picked == nil {
 		return "", nil
 	}
