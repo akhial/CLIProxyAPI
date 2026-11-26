@@ -1280,8 +1280,11 @@ func isAuthBlockedForModelWithOptions(ctx context.Context, auth *Auth, model str
 	if hasUnauthorizedAuthFailure(auth) {
 		return true, blockReasonOther, time.Time{}
 	}
-	if !ignoreTokenExpiry {
+	if !ignoreTokenExpiry && !antigravityAllowsExpiredOnDemandRefresh(auth, now) {
 		if exp, ok := auth.AccessTokenExpirationTimeForRequest(ctx, clientHeaders...); ok && !exp.IsZero() && !exp.After(now) {
+			if !auth.NextRefreshAfter.IsZero() && auth.NextRefreshAfter.After(now) && antigravityAllowsExpiredOnDemandRefresh(auth, auth.NextRefreshAfter) {
+				return true, blockReasonOther, auth.NextRefreshAfter
+			}
 			return true, blockReasonOther, time.Time{}
 		}
 	}
@@ -1599,8 +1602,10 @@ func isAuthBlockedByQuotaOrAuthForModelForRequest(ctx context.Context, auth *Aut
 	if hasUnauthorizedAuthFailure(auth) {
 		return true
 	}
-	if exp, ok := auth.AccessTokenExpirationTimeForRequest(ctx, clientHeaders...); ok && !exp.IsZero() && !exp.After(now) {
-		return true
+	if !antigravityAllowsExpiredOnDemandRefresh(auth, now) {
+		if exp, ok := auth.AccessTokenExpirationTimeForRequest(ctx, clientHeaders...); ok && !exp.IsZero() && !exp.After(now) {
+			return true
+		}
 	}
 	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && (auth.Quota.NextRecoverAt.IsZero() || auth.Quota.NextRecoverAt.After(now)) {
 		return true
