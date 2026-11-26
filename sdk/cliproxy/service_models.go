@@ -153,6 +153,13 @@ func (s *Service) registerModelsForAuthWithConfigAndCacheOutcome(ctx context.Con
 				s.asyncProbeAntigravityCapabilities(ctx, a, provider)
 				return true, nil
 			}
+			// In lazy refresh mode a cold-start expired credential without persisted
+			// hints skips background probing. Register the static Gemini Antigravity
+			// fallback catalog so incoming ACP requests can route to the executor,
+			// refresh on demand, and trigger live discovery.
+			if cfg != nil && cfg.Antigravity.RefreshMode == "lazy" && !a.HasValidAccessToken(antigravityNowFunc()) && antigravityAuthCanRefreshOnDemand(a) {
+				models = antigravityGeminiStaticModels(registry.GetAntigravityModels())
+			}
 		} else {
 			models = registry.GetAntigravityModels()
 		}
