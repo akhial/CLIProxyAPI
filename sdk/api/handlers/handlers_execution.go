@@ -138,6 +138,11 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 		execOptions.homeLocalExecutor = grant
 		return h.executeWithPluginExecutor(ctx, entryProtocol, responseProtocol, grant.Model, originalRequestedModel, rawJSON, alt, grant.Plugin, execOptions)
 	}
+	providers, errMsg = filterAntigravityACPProviders(providers, normalizedModel, req, opts)
+	if errMsg != nil {
+		lifecycle.completeError(ctx, errMsg)
+		return nil, nil, errMsg
+	}
 	ctx = coreauth.WithFreshRequestContinuitySession(enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata))
 	resp, err := h.AuthManager.Execute(ctx, providers, req, opts)
 	if err != nil {
@@ -230,6 +235,11 @@ func (h *BaseAPIHandler) executeCountWithAuthManager(ctx context.Context, handle
 		grant.request, grant.options, grant.lifecycle = req, opts, lifecycle
 		execOptions.homeLocalExecutor = grant
 		return h.countWithPluginExecutor(ctx, handlerType, grant.Model, originalRequestedModel, rawJSON, alt, grant.Plugin, execOptions)
+	}
+	providers, errMsg = filterAntigravityACPProviders(providers, normalizedModel, req, opts)
+	if errMsg != nil {
+		lifecycle.completeError(ctx, errMsg)
+		return nil, nil, errMsg
 	}
 	ctx = enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata)
 	resp, err := h.AuthManager.ExecuteCount(ctx, providers, req, opts)

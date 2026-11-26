@@ -606,6 +606,14 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		execOptions.homeLocalExecutor = grant
 		return h.streamWithPluginExecutor(ctx, entryProtocol, responseProtocol, grant.Model, originalRequestedModel, rawJSON, alt, grant.Plugin, execOptions)
 	}
+	providers, errMsg = filterAntigravityACPProviders(providers, normalizedModel, req, opts)
+	if errMsg != nil {
+		lifecycle.completeError(ctx, errMsg)
+		errChan := make(chan *interfaces.ErrorMessage, 1)
+		errChan <- errMsg
+		close(errChan)
+		return nil, nil, errChan
+	}
 	ctx = coreauth.WithRequestContinuitySession(enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata))
 	notifyExecutionPoolTarget(ctx, ExecutionPoolTarget{
 		Ctx:       stdctx.WithoutCancel(ctx),
