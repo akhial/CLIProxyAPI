@@ -1060,8 +1060,10 @@ func isCredentialBlocked(auth *Auth, supportedModelCount int, now time.Time) boo
 	if hasUnauthorizedAuthFailure(auth) {
 		return true
 	}
-	if exp, ok := auth.AccessTokenExpirationTime(); ok && !exp.IsZero() && !exp.After(now) {
-		return true
+	if !antigravityAllowsExpiredOnDemandRefresh(auth, now) {
+		if exp, ok := auth.AccessTokenExpirationTime(); ok && !exp.IsZero() && !exp.After(now) {
+			return true
+		}
 	}
 	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
 		return true
@@ -1446,6 +1448,14 @@ func (m *modelScheduler) demoteExpiredTokensLocked(now time.Time) bool {
 			continue
 		}
 		exp, ok := entry.auth.AccessTokenExpirationTime()
+		if antigravityAllowsExpiredOnDemandRefresh(entry.auth, now) {
+			// Lazy mode keeps an expired Antigravity token selectable; only a
+			// future expiry needs a rescan (in case lazy mode is switched off).
+			if exp.After(now) {
+				m.trackTokenExpiry(exp)
+			}
+			continue
+		}
 		if ok && !exp.IsZero() && !exp.After(now) {
 			blocked, reason, next := isAuthBlockedForModel(entry.auth, m.modelKey, now)
 			if blocked {
