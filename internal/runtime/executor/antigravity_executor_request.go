@@ -39,6 +39,11 @@ type antigravityRequestOptions struct {
 	nativeSafetyCategories bool
 	crossAccountFailover   bool
 	isNativeContinuation   bool
+	// executorOptions lets the builder recognize official Antigravity ACP requests
+	// (headers, source format, caller scope); acpUserAgent is the agy CLI
+	// User-Agent chosen for a recognized ACP request.
+	executorOptions cliproxyexecutor.Options
+	acpUserAgent    string
 }
 
 func withAntigravityRequestOptions(ctx context.Context, opts cliproxyexecutor.Options, req cliproxyexecutor.Request) context.Context {
@@ -62,6 +67,7 @@ func withAntigravityRequestOptions(ctx context.Context, opts cliproxyexecutor.Op
 		nativeSafetyCategories: opts.SourceFormat == sdktranslator.FormatAntigravity && opts.AntigravityNativeSafetyEnums,
 		crossAccountFailover:   isAntigravityCrossAccountFailover(opts, req),
 		isNativeContinuation:   isNativeContinuation,
+		executorOptions:        opts,
 	})
 }
 
@@ -123,6 +129,17 @@ type antigravityPreparedRequest struct {
 	cooldownRejected   bool
 }
 
+// RejectVerifyInference short-circuits Manager.VerifyInference before credential
+// preparation (token refresh / project discovery) because Antigravity only serves
+// official Antigravity ACP Gemini requests, not synthetic OpenAI verification probes.
+func (e *AntigravityExecutor) RejectVerifyInference(*cliproxyauth.Auth) error {
+	return &cliproxyauth.Error{
+		Code:       "unsupported_operation",
+		Message:    "antigravity accepts only official Antigravity ACP Gemini requests",
+		HTTPStatus: http.StatusBadRequest,
+	}
+}
+
 func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, baseModel string, stream, countTokens bool) (antigravityPreparedRequest, error) {
 	source := opts.OriginalRequest
 	if len(source) == 0 {
@@ -130,6 +147,9 @@ func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, aut
 	}
 	from, to := opts.SourceFormat, sdktranslator.FormatAntigravity
 	prepared := antigravityPreparedRequest{auth: auth}
+	if errACP := helps.ValidateAntigravityACPRequest(baseModel, req, opts); errACP != nil {
+		return prepared, errACP
+	}
 	if errDenied := cachedAntigravityAICodeBareDenial(auth); errDenied != nil {
 		return prepared, errDenied
 	}
@@ -290,6 +310,10 @@ type antigravityBuiltRequest struct {
 	fallbackStagedExperience    string
 	fallbackDefaultExperience   string
 	fallbackSuppressPaidCredits bool
+
+	// acpUserAgent keeps a recognized ACP request's agy CLI User-Agent on its
+	// fallback and continuation legs.
+	acpUserAgent string
 }
 
 // stagedExperienceForV1InternalDoc returns the experience to stage onto
@@ -393,7 +417,11 @@ func (e *AntigravityExecutor) buildAntigravityUpstreamHTTPRequest(
 	// shared connection pool by discarding every established TCP + TLS session.
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+token)
-	httpReq.Header.Set("User-Agent", resolveUserAgent(auth, e.cfg))
+	userAgent := resolveUserAgent(auth, e.cfg)
+	if reqOpts.acpUserAgent != "" && antigravityConfiguredUserAgent(auth) == "" {
+		userAgent = reqOpts.acpUserAgent
+	}
+	httpReq.Header.Set("User-Agent", userAgent)
 	if host := resolveHost(base); host != "" {
 		httpReq.Host = host
 	}
@@ -548,6 +576,7 @@ func (e *AntigravityExecutor) buildFallbackV1InternalRequest(ctx context.Context
 		path = antigravityStreamPath
 	}
 	reqOpts := antigravityRequestOptionsFromContext(ctx)
+	reqOpts.acpUserAgent = built.acpUserAgent
 	ccpaBase := resolveAntigravityCCPAFallbackBaseURL(auth, built.fallbackBaseURL)
 	httpReq, errReq := e.buildAntigravityUpstreamHTTPRequest(
 		ctx,
@@ -601,6 +630,7 @@ func (e *AntigravityExecutor) buildContinuationV1InternalRequest(
 		return nil, nil, nil, errCont
 	}
 	reqOpts := antigravityRequestOptionsFromContext(ctx)
+	reqOpts.acpUserAgent = built.acpUserAgent
 	ccpaBase := resolveAntigravityCCPAFallbackBaseURL(auth, built.fallbackBaseURL)
 	path := antigravityGeneratePath
 	if built.fallbackStream {
@@ -732,7 +762,14 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	// rather than overwritten by freshly generated defaults.
 	helps.CanonicalizeAntigravitySessionIDDoc(doc)
 	helps.CanonicalizeAntigravityLabelsDoc(doc)
-	isAgent := geminiToAntigravityDocForAuthWithFailover(doc, selection, projectID, auth, reqOpts.preserveSafetySettings, reqOpts.crossAccountFailover, e.cfg != nil && e.cfg.Antigravity.StrictHubEnvelope, derivedSessionIDs...)
+	acpMeta, errACP := helps.ApplyAntigravityACPRequestDoc(doc, reqOpts.executorOptions, auth, projectID, modelName, selection.Enum)
+	if errACP != nil {
+		return out, errACP
+	}
+	if acpMeta.Matched {
+		reqOpts.acpUserAgent = acpMeta.UserAgent
+	}
+	isAgent := geminiToAntigravityDocForAuthWithACP(doc, selection, projectID, auth, reqOpts.preserveSafetySettings, reqOpts.crossAccountFailover, e.cfg != nil && e.cfg.Antigravity.StrictHubEnvelope, acpMeta, derivedSessionIDs...)
 	if useAICode {
 		if !reqOpts.preserveSafetySettings {
 			_ = doc.Delete("request.safety_settings")
@@ -790,7 +827,13 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 				helps.CapAntigravityMaxOutputTokensDoc(doc, modelInfo.MaxCompletionTokens, isClaudeModel)
 			}
 		}
-		if antigravityRequestNeedsSchemaSanitizationDoc(doc) {
+		acpToolsNormalized, errACPTools := helps.NormalizeAntigravityACPTools(doc, acpMeta.Matched)
+		if errACPTools != nil {
+			return out, errACPTools
+		}
+		if acpToolsNormalized {
+			sanitizeAntigravityGenerationSchemasDoc(doc)
+		} else if antigravityRequestNeedsSchemaSanitizationDoc(doc) {
 			sanitizeAntigravityRequestSchemasForModelDoc(doc, useAntigravitySchema, isClaudeModel)
 		}
 		if isAntigravityPublicCompaction(ctx) {
@@ -808,7 +851,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 					_ = doc.Set("request.toolConfig.functionCallingConfig.mode", "VALIDATED")
 				}
 			}
-		} else if selection.MaxOutputTokens == 0 {
+		} else if selection.MaxOutputTokens == 0 && !acpMeta.Matched {
 			stripAntigravityMaxOutputTokensDoc(doc)
 		}
 	}
@@ -931,6 +974,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 			canonicalReqPayload:       v1InternalWirePayload,
 			fallbackStagedExperience:  resolvedV1Exp,
 			fallbackDefaultExperience: defaultExp,
+			acpUserAgent:              reqOpts.acpUserAgent,
 		}, nil
 	}
 
@@ -1000,6 +1044,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		fallbackStagedExperience:    stagedAICode.StagedExperience,
 		fallbackDefaultExperience:   defaultExp,
 		fallbackSuppressPaidCredits: !v1alphaAllowedPaidCredits,
+		acpUserAgent:                reqOpts.acpUserAgent,
 	}, nil
 }
 
@@ -2021,6 +2066,10 @@ func geminiToAntigravityDocForAuthWithOptions(doc *ojson.Doc, selection cliproxy
 }
 
 func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliproxyauth.AntigravityModelSelection, projectID string, auth *cliproxyauth.Auth, preserveSafetySettings, crossAccountFailover, strict bool, derivedSessionIDs ...string) bool {
+	return geminiToAntigravityDocForAuthWithACP(doc, selection, projectID, auth, preserveSafetySettings, crossAccountFailover, strict, helps.AntigravityACPRequestMeta{}, derivedSessionIDs...)
+}
+
+func geminiToAntigravityDocForAuthWithACP(doc *ojson.Doc, selection cliproxyauth.AntigravityModelSelection, projectID string, auth *cliproxyauth.Auth, preserveSafetySettings, crossAccountFailover, strict bool, acpMeta helps.AntigravityACPRequestMeta, derivedSessionIDs ...string) bool {
 	if doc == nil {
 		return false
 	}
@@ -2145,7 +2194,9 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
 	default:
 		incomingCascadeID := strings.TrimSpace(doc.Get("request.labels.cascade_id").String())
 		var sessionID string
-		if authID != "" {
+		if acpMeta.Matched && acpMeta.SessionID != "" {
+			sessionID = acpMeta.SessionID
+		} else if authID != "" {
 			if derivedSessionID != "" || incomingSessionID != "" {
 				sessionID = scopeIncomingAntigravitySessionID(authID, incomingSessionID, derivedSessionID)
 			} else if incomingCascadeID != "" {
@@ -2184,10 +2235,14 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
 		}
 		_ = doc.Set("request.sessionId", sessionID)
 		if isAntigravityAgentRequestType(reqType) {
-			helps.ApplyAntigravityAgentEnvelopeWithOptions(doc, auth, sessionID, modelName, selection.Enum, crossAccountFailover, strict)
-			if authID != "" {
-				if effectiveCascade := strings.TrimSpace(doc.Get("request.labels.cascade_id").String()); effectiveCascade != "" {
-					_ = doc.Set("request.sessionId", helps.HashAntigravitySessionID([]byte(effectiveCascade)))
+			// Recognized ACP requests already carry the official agy envelope
+			// (labels, requestId, sessionId) from ApplyAntigravityACPRequestDoc.
+			if !acpMeta.Matched {
+				helps.ApplyAntigravityAgentEnvelopeWithOptions(doc, auth, sessionID, modelName, selection.Enum, crossAccountFailover, strict)
+				if authID != "" {
+					if effectiveCascade := strings.TrimSpace(doc.Get("request.labels.cascade_id").String()); effectiveCascade != "" {
+						_ = doc.Set("request.sessionId", helps.HashAntigravitySessionID([]byte(effectiveCascade)))
+					}
 				}
 			}
 		} else if crossAccountFailover {
