@@ -1224,8 +1224,11 @@ func isAuthBlockedForModelWithOptions(ctx context.Context, auth *Auth, model str
 	if hasUnauthorizedAuthFailure(auth) {
 		return true, blockReasonOther, time.Time{}
 	}
-	if !ignoreTokenExpiry {
+	if !ignoreTokenExpiry && !antigravityAllowsExpiredOnDemandRefresh(auth, now) {
 		if exp, ok := auth.AccessTokenExpirationTimeForRequest(ctx, clientHeaders...); ok && !exp.IsZero() && !exp.After(now) {
+			if !auth.NextRefreshAfter.IsZero() && auth.NextRefreshAfter.After(now) && antigravityAllowsExpiredOnDemandRefresh(auth, auth.NextRefreshAfter) {
+				return true, blockReasonOther, auth.NextRefreshAfter
+			}
 			return true, blockReasonOther, time.Time{}
 		}
 	}
@@ -1588,8 +1591,10 @@ func SessionBindingForRequest(ctx context.Context, auth *Auth, model string, now
 	if codexRefreshMissingAccessForRequest(ctx, auth, clientHeaders...) || hasUnauthorizedAuthFailure(auth) {
 		return SessionAllowRebind
 	}
-	if expiry, ok := auth.AccessTokenExpirationTimeForRequest(ctx, clientHeaders...); ok && !expiry.After(now) && !expiry.IsZero() {
-		return SessionAllowRebind
+	if !antigravityAllowsExpiredOnDemandRefresh(auth, now) {
+		if expiry, ok := auth.AccessTokenExpirationTimeForRequest(ctx, clientHeaders...); ok && !expiry.After(now) && !expiry.IsZero() {
+			return SessionAllowRebind
+		}
 	}
 	blocked, _, _ := isAuthBlockedForModelForRequest(ctx, auth, model, now, clientHeaders...)
 	globalBlock := auth.Unavailable && (auth.NextRetryAfter.IsZero() || auth.NextRetryAfter.After(now)) && !isAggregatedModelStatesUnavailable(auth, now)

@@ -842,6 +842,9 @@ func antigravityNeedsAccessTokenRefresh(auth *cliproxyauth.Auth, cfgs ...*config
 	if auth == nil || auth.AuthKind() == cliproxyauth.AuthKindAPIKey {
 		return false
 	}
+	if rejected := auth.RejectedAccessToken; rejected != "" && rejected == cliproxyauth.AntigravityAccessToken(auth) {
+		return true
+	}
 	return !antigravityRequestPolicy(cfgs).AntigravityRequestTokenReady(auth, antigravityNow())
 }
 
