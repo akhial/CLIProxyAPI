@@ -2905,11 +2905,23 @@ func (s *Service) antigravityModelsForHintsWithConfig(auth *coreauth.Auth, hints
 	return models
 }
 
+// antigravityGeminiStaticModels keeps only the static Gemini models: the fork
+// serves Antigravity to official ACP Gemini requests alone.
+func antigravityGeminiStaticModels(models []*ModelInfo) []*ModelInfo {
+	filtered := make([]*ModelInfo, 0, len(models))
+	for _, model := range models {
+		if model != nil && strings.HasPrefix(strings.ToLower(strings.TrimSpace(model.ID)), "gemini-") {
+			filtered = append(filtered, model)
+		}
+	}
+	return filtered
+}
+
 func (s *Service) antigravityModelsAndCandidatesForHintsWithConfig(auth *coreauth.Auth, hints antigravityModelCapabilityHints, cfg *config.Config) ([]*ModelInfo, []*ModelInfo) {
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	staticModels := registry.GetAntigravityModels()
+	staticModels := antigravityGeminiStaticModels(registry.GetAntigravityModels())
 	mode := helps.AntigravityAuthMode(auth)
 	var aliases []config.OAuthModelAlias
 	if channel := coreauth.OAuthModelAliasChannel("antigravity", auth.AuthKind()); channel != "" {
