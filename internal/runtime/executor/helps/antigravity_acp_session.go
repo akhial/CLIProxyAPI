@@ -22,6 +22,7 @@ import (
 )
 
 const (
+	acpTrajectorySource   = "CORTEX_TRAJECTORY_SOURCE_CLI"
 	acpConversationHeader = "X-ACP-Conversation-ID"
 	acpRootHeader         = "X-ACP-Root-Conversation-ID"
 	acpStepHeader         = "X-ACP-Step"
@@ -426,6 +427,7 @@ func ApplyAntigravityACPRequestDoc(doc *ojson.Doc, opts executor.Options, accoun
 					_ = doc.Set("requestId", "checkpoint/"+uuid.NewString())
 				}
 				_ = doc.Delete("request.labels")
+				normalizeACPTitleRequest(doc)
 				return AntigravityACPRequestMeta{
 					Matched:   true,
 					IsTitle:   true,
@@ -499,6 +501,11 @@ func ApplyAntigravityACPRequestDoc(doc *ojson.Doc, opts executor.Options, accoun
 			effectiveEnum = staticAntigravityACPModelEnums[lowerModel]
 		}
 		setIfEmpty("request.labels.model_enum", effectiveEnum)
+		setIfEmpty("request.labels.trajectory_source", acpTrajectorySource)
+		// Native agy names the previous run once the user sends a follow-up.
+		if prompts := acpUserPromptCount(doc.Get("request.contents")); prompts > 1 {
+			setIfEmpty("request.labels.last_execution_id", deterministicACPUUID("execution", identity+"\x00"+strconv.Itoa(prompts-1)))
+		}
 	}
 
 	if strings.TrimSpace(doc.Get("requestId").String()) == "" {
@@ -521,6 +528,40 @@ func ApplyAntigravityACPRequestDoc(doc *ojson.Doc, opts executor.Options, accoun
 		SessionID: sessionID,
 		UserAgent: resolveACPUserAgent(doc, opts, caller),
 	}, nil
+}
+
+// acpUserPromptCount counts user prompts: user contents without function responses.
+func acpUserPromptCount(contents ojson.Result) int {
+	count := 0
+	for _, content := range contents.Array() {
+		if content.Get("role").String() != "user" {
+			continue
+		}
+		prompt := true
+		for _, part := range content.Get("parts").Array() {
+			if part.Get("functionResponse").Exists() {
+				prompt = false
+				break
+			}
+		}
+		if prompt {
+			count++
+		}
+	}
+	return count
+}
+
+// normalizeACPTitleRequest aligns an API-key title request with native agy's
+// checkpoint call: user-role contents and low thinking.
+func normalizeACPTitleRequest(doc *ojson.Doc) {
+	for i, content := range doc.Get("request.contents").Array() {
+		if !content.Get("role").Exists() {
+			_ = doc.Set("request.contents."+strconv.Itoa(i)+".role", "user")
+		}
+	}
+	_ = doc.Delete("request.generation_config.thinking_config")
+	_ = doc.Delete("request.generationConfig.thinking_config")
+	_ = doc.SetRaw("request.generationConfig.thinkingConfig", `{"includeThoughts":true,"thinkingLevel":"LOW"}`)
 }
 
 func acpCallerKey(meta map[string]any) string {

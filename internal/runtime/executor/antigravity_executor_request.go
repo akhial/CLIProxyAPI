@@ -79,6 +79,12 @@ func antigravityRequestOptionsFromContext(ctx context.Context) antigravityReques
 	return v
 }
 
+// isAntigravityOrderedRequestType reports whether a request type is serialized
+// in the native agent key order: agent turns and ACP checkpoint (title) calls.
+func isAntigravityOrderedRequestType(reqType string) bool {
+	return isAntigravityAgentRequestType(reqType) || strings.TrimSpace(reqType) == "checkpoint"
+}
+
 func isAntigravityAgentRequestType(reqType string) bool {
 	switch strings.TrimSpace(reqType) {
 	case "agent", "custom_agent":
@@ -560,7 +566,7 @@ func (e *AntigravityExecutor) buildFallbackV1InternalRequest(ctx context.Context
 	fbIsAgent := built.fallbackIsAgent
 	if fbIsAgent {
 		requestType := fbDoc.Get("requestType")
-		fbIsAgent = !requestType.Exists() || isAntigravityAgentRequestType(requestType.String())
+		fbIsAgent = !requestType.Exists() || isAntigravityOrderedRequestType(requestType.String())
 	}
 	fbWireDoc := helps.FrameAntigravityV1InternalDocForContext(ctx, fbDoc, fbStagedCredits)
 	if built.fallbackSuppressPaidCredits {
@@ -770,6 +776,8 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		reqOpts.acpUserAgent = acpMeta.UserAgent
 	}
 	isAgent := geminiToAntigravityDocForAuthWithACP(doc, selection, projectID, auth, reqOpts.preserveSafetySettings, reqOpts.crossAccountFailover, e.cfg != nil && e.cfg.Antigravity.StrictHubEnvelope, acpMeta, derivedSessionIDs...)
+	// Native agy serializes its checkpoint (title) requests in the agent key order.
+	isAgent = isAgent || acpMeta.IsTitle
 	if useAICode {
 		if !reqOpts.preserveSafetySettings {
 			_ = doc.Delete("request.safety_settings")
@@ -815,10 +823,24 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	// Continuation leg 2+ requests intentionally omit generationConfig, tools,
 	// contents, and systemInstruction; avoid re-synthesizing them.
 	if !isContinuationReq {
-		// A matched variant limits output using the same catalog as its ID and enum.
-		if selection.MaxOutputTokens > 0 {
+		switch {
+		case acpMeta.IsTitle:
+			// Native agy title (checkpoint) requests carry no output limit.
+			stripAntigravityMaxOutputTokensDoc(doc)
+		case acpMeta.Matched && !isClaudeModel && selection.MaxOutputTokens > 0:
+			// Native agy turns always request the model's catalog output limit,
+			// whatever API-key mode asked for.
+			helps.CanonicalizeAntigravityGenerationConfigDoc(doc)
+			_ = doc.Delete("request.generationConfig.max_output_tokens")
+			_ = doc.Set("request.generationConfig.maxOutputTokens", selection.MaxOutputTokens)
+		case selection.MaxOutputTokens > 0:
+			// A matched variant limits output using the same catalog as its ID and enum.
 			helps.CapAntigravityMaxOutputTokensDoc(doc, selection.MaxOutputTokens, isClaudeModel)
-		} else if maxOut, ok := antigravityRequestedMaxOutputTokensDoc(doc); ok {
+		default:
+			maxOut, ok := antigravityRequestedMaxOutputTokensDoc(doc)
+			if !ok {
+				break
+			}
 			modelInfo := registry.LookupModelInfo(modelName, "antigravity")
 			if modelInfo == nil && lowerModel != modelName {
 				modelInfo = registry.LookupModelInfo(lowerModel, "antigravity")
@@ -948,7 +970,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		// A filtered requestType is not reinserted. If a rule explicitly selected
 		// another request type, keep that protocol's serialization unchanged.
 		requestType := doc.Get("requestType")
-		isAgent = !requestType.Exists() || isAntigravityAgentRequestType(requestType.String())
+		isAgent = !requestType.Exists() || isAntigravityOrderedRequestType(requestType.String())
 	}
 
 	if !useAICode {

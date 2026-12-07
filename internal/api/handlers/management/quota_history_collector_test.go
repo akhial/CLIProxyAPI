@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1065,7 +1066,7 @@ func TestQuotaHistoryCollector_AntigravityJitteredPollInterval(t *testing.T) {
 	}
 }
 
-func TestAntigravityQuotaHistoryTransportDisablesHTTP2AndALPN(t *testing.T) {
+func TestAntigravityQuotaHistoryTransportDisablesHTTP2(t *testing.T) {
 	base := &http.Transport{ForceAttemptHTTP2: true}
 	wrapped, ok := antigravityQuotaHistoryTransport(base).(*http.Transport)
 	if !ok || wrapped == nil {
@@ -1077,8 +1078,8 @@ func TestAntigravityQuotaHistoryTransportDisablesHTTP2AndALPN(t *testing.T) {
 	if wrapped.TLSNextProto == nil || len(wrapped.TLSNextProto) != 0 {
 		t.Fatalf("TLSNextProto = %#v, want empty non-nil map", wrapped.TLSNextProto)
 	}
-	if wrapped.TLSClientConfig == nil || wrapped.TLSClientConfig.NextProtos != nil {
-		t.Fatalf("TLSClientConfig.NextProtos = %#v, want nil", wrapped.TLSClientConfig)
+	if wrapped.TLSClientConfig == nil || !slices.Equal(wrapped.TLSClientConfig.NextProtos, []string{"http/1.1"}) {
+		t.Fatalf("TLSClientConfig.NextProtos = %#v, want [http/1.1]", wrapped.TLSClientConfig)
 	}
 }
 

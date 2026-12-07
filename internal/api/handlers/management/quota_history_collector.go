@@ -331,8 +331,8 @@ func (h *Handler) quotaHistorySnapshot() *Handler {
 }
 
 // quotaHistoryDo sends a request through the same transport and timeout as the
-// management APICall handler. Antigravity requests use HTTP/1.1 without TLS ALPN
-// to match native Antigravity clients.
+// management APICall handler. Antigravity requests use HTTP/1.1 and offer only
+// http/1.1 via TLS ALPN to match native Antigravity clients.
 func (h *Handler) quotaHistoryDo(auth *coreauth.Auth, req *http.Request) (int, []byte, error) {
 	transport := h.quotaHistorySnapshot().apiCallTransport(auth, "")
 	if quotaHistoryProvider(auth) == "antigravity" {
@@ -372,7 +372,7 @@ func antigravityQuotaHistoryTransport(base http.RoundTripper) http.RoundTripper 
 	} else {
 		clone.TLSClientConfig = clone.TLSClientConfig.Clone()
 	}
-	clone.TLSClientConfig.NextProtos = nil
+	clone.TLSClientConfig.NextProtos = misc.AntigravityNextProtos()
 	return clone
 }
 
