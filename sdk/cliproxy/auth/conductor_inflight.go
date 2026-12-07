@@ -37,6 +37,7 @@ func newInFlightTracker() *inFlightTracker {
 type inFlightScope struct {
 	tracker  *inFlightTracker
 	provider string
+	onEnd    func(provider string)
 	done     sync.Once
 }
 
@@ -68,6 +69,16 @@ func (s *inFlightScope) end() {
 	}
 	s.done.Do(func() {
 		t := s.tracker
+		t.mu.Lock()
+		_, tracked := t.inflightScopes[s]
+		provider := s.provider
+		t.mu.Unlock()
+		if !tracked {
+			return
+		}
+		if s.onEnd != nil {
+			s.onEnd(provider)
+		}
 		t.mu.Lock()
 		defer t.mu.Unlock()
 		startedAt, ok := t.inflightScopes[s]
@@ -151,7 +162,11 @@ func (m *Manager) beginInFlight(provider string) *inFlightScope {
 	if m == nil || m.inFlightTracker == nil || m.HomeEnabled() {
 		return nil
 	}
-	return m.inFlightTracker.begin(provider)
+	scope := m.inFlightTracker.begin(provider)
+	if scope != nil {
+		scope.onEnd = m.observeAntigravityInFlightEnd
+	}
+	return scope
 }
 
 // wrapInFlightStreamResult extends an in-flight scope until the returned
