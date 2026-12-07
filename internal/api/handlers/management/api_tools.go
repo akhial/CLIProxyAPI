@@ -224,6 +224,9 @@ func (h *Handler) APICall(c *gin.Context) {
 		} else {
 			req.Header.Set("User-Agent", userAgent)
 		}
+		if requestBody == nil {
+			req.Header.Del("Content-Type")
+		}
 	}
 
 	resp, errDo := httpClient.Do(req)

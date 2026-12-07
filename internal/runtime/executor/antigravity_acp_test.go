@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1137,5 +1138,37 @@ func TestAntigravityACPTitleMatchesNativeCheckpoint(t *testing.T) {
 	}
 	if !strings.Contains(raw, `"request":{"contents":[{"role":"user","parts":`) || !strings.Contains(raw, `"systemInstruction":{"role":"user"`) {
 		t.Fatalf("title request not in agent key order: %.400s", raw)
+	}
+}
+
+// Native agy's step index and request counter run over the whole trajectory:
+// when API-key mode compacts the history, they keep counting and the requestId
+// sequence stays last_step_index+1.
+func TestAntigravityACPStepCounterSurvivesCompaction(t *testing.T) {
+	selection := cliproxyauth.AntigravityModelSelection{ID: "gemini-3.1-pro-low"}
+	convID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	long := ojson.NewDoc(sampleACPMainPayload("linux", convID, "Refactor the parser."))
+	for i := 1; i <= 6; i += 2 {
+		_ = long.SetRaw("contents."+strconv.Itoa(i), `{"role":"model","parts":[{"functionCall":{"id":"c","name":"read_file","args":{}}}]}`)
+		_ = long.SetRaw("contents."+strconv.Itoa(i+1), `{"role":"user","parts":[{"functionResponse":{"id":"c","name":"read_file","response":{"output":"x"}}}]}`)
+	}
+	compacted := sampleACPMainPayload("linux", convID, "Refactor the parser.")
+
+	var lastStep int64 = -1
+	for i, body := range [][]byte{long.Bytes(), compacted} {
+		payload := buildACPWirePayload(t, selection, "worker-compaction", body)
+		labels := ojson.GetBytes(payload, "request.labels")
+		step := labels.Get("last_step_index").Int()
+		if step <= lastStep {
+			t.Fatalf("call %d last_step_index = %d, want above %d", i, step, lastStep)
+		}
+		lastStep = step
+		requestID := ojson.GetBytes(payload, "requestId").String()
+		if !strings.HasSuffix(requestID, "/"+strconv.FormatInt(step+1, 10)) {
+			t.Fatalf("call %d requestId = %q, want sequence %d", i, requestID, step+1)
+		}
+		if got := labels.Get("request_id").String(); !strings.HasSuffix(got, "-"+strconv.Itoa(i)) {
+			t.Fatalf("call %d labels.request_id = %q, want suffix -%d", i, got, i)
+		}
 	}
 }
