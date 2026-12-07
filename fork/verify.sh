@@ -17,11 +17,17 @@ if [[ -f go.mod ]]; then
     [[ -z $unformatted ]] || { echo "gofmt needed: $unformatted" >&2; exit 1; }
   fi
   go vet ./sdk/cliproxy/... ./sdk/api/handlers/openai/ ./internal/api/... ./internal/config/...
-  go test -count=1 ./sdk/cliproxy/auth/... ./internal/api/... ./internal/config/...
-  # Only the catalog tests: the package also holds a timing-sensitive upstream test.
-  go test -count=1 -run 'ModelsProviderCatalog|CodexClientModels' ./sdk/api/handlers/openai/
-  # Upstream's sdk/cliproxy package has timing-sensitive tests; retry once before failing.
-  go test -count=1 ./sdk/cliproxy/ || go test -count=1 ./sdk/cliproxy/
+  # Every package. Upstream has timing-sensitive tests (PLAYBOOK, Runtime notes), so a
+  # failing package is retried once; a build failure fails again.
+  test_log=$(mktemp)
+  if ! go test -count=1 ./... 2>&1 | tee "$test_log"; then
+    mapfile -t failed < <(sed -nE 's/^FAIL[[:space:]]+([^[:space:]]+)([[:space:]].*)?$/\1/p' "$test_log" | sort -u)
+    rm -f "$test_log"
+    ((${#failed[@]})) || { echo "verify: go test failed" >&2; exit 1; }
+    echo "verify: retrying ${failed[*]}" >&2
+    go test -count=1 "${failed[@]}"
+  fi
+  rm -f "$test_log"
   go build -o /tmp/cpa-verify-check ./cmd/server
   rm -f /tmp/cpa-verify-check
 else
