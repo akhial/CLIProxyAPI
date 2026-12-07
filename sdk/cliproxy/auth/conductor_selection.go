@@ -3227,6 +3227,10 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
 	modelKey := canonicalModelKey(model)
 	registryRef := registry.GetGlobalRegistry()
+	guardExcluded, guardStopped := m.antigravityQueryExclusions(ctx, normalized, model)
+	if guardStopped {
+		return false
+	}
 
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -3236,7 +3240,7 @@ func (m *Manager) HasAlternativeTargetForModel(ctx context.Context, providers []
 			continue
 		}
 		candidateID := strings.TrimSpace(candidate.ID)
-		if candidateID == "" || candidateID == excludedAuthID {
+		if _, guarded := guardExcluded[candidateID]; guarded || candidateID == "" || candidateID == excludedAuthID {
 			continue
 		}
 		if !eligibility.allows(candidate, model) {
