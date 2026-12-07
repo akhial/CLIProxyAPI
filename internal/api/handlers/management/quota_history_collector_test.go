@@ -15,7 +15,9 @@ import (
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 const (
@@ -1077,5 +1079,213 @@ func TestAntigravityQuotaHistoryTransportDisablesHTTP2AndALPN(t *testing.T) {
 	}
 	if wrapped.TLSClientConfig == nil || wrapped.TLSClientConfig.NextProtos != nil {
 		t.Fatalf("TLSClientConfig.NextProtos = %#v, want nil", wrapped.TLSClientConfig)
+	}
+}
+
+type testAntigravityRefreshExecutor struct {
+	mu           sync.Mutex
+	refreshedIDs []string
+}
+
+func (e *testAntigravityRefreshExecutor) Identifier() string { return "antigravity" }
+func (e *testAntigravityRefreshExecutor) Execute(context.Context, *coreauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{Payload: []byte(`{"ok":true}`)}, nil
+}
+func (e *testAntigravityRefreshExecutor) ExecuteStream(context.Context, *coreauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	return nil, errors.New("not implemented")
+}
+func (e *testAntigravityRefreshExecutor) CountTokens(context.Context, *coreauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, nil
+}
+func (e *testAntigravityRefreshExecutor) HttpRequest(context.Context, *coreauth.Auth, *http.Request) (*http.Response, error) {
+	return nil, errors.New("not implemented")
+}
+func (e *testAntigravityRefreshExecutor) Refresh(_ context.Context, a *coreauth.Auth) (*coreauth.Auth, error) {
+	e.mu.Lock()
+	e.refreshedIDs = append(e.refreshedIDs, a.ID)
+	e.mu.Unlock()
+	cloned := a.Clone()
+	cloned.Metadata["access_token"] = "refreshed-ag-token"
+	cloned.Metadata["expired"] = time.Now().Add(time.Hour).Format(time.RFC3339)
+	return cloned, nil
+}
+
+func setTestQuotaCooldown(auth *coreauth.Auth, until time.Time) {
+	auth.Status = coreauth.StatusError
+	auth.Unavailable = true
+	auth.NextRetryAfter = until
+	auth.Quota = coreauth.QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: until}
+}
+
+func newTestAntigravitySingleAccountSetup(t *testing.T, now, newReset time.Time, auths ...*coreauth.Auth) (*coreauth.Manager, *testAntigravityRefreshExecutor, *quotaHistoryCollector, *fakeQuotaHistoryClock, *fakeQuotaHistoryDoer) {
+	t.Helper()
+	manager := coreauth.NewManager(nil, &coreauth.RoundRobinSelector{}, nil)
+	cfg := &config.Config{AuthDir: t.TempDir()}
+	cfg.Antigravity.SingleAccount = true
+	manager.SetConfig(cfg)
+	exec := &testAntigravityRefreshExecutor{}
+	manager.RegisterExecutor(exec)
+	for _, a := range auths {
+		if _, err := manager.Register(context.Background(), a); err != nil {
+			t.Fatalf("Register(%s): %v", a.ID, err)
+		}
+	}
+	h := NewHandlerWithoutConfigFilePath(cfg, manager)
+	collector := newQuotaHistoryCollector(h, newQuotaHistoryStore(t.TempDir()), 10*time.Minute)
+	clock := &fakeQuotaHistoryClock{now: now}
+	collector.nowFunc = clock.Now
+	collector.jitterFunc = func(time.Duration) time.Duration { return 0 }
+	collector.resets = nil
+	doer := &fakeQuotaHistoryDoer{responses: map[string]fakeQuotaHistoryResponse{
+		quotaHistoryAntigravityQuotaURLs[0]: {
+			status: http.StatusOK,
+			body:   `{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":1.0,"resetTime":"` + newReset.Format(time.RFC3339) + `"}]}]}`,
+		},
+	}}
+	collector.do = doer.Do
+	return manager, exec, collector, clock, doer
+}
+
+func TestQuotaHistoryCollector_AntigravitySingleAccountEarlyResetPropagatesPoolWide(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	oldReset, newReset := now.Add(48*time.Hour), now.Add(7*24*time.Hour)
+
+	authA := testQuotaHistoryAntigravityAuth()
+	authA.ID, authA.FileName = "ag-early-a.json", "ag-early-a.json"
+	authB := testQuotaHistoryAntigravityAuth()
+	authB.ID, authB.FileName = "ag-early-b.json", "ag-early-b.json"
+	setTestQuotaCooldown(authB, now.Add(5*time.Hour))
+	claude := testQuotaHistoryClaudeAuth()
+	claude.ID, claude.FileName = "claude-early-untouched.json", "claude-early-untouched.json"
+	setTestQuotaCooldown(claude, now.Add(3*time.Hour))
+
+	manager, _, collector, _, doer := newTestAntigravitySingleAccountSetup(t, now, newReset, authA, authB, claude)
+	model := "gemini-early-reset-test"
+	registry.GetGlobalRegistry().RegisterClient(authA.ID, "antigravity", []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authA.ID) })
+
+	// Warm A as the active account so AntigravityQuotaPollAllowed permits only A.
+	if _, err := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}); err != nil {
+		t.Fatalf("Execute(A): %v", err)
+	}
+	coreauth.SetWeeklyQuotaHint(authB.ID, coreauth.WeeklyQuota{ResetAt: oldReset, UsedPercent: 100}, now)
+	coreauth.SetWeeklyQuotaHint(claude.ID, coreauth.WeeklyQuota{ResetAt: oldReset, UsedPercent: 100}, now)
+
+	collector.states[authA.ID] = &quotaHistoryAuthState{
+		lastSample: now.Add(-15 * time.Minute),
+		windows:    []quotaHistoryWindow{{ID: quotaHistoryWindowSevenDay, Used: 62, ResetAt: oldReset.UnixMilli()}},
+	}
+	collector.states[authB.ID] = &quotaHistoryAuthState{
+		lastSample: now.Add(-15 * time.Minute),
+		windows:    []quotaHistoryWindow{{ID: quotaHistoryWindowSevenDay, Used: 100, ResetAt: oldReset.UnixMilli()}},
+	}
+	collector.states[claude.ID] = &quotaHistoryAuthState{
+		lastSample:    now,
+		lastPoll:      now,
+		planCheckedAt: now,
+		windows:       []quotaHistoryWindow{{ID: quotaHistoryWindowSevenDay, Used: 100, ResetAt: oldReset.UnixMilli()}},
+	}
+
+	collector.tick(context.Background())
+
+	if got := len(doer.requestsTo(quotaHistoryAntigravityQuotaURLs[0])); got != 1 {
+		t.Fatalf("antigravity quota requests = %d, want 1 (active account only)", got)
+	}
+	if updatedB, _ := manager.GetByID(authB.ID); len(coreauth.CooldownSnapshotForAuth(updatedB, now)) != 0 {
+		t.Fatalf("authB cooldowns = %+v, want none after early reset", coreauth.CooldownSnapshotForAuth(updatedB, now))
+	}
+	if _, _, ok := coreauth.WeeklyQuotaHint(authB.ID); ok {
+		t.Fatal("authB weekly hint still present after early reset")
+	}
+	if len(collector.states[authB.ID].windows) != 0 {
+		t.Fatalf("authB cached windows = %+v, want cleared", collector.states[authB.ID].windows)
+	}
+	if hintA, _, ok := coreauth.WeeklyQuotaHint(authA.ID); !ok || hintA.UsedPercent != 0 || !hintA.ResetAt.Equal(newReset) {
+		t.Fatalf("authA weekly hint = (%+v, %v), want 0%% reset at %v", hintA, ok, newReset)
+	}
+	if updatedClaude, _ := manager.GetByID(claude.ID); len(coreauth.CooldownSnapshotForAuth(updatedClaude, now)) == 0 {
+		t.Fatal("claude cooldown was lifted by Antigravity early reset")
+	}
+	if len(collector.states[claude.ID].windows) == 0 {
+		t.Fatal("claude cached windows were cleared by Antigravity early reset")
+	}
+}
+
+func TestQuotaHistoryCollector_AntigravityRechecksRateLimitedActiveAccountAndRefreshesExpiredToken(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	oldReset, newReset := now.Add(48*time.Hour), now.Add(7*24*time.Hour)
+
+	authA := testQuotaHistoryAntigravityAuth()
+	authA.ID, authA.FileName = "ag-recheck-a.json", "ag-recheck-a.json"
+	authA.Metadata["expired"] = now.Add(time.Hour).Format(time.RFC3339)
+
+	authB := testQuotaHistoryAntigravityAuth()
+	authB.ID, authB.FileName = "ag-recheck-b.json", "ag-recheck-b.json"
+	setTestQuotaCooldown(authB, now.Add(5*time.Hour))
+	authB.Metadata["expired"] = now.Add(-time.Hour).Format(time.RFC3339)
+
+	manager, exec, collector, clock, doer := newTestAntigravitySingleAccountSetup(t, now, newReset, authA, authB)
+	model := "gemini-recheck-test"
+	registry.GetGlobalRegistry().RegisterClient(authA.ID, "antigravity", []*registry.ModelInfo{{ID: model}})
+	registry.GetGlobalRegistry().RegisterClient(authB.ID, "antigravity", []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(authA.ID)
+		registry.GetGlobalRegistry().UnregisterClient(authB.ID)
+	})
+
+	// Warm A as active, then put A in a long quota cooldown with an expired token.
+	if _, err := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}); err != nil {
+		t.Fatalf("initial Execute: %v", err)
+	}
+	storedA, _ := manager.GetByID(authA.ID)
+	setTestQuotaCooldown(storedA, now.Add(5*time.Hour))
+	storedA.Metadata["expired"] = now.Add(-time.Hour).Format(time.RFC3339)
+	if _, err := manager.Update(context.Background(), storedA); err != nil {
+		t.Fatalf("Update(A): %v", err)
+	}
+	// Locally refused request records lastRequest so recheck becomes eligible.
+	if _, err := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}); err == nil {
+		t.Fatal("expected cooldown error on rate-limited A")
+	}
+
+	curA, _ := manager.GetByID(authA.ID)
+	collector.states[authA.ID] = &quotaHistoryAuthState{
+		lastSample:        now.Add(-5 * time.Minute),
+		scheduledPollAt:   now.Add(5 * time.Minute),
+		lastActivityCount: curA.Success,
+		lastInferenceAt:   curA.LastInferenceVerifiedAt,
+		windows:           []quotaHistoryWindow{{ID: quotaHistoryWindowSevenDay, Used: 100, ResetAt: oldReset.UnixMilli()}},
+	}
+	collector.states[authB.ID] = &quotaHistoryAuthState{
+		lastSample: now.Add(-15 * time.Minute),
+		windows:    []quotaHistoryWindow{{ID: quotaHistoryWindowSevenDay, Used: 100, ResetAt: oldReset.UnixMilli()}},
+	}
+
+	// Before scheduledPollAt: must not refresh or poll.
+	collector.tick(context.Background())
+	if doer.total() != 0 || len(exec.refreshedIDs) != 0 {
+		t.Fatalf("before scheduledPollAt: requests=%d, refreshed=%v; want 0, []", doer.total(), exec.refreshedIDs)
+	}
+
+	// At scheduledPollAt: refresh A through manager, poll A, detect early reset, lift cooldowns.
+	clock.Advance(5 * time.Minute)
+	collector.tick(context.Background())
+	reqs := doer.requestsTo(quotaHistoryAntigravityQuotaURLs[0])
+	if len(reqs) != 1 || reqs[0].Header.Get("Authorization") != "Bearer refreshed-ag-token" {
+		t.Fatalf("antigravity requests = %d (auth=%q), want 1 with refreshed token", len(reqs), func() string {
+			if len(reqs) == 0 {
+				return ""
+			}
+			return reqs[0].Header.Get("Authorization")
+		}())
+	}
+	if len(exec.refreshedIDs) != 1 || exec.refreshedIDs[0] != authA.ID {
+		t.Fatalf("refreshedIDs = %v, want [%s] (never inactive B)", exec.refreshedIDs, authA.ID)
+	}
+	if updatedA, _ := manager.GetByID(authA.ID); len(coreauth.CooldownSnapshotForAuth(updatedA, now)) != 0 {
+		t.Fatalf("authA cooldowns = %+v, want none after early reset recheck", coreauth.CooldownSnapshotForAuth(updatedA, now))
+	}
+	if updatedB, _ := manager.GetByID(authB.ID); len(coreauth.CooldownSnapshotForAuth(updatedB, now)) != 0 {
+		t.Fatalf("authB cooldowns = %+v, want none after pool-wide early reset", coreauth.CooldownSnapshotForAuth(updatedB, now))
 	}
 }

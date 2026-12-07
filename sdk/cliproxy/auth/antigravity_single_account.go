@@ -1,0 +1,579 @@
+package auth
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	log "github.com/sirupsen/logrus"
+)
+
+const (
+	// antigravitySingleAccountIdle is the quiet period required before switching accounts.
+	antigravitySingleAccountIdle = 10 * time.Minute
+	// antigravitySingleAccountWaitForReset is the longest quota cooldown waited out on
+	// the active account instead of switching away.
+	antigravitySingleAccountWaitForReset = 30 * time.Minute
+	// antigravitySingleAccountRecheckWindow bounds how long after a recent request
+	// (including locally refused ones) the collector may recheck a rate-limited account.
+	antigravitySingleAccountRecheckWindow = 15 * time.Minute
+)
+
+// antigravitySingleAccountGuard keeps Antigravity on one account at a time.
+// State is in memory only: a restart forgets the active account.
+type antigravitySingleAccountGuard struct {
+	mu          sync.Mutex
+	active      string
+	lastUsed    time.Time
+	lastRequest time.Time // tracks request attempts (even local cooldown refusals) for rechecks
+	lastModel   string
+	probes      int    // lazy catalog probes in flight; keep active account busy like requests
+	halted      string // credential whose TOS violation or revoked grant halted Antigravity
+}
+
+func (g *antigravitySingleAccountGuard) activateLocked(authID string, now time.Time) {
+	if authID == "" || authID == g.active {
+		return
+	}
+	if g.active != "" {
+		log.Infof("antigravity single-account: switching from %s to %s", g.active, authID)
+	}
+	g.active, g.lastUsed = authID, now
+}
+
+func (g *antigravitySingleAccountGuard) touchLocked(authID string, now time.Time) {
+	if g.active != "" && g.active == authID && now.After(g.lastUsed) {
+		g.lastUsed = now
+	}
+}
+
+func (g *antigravitySingleAccountGuard) haltLocked(authID, reason string) {
+	if g.halted != "" {
+		return
+	}
+	g.halted = authID
+	log.Errorf("antigravity single-account: stopping all Antigravity traffic after %s on credential %s; restart the proxy to resume", reason, authID)
+}
+
+func (g *antigravitySingleAccountGuard) haltedErrorLocked() error {
+	return wrapRequestStopError(&Error{
+		Code:       "antigravity_halted",
+		Message:    fmt.Sprintf("Antigravity is stopped after a TOS violation or revoked grant on credential %s; restart the proxy to resume", g.halted),
+		HTTPStatus: http.StatusServiceUnavailable,
+	})
+}
+
+func (m *Manager) antigravitySingleAccountEnabled() bool {
+	if m == nil {
+		return false
+	}
+	cfg, _ := m.runtimeConfig.Load().(*internalconfig.Config)
+	return cfg != nil && !cfg.Home.Enabled && cfg.Antigravity.SingleAccount
+}
+
+// pickNextMixedGuarded narrows Antigravity selection to the single active account
+// and rejects picks invalidated by a concurrent switch or halt before dispatch.
+func (m *Manager) pickNextMixedGuarded(ctx context.Context, providers []string, routeModel string, pickOpts cliproxyexecutor.Options, tried map[string]struct{}) (*Auth, ProviderExecutor, string, error) {
+	if !hasAntigravityProvider(providers) || !m.antigravitySingleAccountEnabled() {
+		return m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+	}
+	now := time.Now()
+	excluded, _, errGuard := m.resolveAntigravityAccount(ctx, routeModel, now, func(g *antigravitySingleAccountGuard, allowed string) {
+		g.activateLocked(allowed, now)
+		if now.After(g.lastRequest) {
+			g.lastRequest = now
+		}
+		if trimmed := strings.TrimSpace(routeModel); trimmed != "" {
+			g.lastModel = trimmed
+		}
+	})
+	if errGuard != nil && len(providers) == 1 {
+		return nil, nil, "", errGuard
+	}
+	auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, mergeAuthIDs(tried, excluded))
+	if errPick == nil && auth != nil && canonicalSchedulingProvider(provider) == "antigravity" {
+		if errUse := m.confirmAntigravityPick(auth.ID, time.Now()); errUse != nil {
+			return nil, nil, "", errUse
+		}
+	}
+	return auth, executor, provider, errPick
+}
+
+// antigravityQueryExclusions returns excluded Antigravity credentials without
+// changing guard state, for read-only queries like HasAlternativeTargetForModel.
+func (m *Manager) antigravityQueryExclusions(ctx context.Context, providers []string, model string) (map[string]struct{}, bool) {
+	if !hasAntigravityProvider(providers) || !m.antigravitySingleAccountEnabled() {
+		return nil, false
+	}
+	excluded, _, errGuard := m.resolveAntigravityAccount(ctx, model, time.Now(), nil)
+	if errGuard != nil && len(providers) == 1 {
+		return nil, true
+	}
+	return excluded, false
+}
+
+// runAntigravityDiscovery keeps lazy catalog probes off excluded accounts and
+// counts the probe as busy under the guard lock. On return, it renews lastUsed
+// if the allowed account was unblocked at the start or end (when discovery may
+// have contacted it) and is still active.
+func (m *Manager) runAntigravityDiscovery(ctx context.Context, model string, discover func(context.Context, string)) {
+	if !m.antigravitySingleAccountEnabled() {
+		discover(ctx, model)
+		return
+	}
+	now := time.Now()
+	excluded, allowed, _ := m.resolveAntigravityAccount(ctx, model, now, func(g *antigravitySingleAccountGuard, id string) {
+		g.activateLocked(id, now)
+		g.probes++
+	})
+	existing, _ := ctx.Value(lazyCatalogExcludedAuthsKey{}).(map[string]struct{})
+	discoveryCtx := withLazyAntigravityCatalogExcludedAuths(ctx, mergeAuthIDs(existing, excluded))
+	if allowed == "" {
+		discover(discoveryCtx, model)
+		return
+	}
+	unblocked := func(at time.Time) bool {
+		auth, ok := m.GetByID(allowed)
+		if !ok {
+			return false
+		}
+		blocked, _, _ := isAuthBlockedForModelWithOptions(nil, auth, m.antigravitySingleAccountModel(auth, model), at, false)
+		return !blocked
+	}
+	usableAtStart := unblocked(time.Now())
+	defer func() {
+		end := time.Now()
+		usable := usableAtStart || unblocked(end)
+		g := &m.antigravityGuard
+		g.mu.Lock()
+		g.probes--
+		if usable {
+			g.touchLocked(allowed, end)
+		}
+		g.mu.Unlock()
+	}()
+	discover(discoveryCtx, model)
+}
+
+// confirmAntigravityPick renews lastUsed right before dispatch and rejects picks
+// made stale by a concurrent switch or halt.
+func (m *Manager) confirmAntigravityPick(authID string, now time.Time) error {
+	if !m.antigravitySingleAccountEnabled() || authID == "" {
+		return nil
+	}
+	g := &m.antigravityGuard
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.halted != "" {
+		return g.haltedErrorLocked()
+	}
+	if g.active != authID {
+		return errAntigravitySwitchWait()
+	}
+	g.touchLocked(authID, now)
+	return nil
+}
+
+// AntigravityQuotaPollAllowed gates background quota polls: none after a halt;
+// baseline polls are allowed for any account without renewing lastUsed, while
+// activity/recheck polls require the active account (or none active yet) and
+// renew lastUsed so another account cannot take over within 10 minutes.
+func (m *Manager) AntigravityQuotaPollAllowed(authID string, baseline bool) bool {
+	if !m.antigravitySingleAccountEnabled() {
+		return true
+	}
+	g := &m.antigravityGuard
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.halted != "" || (!baseline && g.active != "" && g.active != authID) {
+		return false
+	}
+	g.touchLocked(authID, time.Now())
+	return true
+}
+
+// NoteAntigravityQuotaPollDone renews lastUsed when a poll of the active account
+// finishes so the 10-minute isolation gap runs from the end of the poll.
+func (m *Manager) NoteAntigravityQuotaPollDone(authID string) {
+	if authID != "" {
+		m.touchAntigravityActive(authID)
+	}
+}
+
+// AntigravityQuotaRecheckDue reports whether the collector may poll authID
+// without new successes to detect an early reset: only for a rate-limited active
+// account with a recent request and no switchable alternative (otherwise polling
+// would renew lastUsed and push back the normal switch).
+func (m *Manager) AntigravityQuotaRecheckDue(authID string) bool {
+	if !m.antigravitySingleAccountEnabled() || authID == "" {
+		return false
+	}
+	now := time.Now()
+	g := &m.antigravityGuard
+	g.mu.Lock()
+	eligible := g.halted == "" && g.active == authID &&
+		!g.lastRequest.IsZero() && now.Sub(g.lastRequest) <= antigravitySingleAccountRecheckWindow
+	lastModel := g.lastModel
+	g.mu.Unlock()
+	if !eligible {
+		return false
+	}
+	auths := m.antigravityAuths()
+	current := findEnabledAuth(auths, authID)
+	if current == nil || !hasQuotaCooldown(current, now) {
+		return false
+	}
+	return m.pickNextAntigravityAccount(auths, current, lastModel, now) == ""
+}
+
+// RefreshAntigravityForQuotaRecheck refreshes an expired token on the active
+// account via the manager's refresh path so a cooldown recheck can poll it.
+func (m *Manager) RefreshAntigravityForQuotaRecheck(ctx context.Context, auth *Auth) (string, error) {
+	if !m.antigravitySingleAccountEnabled() || auth == nil ||
+		canonicalSchedulingProvider(executorKeyFromAuth(auth)) != "antigravity" || isAuthDisabled(auth) {
+		return "", errors.New("antigravity quota recheck refresh not allowed")
+	}
+	g := &m.antigravityGuard
+	g.mu.Lock()
+	allowed := g.halted == "" && g.active == auth.ID
+	g.mu.Unlock()
+	if !allowed {
+		return "", errors.New("antigravity account is not active")
+	}
+	refreshed, errRefresh := m.refreshAuthForRequestAtEpoch(ctx, auth.ID, "", auth.RegistrationEpoch)
+	if errRefresh != nil {
+		return "", errRefresh
+	}
+	token := strings.TrimSpace(authAccessToken(refreshed))
+	if token == "" {
+		return "", errors.New("refreshed antigravity auth missing access token")
+	}
+	return token, nil
+}
+
+// observeAntigravityInFlightEnd renews lastUsed when an Antigravity request or
+// stream scope ends, including client cancellation that bypasses markResult.
+func (m *Manager) observeAntigravityInFlightEnd(provider string) {
+	if canonicalSchedulingProvider(provider) == "antigravity" {
+		m.touchAntigravityActive("")
+	}
+}
+
+// touchAntigravityActive renews lastUsed for authID (or g.active when empty).
+func (m *Manager) touchAntigravityActive(authID string) {
+	if !m.antigravitySingleAccountEnabled() {
+		return
+	}
+	g := &m.antigravityGuard
+	g.mu.Lock()
+	if authID == "" {
+		authID = g.active
+	}
+	g.touchLocked(authID, time.Now())
+	g.mu.Unlock()
+}
+
+// ResetAntigravityQuotaPool propagates an early Antigravity quota reset across
+// all Antigravity accounts in single-account mode (Antigravity resets the whole
+// pool at once while inactive accounts are not polled). Returns the reset IDs.
+func (m *Manager) ResetAntigravityQuotaPool(ctx context.Context) []string {
+	if !m.antigravitySingleAccountEnabled() {
+		return nil
+	}
+	now := time.Now()
+	auths := m.antigravityAuths()
+	ids := make([]string, 0, len(auths))
+	lifted := 0
+	for _, auth := range auths {
+		ids = append(ids, auth.ID)
+		clearQuotaHints(auth.ID)
+		if !hasQuotaCooldown(auth, now) {
+			continue
+		}
+		if _, _, errReset := m.ResetQuota(ctx, auth.ID); errReset != nil {
+			log.WithError(errReset).WithField("auth_id", auth.ID).Warn("antigravity single-account: failed to lift cooldown after pool-wide early reset")
+			continue
+		}
+		lifted++
+	}
+	log.Infof("antigravity single-account: early quota reset applied to %d account(s) (%d cooldown(s) lifted)", len(ids), lifted)
+	return ids
+}
+
+func (m *Manager) observeAntigravitySingleAccountResult(result Result) {
+	if !m.antigravitySingleAccountEnabled() || canonicalSchedulingProvider(result.Provider) != "antigravity" {
+		return
+	}
+	g := &m.antigravityGuard
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.touchLocked(result.AuthID, time.Now())
+	if result.Error != nil &&
+		(isTOSViolationResultError(result.Error) || result.Error.Code == antigravityTerminalOAuthGrantCode) {
+		g.haltLocked(result.AuthID, result.Error.Code)
+	}
+}
+
+func (m *Manager) haltAntigravitySingleAccountOnRefreshError(provider, authID string, err error) {
+	if !m.antigravitySingleAccountEnabled() || canonicalSchedulingProvider(provider) != "antigravity" ||
+		(!isAntigravityRevokedGrantError(err) && !isTOSViolationError(err)) {
+		return
+	}
+	g := &m.antigravityGuard
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.haltLocked(authID, "refresh failure")
+}
+
+// resolveAntigravityAccount picks the single allowed Antigravity account for
+// model at now, runs onAllowed under the guard lock when an account is allowed
+// (nil for read-only queries), and returns all other Antigravity IDs as excluded.
+func (m *Manager) resolveAntigravityAccount(ctx context.Context, model string, now time.Time, onAllowed func(g *antigravitySingleAccountGuard, allowed string)) (map[string]struct{}, string, error) {
+	auths := m.antigravityAuths()
+	busy := m.otherAntigravityRequestsInFlight(ctx)
+
+	g := &m.antigravityGuard
+	g.mu.Lock()
+	var allowed string
+	var errGuard error
+	if g.halted != "" {
+		errGuard = g.haltedErrorLocked()
+	} else {
+		recent := busy || g.probes > 0 || (!g.lastUsed.IsZero() && now.Sub(g.lastUsed) < antigravitySingleAccountIdle)
+		allowed, errGuard = m.chooseAntigravityAccount(auths, g.active, recent, model, now)
+		if onAllowed != nil && allowed != "" {
+			onAllowed(g, allowed)
+		}
+	}
+	g.mu.Unlock()
+
+	excluded := make(map[string]struct{}, len(auths))
+	for _, auth := range auths {
+		if auth.ID != allowed {
+			excluded[auth.ID] = struct{}{}
+		}
+	}
+	return excluded, allowed, errGuard
+}
+
+func (m *Manager) chooseAntigravityAccount(auths []*Auth, active string, recent bool, model string, now time.Time) (string, error) {
+	current := findEnabledAuth(auths, active)
+	if current != nil && selectorExcludesZeroWeight(m.Selector()) && authWeight(current) <= 0 {
+		// The weighted selector never serves a zero-weight account, so treat it as removed.
+		current = nil
+	}
+	if current != nil {
+		if recent || !m.hasLongQuotaCooldown(current, model, now) {
+			return current.ID, nil
+		}
+		if next := m.pickNextAntigravityAccount(auths, current, model, now); next != "" {
+			return next, nil
+		}
+		// No alternative is ready; stay on current so the caller reports its cooldown.
+		return current.ID, nil
+	}
+	if active != "" && recent {
+		// Active account was removed or disabled; still honor the 10-minute idle gap.
+		return "", errAntigravitySwitchWait()
+	}
+	return m.pickNextAntigravityAccount(auths, nil, model, now), nil
+}
+
+// hasLongQuotaCooldown reports whether auth is in a non-capacity quota cooldown
+// for model ending more than antigravitySingleAccountWaitForReset from now.
+func (m *Manager) hasLongQuotaCooldown(auth *Auth, model string, now time.Time) bool {
+	checkModel := m.antigravitySingleAccountModel(auth, model)
+	blocked, reason, next := isAuthBlockedForModelWithOptions(nil, auth, checkModel, now, false)
+	return blocked &&
+		reason == blockReasonCooldown &&
+		isQuotaCooldownBlock(auth, checkModel, now) &&
+		!isCapacityCooldown(auth, checkModel) &&
+		!next.IsZero() && next.Sub(now) > antigravitySingleAccountWaitForReset
+}
+
+// pickNextAntigravityAccount returns the best eligible account other than current.
+// Warm accounts that already publish model always outrank cold accounts whose
+// catalog is unknown (no models published yet); accounts that published a catalog
+// without model are skipped. Within each group, priority is earliest known weekly
+// reset, unknown reset, exhausted hints, and (only when current is nil) blocked
+// accounts freeing up soonest so the caller reports a cooldown.
+func (m *Manager) pickNextAntigravityAccount(auths []*Auth, current *Auth, model string, now time.Time) string {
+	const (
+		tierKnownReset = iota
+		tierUnknownReset
+		tierExhaustedHint
+		tierBlocked
+	)
+	type candidate struct {
+		id       string
+		cold     bool
+		tier     int
+		deadline time.Time
+	}
+	better := func(a, b candidate) bool {
+		// A usable account, even one with an unknown catalog, beats a blocked one:
+		// a blocked candidate is only there to report its cooldown.
+		if aBlocked, bBlocked := a.tier == tierBlocked, b.tier == tierBlocked; aBlocked != bBlocked {
+			return bBlocked
+		}
+		if a.cold != b.cold {
+			return !a.cold
+		}
+		if a.tier != b.tier {
+			return a.tier < b.tier
+		}
+		if !a.deadline.Equal(b.deadline) {
+			if a.deadline.IsZero() != b.deadline.IsZero() {
+				return !a.deadline.IsZero()
+			}
+			return a.deadline.Before(b.deadline)
+		}
+		return a.id < b.id
+	}
+
+	registryRef := registry.GetGlobalRegistry()
+	excludeZeroWeight := selectorExcludesZeroWeight(m.Selector())
+	hasModel := strings.TrimSpace(model) != ""
+
+	var best candidate
+	haveBest := false
+	for _, auth := range auths {
+		if auth == current || isAuthDisabled(auth) || (excludeZeroWeight && authWeight(auth) <= 0) {
+			continue
+		}
+		cold := false
+		if hasModel && !m.authSupportsRouteModel(registryRef, auth, model) {
+			if len(registryRef.GetModelsForClient(auth.ID)) > 0 {
+				continue
+			}
+			cold = true
+		}
+		blocked, _, next := isAuthBlockedForModelWithOptions(nil, auth, m.antigravitySingleAccountModel(auth, model), now, false)
+		var cand candidate
+		if blocked {
+			if current != nil {
+				continue
+			}
+			cand = candidate{id: auth.ID, cold: cold, tier: tierBlocked, deadline: next}
+		} else {
+			deadline, _ := WeeklyResetRouting(auth, now)
+			tier := tierKnownReset
+			switch {
+			case antigravityQuotaHintExhausted(auth.ID, now):
+				tier = tierExhaustedHint
+			case deadline.IsZero():
+				tier = tierUnknownReset
+			}
+			cand = candidate{id: auth.ID, cold: cold, tier: tier, deadline: deadline}
+		}
+		if !haveBest || better(cand, best) {
+			best, haveBest = cand, true
+		}
+	}
+	return best.id
+}
+
+func (m *Manager) antigravityAuths() []*Auth {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	auths := make([]*Auth, 0, len(m.auths))
+	for _, auth := range m.auths {
+		if canonicalSchedulingProvider(executorKeyFromAuth(auth)) == "antigravity" {
+			auths = append(auths, auth.Clone())
+		}
+	}
+	return auths
+}
+
+func (m *Manager) antigravitySingleAccountModel(auth *Auth, model string) string {
+	if resolved := strings.TrimSpace(m.selectionModelForAuth(auth, model)); resolved != "" {
+		return resolved
+	}
+	return model
+}
+
+// otherAntigravityRequestsInFlight reports whether an Antigravity request other
+// than the one in ctx is still running, streams included.
+func (m *Manager) otherAntigravityRequestsInFlight(ctx context.Context) bool {
+	t := m.inFlightTracker
+	if t == nil {
+		return false
+	}
+	var own *inFlightScope
+	if ctx != nil {
+		own, _ = ctx.Value(inFlightScopeContextKey{}).(*inFlightScope)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n := t.byProvider["antigravity"]
+	if _, tracked := t.inflightScopes[own]; tracked && own.provider == "antigravity" {
+		n--
+	}
+	return n > 0
+}
+
+func findEnabledAuth(auths []*Auth, id string) *Auth {
+	if id == "" {
+		return nil
+	}
+	for _, auth := range auths {
+		if auth.ID == id && !isAuthDisabled(auth) {
+			return auth
+		}
+	}
+	return nil
+}
+
+// isCapacityCooldown reports whether the cooldown came from MODEL_CAPACITY_EXHAUSTED
+// (server load rather than the account's quota).
+func isCapacityCooldown(auth *Auth, model string) bool {
+	state := existingModelState(auth, model)
+	return state != nil && state.LastError != nil && strings.Contains(state.LastError.Message, "MODEL_CAPACITY_EXHAUSTED")
+}
+
+func hasQuotaCooldown(auth *Auth, now time.Time) bool {
+	for _, view := range CooldownSnapshotForAuth(auth, now) {
+		if view.Reason == "quota" || view.Reason == "credential_quota" {
+			return true
+		}
+	}
+	return false
+}
+
+func antigravityQuotaHintExhausted(authID string, now time.Time) bool {
+	if weekly, _, ok := WeeklyQuotaHint(authID); ok && weekly.UsedPercent >= 100 && weekly.ResetAt.After(now) {
+		return true
+	}
+	session, _, ok := SessionQuotaHint(authID)
+	return ok && session.UsedPercent >= 100 && session.ResetAt.After(now)
+}
+
+func errAntigravitySwitchWait() error {
+	return wrapRequestStopError(&Error{
+		Code:       "antigravity_account_switch_wait",
+		Message:    fmt.Sprintf("another Antigravity account was used in the last %s; retry later", antigravitySingleAccountIdle),
+		Retryable:  true,
+		HTTPStatus: http.StatusTooManyRequests,
+	})
+}
+
+// mergeAuthIDs combines base and extra without mutating base (extra is caller-owned).
+func mergeAuthIDs(base, extra map[string]struct{}) map[string]struct{} {
+	if len(extra) == 0 {
+		return base
+	}
+	if len(base) == 0 {
+		return extra
+	}
+	for id := range base {
+		extra[id] = struct{}{}
+	}
+	return extra
+}
