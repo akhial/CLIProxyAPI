@@ -78,10 +78,18 @@ func (d *fakeQuotaHistoryDoer) requestsTo(url string) []*http.Request {
 	return matched
 }
 
+// total counts usage requests; the Antigravity settings read that rides along
+// with a quota poll is checked separately.
 func (d *fakeQuotaHistoryDoer) total() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return len(d.requests)
+	count := 0
+	for _, req := range d.requests {
+		if req.URL.String() != quotaHistoryAntigravityUserInfoURL {
+			count++
+		}
+	}
+	return count
 }
 
 func newTestQuotaHistoryCollector(t *testing.T, pollInterval time.Duration, auths ...*coreauth.Auth) (*quotaHistoryCollector, *fakeQuotaHistoryClock, *fakeQuotaHistoryDoer) {
@@ -1314,5 +1322,36 @@ func TestAntigravityAPICallUserAgent(t *testing.T) {
 				t.Fatalf("antigravityAPICallUserAgent() = (%q, %v), want (%q, %v)", got, ok, tc.want, tc.ok)
 			}
 		})
+	}
+}
+
+func TestQuotaHistoryCollector_AntigravityLearnsTelemetrySetting(t *testing.T) {
+	auth := testQuotaHistoryAntigravityAuth()
+	auth.ID = "antigravity-telemetry-test"
+	t.Cleanup(func() { misc.SetAntigravityTelemetryEnabled(auth.ID, false) })
+	collector, clock, doer := newTestQuotaHistoryCollector(t, 10*time.Minute, auth)
+	doer.set(quotaHistoryAntigravityQuotaURLs[0], fakeQuotaHistoryResponse{status: http.StatusOK, body: testAntigravityGeminiBody})
+	doer.set(quotaHistoryAntigravityUserInfoURL, fakeQuotaHistoryResponse{status: http.StatusOK, body: `{"userSettings":{"telemetryEnabled":true}}`})
+	optedOut := strings.Contains(misc.AntigravityUserAgentForAuth(auth.ID), "datacollection_opt_in=false")
+	if !optedOut {
+		t.Fatalf("unknown account must default to the opt-out User-Agent")
+	}
+
+	collector.tick(context.Background())
+	if got := len(doer.requestsTo(quotaHistoryAntigravityUserInfoURL)); got != 1 {
+		t.Fatalf("fetchUserInfo requests = %d, want 1", got)
+	}
+	if ua := misc.AntigravityUserAgentForAuth(auth.ID); strings.Contains(ua, "datacollection_opt_in") {
+		t.Fatalf("User-Agent for a telemetry-enabled account = %q, want no opt-out field", ua)
+	}
+
+	// A later poll within the refresh window does not reread the setting.
+	collector.pollRequestsMu.Lock()
+	collector.pollRequests = map[string]bool{auth.ID: true}
+	collector.pollRequestsMu.Unlock()
+	clock.Advance(time.Hour)
+	collector.tick(context.Background())
+	if got := len(doer.requestsTo(quotaHistoryAntigravityUserInfoURL)); got != 1 {
+		t.Fatalf("fetchUserInfo requests after 1h = %d, want 1", got)
 	}
 }

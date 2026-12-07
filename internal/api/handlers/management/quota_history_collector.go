@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -71,6 +72,13 @@ var quotaHistoryAntigravityQuotaURLs = []string{
 	"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
 }
 
+// quotaHistoryAntigravityUserInfoURL returns the account's settings; agy calls it
+// with the quota summary.
+const quotaHistoryAntigravityUserInfoURL = "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchUserInfo"
+
+// quotaHistoryTelemetryRefresh is how often an account's telemetry setting is reread.
+const quotaHistoryTelemetryRefresh = 6 * time.Hour
+
 // quotaHistoryDoFunc performs one upstream request for a credential and
 // returns its status code and body.
 type quotaHistoryDoFunc func(auth *coreauth.Auth, req *http.Request) (int, []byte, error)
@@ -100,6 +108,8 @@ type quotaHistoryAuthState struct {
 	// baselineAttempted ensures an idle Antigravity credential with no retained
 	// history gets at most one baseline poll attempt, even if that attempt fails.
 	baselineAttempted bool
+	// telemetryCheckedAt is the last Antigravity fetchUserInfo attempt.
+	telemetryCheckedAt time.Time
 }
 
 // quotaHistoryCollector records Claude and Codex OAuth quota samples from passive
@@ -869,10 +879,11 @@ func (c *quotaHistoryCollector) fetchAntigravityQuota(ctx context.Context, auth 
 	if errMarshal != nil {
 		return nil, fmt.Errorf("build request: %w", errMarshal)
 	}
+	c.refreshAntigravityTelemetry(ctx, auth, token, payload)
 	headers := map[string]string{
 		"Authorization": "Bearer " + token,
 		"Content-Type":  "application/json",
-		"User-Agent":    misc.AntigravityUserAgent(),
+		"User-Agent":    misc.AntigravityUserAgentForAuth(auth.ID),
 	}
 	var lastErr error
 	for _, url := range quotaHistoryAntigravityQuotaURLs {
@@ -891,6 +902,29 @@ func (c *quotaHistoryCollector) fetchAntigravityQuota(ctx context.Context, auth 
 		lastErr = errors.New("quota summary contained no Gemini quota windows")
 	}
 	return nil, lastErr
+}
+
+// refreshAntigravityTelemetry reads the account's telemetry setting with
+// fetchUserInfo, which agy calls next to retrieveUserQuotaSummary, at most once
+// per quotaHistoryTelemetryRefresh. The setting decides whether the account's
+// User-Agent carries datacollection_opt_in=false. Failures keep the last value.
+func (c *quotaHistoryCollector) refreshAntigravityTelemetry(ctx context.Context, auth *coreauth.Auth, token string, payload []byte) {
+	state := c.state(auth.ID)
+	now := c.nowFunc()
+	if !state.telemetryCheckedAt.IsZero() && now.Sub(state.telemetryCheckedAt) < quotaHistoryTelemetryRefresh {
+		return
+	}
+	state.telemetryCheckedAt = now
+	body, errFetch := c.send(ctx, auth, http.MethodPost, quotaHistoryAntigravityUserInfoURL, map[string]string{
+		"Authorization": "Bearer " + token,
+		"Content-Type":  "application/json",
+		"User-Agent":    misc.AntigravityUserAgentForAuth(auth.ID),
+	}, payload)
+	if errFetch != nil {
+		log.WithError(errFetch).Debug("quota history: antigravity fetchUserInfo failed")
+		return
+	}
+	misc.SetAntigravityTelemetryEnabled(auth.ID, ojson.GetBytes(body, "userSettings.telemetryEnabled").Bool())
 }
 
 // quotaHistoryAntigravityProjectID returns the project the Antigravity executor sends

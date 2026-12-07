@@ -293,7 +293,7 @@ func randomACPSessionID() string {
 	return HashAntigravitySessionID([]byte("acp-fallback\x00" + uuid.NewString()))
 }
 
-func resolveACPUserAgent(doc *ojson.Doc, opts executor.Options, caller string) string {
+func resolveACPUserAgent(doc *ojson.Doc, opts executor.Options, caller, authID string) string {
 	if opts.Headers != nil {
 		if incoming := strings.TrimSpace(opts.Headers.Get("User-Agent")); incoming != "" {
 			if strings.HasPrefix(strings.ToLower(incoming), "antigravity/") {
@@ -318,7 +318,7 @@ func resolveACPUserAgent(doc *ojson.Doc, opts executor.Options, caller string) s
 	if hostPath == "" {
 		hostPath = misc.AntigravityDefaultHostPath
 	}
-	return misc.AntigravityCLIUserAgent(platform.osType, platform.arch, hostPath)
+	return misc.AntigravityCLIUserAgentForAuth(authID, platform.osType, platform.arch, hostPath)
 }
 
 // AntigravityACPCountTokens detects whether a countTokens request comes from
@@ -335,7 +335,7 @@ func AntigravityACPCountTokens(doc *ojson.Doc, opts executor.Options) (bool, str
 	if !hasExplicit && agyConversationID(doc) == "" && !isAntigravityACPTitleRequest(doc) {
 		return false, ""
 	}
-	return true, resolveACPUserAgent(doc, opts, caller)
+	return true, resolveACPUserAgent(doc, opts, caller, "")
 }
 
 // ValidateAntigravityACPRequest enforces that Antigravity serves only official
@@ -444,7 +444,7 @@ func ApplyAntigravityACPRequestDoc(doc *ojson.Doc, opts executor.Options, accoun
 					Matched:   true,
 					IsTitle:   true,
 					SessionID: sessionID,
-					UserAgent: resolveACPUserAgent(doc, opts, caller),
+					UserAgent: resolveACPUserAgent(doc, opts, caller, acpAuthID(account)),
 				}, nil
 			}
 			return AntigravityACPRequestMeta{}, nil
@@ -546,7 +546,7 @@ func ApplyAntigravityACPRequestDoc(doc *ojson.Doc, opts executor.Options, accoun
 	return AntigravityACPRequestMeta{
 		Matched:   true,
 		SessionID: sessionID,
-		UserAgent: resolveACPUserAgent(doc, opts, caller),
+		UserAgent: resolveACPUserAgent(doc, opts, caller, acpAuthID(account)),
 	}, nil
 }
 
@@ -582,6 +582,13 @@ func normalizeACPTitleRequest(doc *ojson.Doc) {
 	_ = doc.Delete("request.generation_config.thinking_config")
 	_ = doc.Delete("request.generationConfig.thinking_config")
 	_ = doc.SetRaw("request.generationConfig.thinkingConfig", `{"includeThoughts":true,"thinkingLevel":"LOW"}`)
+}
+
+func acpAuthID(account *auth.Auth) string {
+	if account == nil {
+		return ""
+	}
+	return account.ID
 }
 
 func acpCallerKey(meta map[string]any) string {

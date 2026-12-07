@@ -253,6 +253,15 @@ func AntigravityUserAgent() string { return AntigravityUserAgentForPlatform("") 
 // host_path, which native agy sends on its non-generation Cloud Code calls.
 // platform is "os/arch", "host", or empty for the darwin/arm64 default.
 func AntigravityUserAgentForPlatform(platform string) string {
+	return antigravityServiceUserAgent("", platform)
+}
+
+// AntigravityUserAgentForAuth is AntigravityUserAgent for a given account.
+func AntigravityUserAgentForAuth(authID string) string {
+	return antigravityServiceUserAgent(authID, "")
+}
+
+func antigravityServiceUserAgent(authID, platform string) string {
 	osName, arch := antigravityDefaultOS, antigravityDefaultArch
 	if platform == "host" {
 		platform = runtime.GOOS + "/" + runtime.GOARCH
@@ -260,7 +269,7 @@ func AntigravityUserAgentForPlatform(platform string) string {
 	if osPart, archPart, ok := strings.Cut(platform, "/"); ok && strings.TrimSpace(osPart) != "" && strings.TrimSpace(archPart) != "" {
 		osName, arch = osPart, archPart
 	}
-	return AntigravityCLIServiceUserAgent(osName, arch)
+	return AntigravityCLIServiceUserAgent(authID, osName, arch)
 }
 
 func isAntigravityFamilyUserAgent(lower string) bool {

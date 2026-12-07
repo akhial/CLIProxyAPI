@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync"
 )
 
 const (
@@ -32,25 +33,52 @@ func AntigravityDefaultArchForOS(osType string) string {
 	return "amd64"
 }
 
+// antigravityTelemetry maps an auth ID to its Cloud Code telemetry setting
+// (fetchUserInfo userSettings.telemetryEnabled).
+var antigravityTelemetry sync.Map
+
+// SetAntigravityTelemetryEnabled records an account's telemetry setting. agy
+// reports datacollection_opt_in=false in its User-Agent only while telemetry is
+// off, so the User-Agent follows the account.
+func SetAntigravityTelemetryEnabled(authID string, enabled bool) {
+	if authID = strings.TrimSpace(authID); authID != "" {
+		antigravityTelemetry.Store(authID, enabled)
+	}
+}
+
+// antigravityDataCollectionField returns the User-Agent opt-out field for an
+// account; unknown accounts keep the opt-out, the consumer default.
+func antigravityDataCollectionField(authID string) string {
+	if enabled, ok := antigravityTelemetry.Load(strings.TrimSpace(authID)); ok && enabled.(bool) {
+		return ""
+	}
+	return "; datacollection_opt_in=false"
+}
+
 // AntigravityCLIUserAgent formats the official Antigravity CLI/ACP User-Agent string.
 func AntigravityCLIUserAgent(osType, arch, hostPath string) string {
+	return AntigravityCLIUserAgentForAuth("", osType, arch, hostPath)
+}
+
+// AntigravityCLIUserAgentForAuth is AntigravityCLIUserAgent for a given account.
+func AntigravityCLIUserAgentForAuth(authID, osType, arch, hostPath string) string {
 	hostPath = strings.TrimSpace(hostPath)
 	if hostPath == "" {
 		hostPath = AntigravityDefaultHostPath
 	}
-	return AntigravityCLIBaseUserAgent(osType, arch) + "; host_path=" + hostPath + ")"
+	return antigravityCLIBaseUserAgent(authID, osType, arch) + "; host_path=" + hostPath + ")"
 }
 
 // AntigravityCLIServiceUserAgent formats the User-Agent agy sends on calls made
 // outside a host session (loadCodeAssist, fetchAvailableModels, quota and the
 // like): the CLI User-Agent without host_path.
-func AntigravityCLIServiceUserAgent(osType, arch string) string {
-	return AntigravityCLIBaseUserAgent(osType, arch) + ")"
+func AntigravityCLIServiceUserAgent(authID, osType, arch string) string {
+	return antigravityCLIBaseUserAgent(authID, osType, arch) + ")"
 }
 
-// AntigravityCLIBaseUserAgent returns the CLI User-Agent up to, but excluding,
+// antigravityCLIBaseUserAgent returns the CLI User-Agent up to, but excluding,
 // the optional host_path field and the closing parenthesis.
-func AntigravityCLIBaseUserAgent(osType, arch string) string {
+func antigravityCLIBaseUserAgent(authID, osType, arch string) string {
 	osType = strings.TrimSpace(osType)
 	if osType == "" {
 		osType = runtime.GOOS
@@ -60,10 +88,11 @@ func AntigravityCLIBaseUserAgent(osType, arch string) string {
 		arch = AntigravityDefaultArchForOS(osType)
 	}
 	return fmt.Sprintf(
-		"antigravity/cli/%s (aidev_client; os_type=%s; arch=%s; cl=%s; auth_method=consumer; datacollection_opt_in=false",
+		"antigravity/cli/%s (aidev_client; os_type=%s; arch=%s; cl=%s; auth_method=consumer%s",
 		AntigravityCLIVersion,
 		osType,
 		arch,
 		AntigravityCLIChangelist,
+		antigravityDataCollectionField(authID),
 	)
 }

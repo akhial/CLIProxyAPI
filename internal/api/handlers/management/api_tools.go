@@ -279,7 +279,7 @@ func antigravityAPICallUserAgent(auth *coreauth.Auth, u *url.URL) (string, bool)
 		return "", false
 	}
 	if strings.HasSuffix(host, "cloudcode-pa.googleapis.com") || host == "aicode.googleapis.com" {
-		return misc.AntigravityUserAgent(), true
+		return misc.AntigravityUserAgentForAuth(auth.ID), true
 	}
 	return "", true
 }
