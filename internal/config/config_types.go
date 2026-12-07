@@ -357,6 +357,12 @@ type AntigravityConfig struct {
 	// for Antigravity credentials suspended with 403 TOS_VIOLATION. Defaults to
 	// false to preserve existing self-healing refresh behavior.
 	SkipRefreshOnTOSViolation bool `yaml:"skip-refresh-on-tos-violation,omitempty" json:"skip-refresh-on-tos-violation,omitempty"`
+
+	// SingleAccount keeps Antigravity on one account at a time: no other account
+	// serves a request within 10 minutes of the active one, the router moves on only
+	// when the active account's quota cooldown ends more than 30 minutes out, and a
+	// TOS violation or revoked grant stops all Antigravity traffic until restart.
+	SingleAccount bool `yaml:"single-account,omitempty" json:"single-account,omitempty"`
 }
 
 // AntigravityConnectionPoolConfig controls upstream HTTP/1.1 connection pooling behavior for Antigravity.

@@ -1401,6 +1401,9 @@ oauth:
                                              # credentials suspended with 403 TOS_VIOLATION to avoid flagged accounts refreshing over shared proxy IPs
                                              # (default false preserves self-healing refresh; explicit manual force-refresh still works)
       # refresh-mode: proactive                 # lazy refreshes on demand instead of in the background
+      # single-account: false                   # one account at a time: no other account within 10 minutes of the active one,
+                                                # move on only when its quota cooldown ends more than 30 minutes out (then to the
+                                                # account whose weekly reset is next), stop Antigravity on TOS_VIOLATION or a revoked grant
       # refresh-lead: 5m                        # optional lead before token expiry
       # gzip-request-min-bytes: -1              # -1 disables compression; 0 considers every generation body
       # preserve-stream-usage-metadata: false   # preserve intermediate usage in upstream SSE frames

@@ -117,6 +117,8 @@ type quotaHistoryCollector struct {
 	do           quotaHistoryDoFunc
 	// resetCooldown lifts the cooldown of a credential whose quota came back early.
 	resetCooldown func(ctx context.Context, auth *coreauth.Auth)
+	// authManager returns the live auth manager for Antigravity single-account hooks.
+	authManager func() *coreauth.Manager
 
 	// pollRequests holds credentials to poll on the next tick, set from request handlers.
 	pollRequestsMu sync.Mutex
@@ -148,6 +150,7 @@ func newQuotaHistoryCollector(h *Handler, store *quotaHistoryStore, pollInterval
 		},
 		do:            h.quotaHistoryDo,
 		resetCooldown: h.quotaHistoryResetCooldown,
+		authManager:   h.quotaHistoryAuthManager,
 		states:        make(map[string]*quotaHistoryAuthState),
 	}
 }
@@ -294,6 +297,23 @@ func (h *Handler) quotaHistoryAuths() []*coreauth.Auth {
 		return nil
 	}
 	return manager.List()
+}
+
+func (h *Handler) quotaHistoryAuthManager() *coreauth.Manager {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	manager := h.authManager
+	h.mu.Unlock()
+	return manager
+}
+
+func (c *quotaHistoryCollector) antigravityManager() *coreauth.Manager {
+	if c == nil || c.authManager == nil {
+		return nil
+	}
+	return c.authManager()
 }
 
 // quotaHistorySnapshot returns a Handler holding a clone of the config and the auth
@@ -552,50 +572,24 @@ func (c *quotaHistoryCollector) collect(ctx context.Context, auth *coreauth.Auth
 	if c.pollInterval <= 0 || now.Before(state.nextPollAt) {
 		return
 	}
-	// Do not wake idle Antigravity credentials just to poll quota: require a
-	// cached access token with a known expiry beyond the refresh skew window,
-	// actual inference activity since the previous sample (or one initial baseline
-	// attempt when no retained history exists), and a read-only token path so
-	// background ticks can never trigger OAuth refresh.
 	cachedToken := ""
-	if provider == "antigravity" && !pollNow {
-		token, ok := quotaHistoryCachedAntigravityToken(auth, now)
+	if provider == "antigravity" {
+		token, done, ok := c.prepareAntigravityPoll(ctx, auth, state, now, pollNow)
 		if !ok {
 			return
 		}
-		if !quotaHistoryAntigravityHasActivity(auth, state) {
-			if !state.lastSample.IsZero() || state.baselineAttempted {
-				return
-			}
-			state.baselineAttempted = true
-			if c.store != nil {
-				hasHistory, errHas := c.store.HasSample(auth.ID, now.Add(-quotaHistoryRetention), now)
-				if errHas != nil {
-					c.logEntry(auth, provider).WithError(errHas).Warn("quota history: failed to check retained history for baseline poll")
-					return
-				}
-				if hasHistory {
-					return
-				}
-			}
+		if done != nil {
+			defer done()
 		}
 		cachedToken = token
-	}
-	lastSample := state.lastSample
-	if provider == "claude" {
-		lastSample = state.lastPoll
-	}
-	if !pollNow {
-		if provider == "antigravity" && !state.scheduledPollAt.IsZero() {
-			if now.Before(state.scheduledPollAt) {
-				return
-			}
-		} else if !lastSample.IsZero() && now.Sub(lastSample) < c.pollInterval {
+	} else if !pollNow {
+		lastSample := state.lastSample
+		if provider == "claude" {
+			lastSample = state.lastPoll
+		}
+		if !lastSample.IsZero() && now.Sub(lastSample) < c.pollInterval {
 			return
 		}
-	}
-	if provider == "antigravity" {
-		state.baselineAttempted = true
 	}
 	if errPoll := c.poll(ctx, auth, provider, state, now, cachedToken); errPoll != nil {
 		if ctx.Err() != nil {
@@ -603,6 +597,78 @@ func (c *quotaHistoryCollector) collect(ctx context.Context, auth *coreauth.Auth
 		}
 		c.recordPollFailure(auth, provider, state, now, errPoll)
 	}
+}
+
+// prepareAntigravityPoll gates an Antigravity poll so idle accounts are not
+// woken: background polls need an unexpired cached token plus new inference
+// activity (or one baseline), except a single-account cooldown recheck on the
+// active account which may refresh via the manager. Returns the token to use
+// (empty on manual pollNow), an optional completion callback, and whether to poll.
+func (c *quotaHistoryCollector) prepareAntigravityPoll(ctx context.Context, auth *coreauth.Auth, state *quotaHistoryAuthState, now time.Time, pollNow bool) (string, func(), bool) {
+	mgr := c.antigravityManager()
+	if pollNow {
+		state.baselineAttempted = true
+		var done func()
+		if mgr != nil {
+			done = func() { mgr.NoteAntigravityQuotaPollDone(auth.ID) }
+		}
+		return "", done, true
+	}
+	// Check the poll schedule before touching guard state or refreshing tokens.
+	if !state.scheduledPollAt.IsZero() {
+		if now.Before(state.scheduledPollAt) {
+			return "", nil, false
+		}
+	} else if !state.lastSample.IsZero() && now.Sub(state.lastSample) < c.pollInterval {
+		return "", nil, false
+	}
+
+	cached, hasCached := quotaHistoryCachedAntigravityToken(auth, now)
+	hasActivity := quotaHistoryAntigravityHasActivity(auth, state)
+	recheck := mgr != nil && mgr.AntigravityQuotaRecheckDue(auth.ID)
+	if !recheck {
+		if !hasCached {
+			return "", nil, false
+		}
+		if !hasActivity {
+			if !state.lastSample.IsZero() || state.baselineAttempted {
+				return "", nil, false
+			}
+			state.baselineAttempted = true
+			if c.store != nil {
+				hasHistory, errHas := c.store.HasSample(auth.ID, now.Add(-quotaHistoryRetention), now)
+				if errHas != nil {
+					c.logEntry(auth, "antigravity").WithError(errHas).Warn("quota history: failed to check retained history for baseline poll")
+					return "", nil, false
+				}
+				if hasHistory {
+					return "", nil, false
+				}
+			}
+		}
+	}
+	var done func()
+	if mgr != nil {
+		if !mgr.AntigravityQuotaPollAllowed(auth.ID, !recheck && !hasActivity) {
+			return "", nil, false
+		}
+		done = func() { mgr.NoteAntigravityQuotaPollDone(auth.ID) }
+	}
+	if !hasCached {
+		refreshed, errRefresh := mgr.RefreshAntigravityForQuotaRecheck(ctx, auth)
+		if errRefresh != nil {
+			if done != nil {
+				done()
+			}
+			if ctx.Err() == nil {
+				c.recordPollFailure(auth, "antigravity", state, now, errRefresh)
+			}
+			return "", nil, false
+		}
+		cached = refreshed
+	}
+	state.baselineAttempted = true
+	return cached, done, true
 }
 
 // recordHeaderSample records the passive header snapshot when it is newer than
@@ -874,6 +940,19 @@ func (c *quotaHistoryCollector) record(ctx context.Context, auth *coreauth.Auth,
 		}
 		if c.resetCooldown != nil {
 			c.resetCooldown(ctx, auth)
+		}
+		if provider == "antigravity" {
+			if mgr := c.antigravityManager(); mgr != nil {
+				// Antigravity early resets apply to all accounts at once; clear cached
+				// windows on inactive accounts so their next poll won't re-trigger it.
+				for _, id := range mgr.ResetAntigravityQuotaPool(ctx) {
+					if id != auth.ID {
+						if other := c.states[id]; other != nil {
+							other.windows = nil
+						}
+					}
+				}
+			}
 		}
 	}
 	// Advance the schedule even if the write fails, so a broken disk does not

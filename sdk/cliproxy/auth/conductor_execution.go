@@ -1890,8 +1890,8 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 		}
 		providers = filtered
 	}
-	auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
-	if errPick == nil || isSchedulerRejectError(errPick) || ctx == nil || ctx.Err() != nil || !slices.Contains(providers, "antigravity") {
+	auth, executor, provider, errPick := m.pickNextMixedGuarded(ctx, providers, routeModel, pickOpts, tried)
+	if errPick == nil || isSchedulerRejectError(errPick) || isRequestStopError(errPick) || ctx == nil || ctx.Err() != nil || !slices.Contains(providers, "antigravity") {
 		return auth, executor, provider, errPick
 	}
 	if pinnedAuthIDFromMetadata(pickOpts.Metadata) != "" || !m.lazyAntigravityCatalogEnabled() {
@@ -1899,7 +1899,7 @@ func (m *Manager) pickNextMixedWithLazyDiscovery(ctx context.Context, providers 
 	}
 	discoveryCtx := withLazyAntigravityCatalogExcludedAuths(ctx, tried)
 	m.EnsureLazyAntigravityCatalog(discoveryCtx, routeModel)
-	return m.pickNextMixed(ctx, providers, routeModel, pickOpts, tried)
+	return m.pickNextMixedGuarded(ctx, providers, routeModel, pickOpts, tried)
 }
 
 func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, maxRetryCredentials int, retryRound int, defaultRequestRetry int) (cliproxyexecutor.Response, error) {
