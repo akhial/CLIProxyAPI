@@ -60,11 +60,22 @@ Its `README.md` records the running version and the latest backup.
 - Follow each repo's `AGENTS.md` (backend: gofmt, no `/v0/management` changes, no
   standalone `internal/translator/` changes, `github.com/MoeForge/moego/{json,regexp,base64}`
   instead of the standard packages since v8.0.74; UI: all seven locales, `bun run verify`).
-- **Never delete, skip or weaken tests**, with one exception: an upstream test that
-  only pins an artificial UI delay or animation timing (for example a minimum
-  splash time) that contradicts fork behaviour. Keep the fork's behaviour and remove
-  just that test case, together with the delay, in the fork commit that owns the
-  behaviour; say so in its commit message.
+- **Fork behaviour is canonical in tests.** An upstream test that asserts behaviour a
+  fork feature changes on purpose (an Antigravity request that is not ACP being
+  served, an artificial UI delay such as a minimum splash time) is deleted. Confirm it
+  first: the test passes on the pure upstream tag, and passes on the fork with that
+  behaviour switched off (for ACP, make `ValidateAntigravityACPRequest`,
+  `filterAntigravityACPProviders` and `RejectVerifyInference` return early in a
+  scratch worktree). Backend Antigravity ones go in the
+  `test(antigravity): drop upstream tests …` commit above #15–#19 and in
+  `fork/dropped-upstream-tests.tsv` (a fork commit lower down would conflict with
+  #15–#19 on every rebase); on a rebase conflict in one of them, keep it deleted. Others
+  go in the fork commit that owns the behaviour, said in its commit message. A test
+  whose premise is only a changed default may instead set that default explicitly
+  (`TestAntigravityPoolOwnership` turns pooling off). Never delete, skip or weaken a
+  test for any other reason: a failure the fork doesn't intend is a bug to fix, and
+  one that also fails on the pure tag is upstream's (see *Runtime notes* for the
+  known flaky ones).
 
 ## Weekly routine
 
@@ -114,7 +125,9 @@ Allow 30–60 minutes when nothing conflicts.
    `backups/pre-upgrade-<ts>/`. It then swaps the image and UI while the container
    is stopped and health-checks the result: API, image ID, served UI bytes, quota
    history, unchanged routing strategy, collector started. **If any check fails it
-   restores the previous files and container automatically.** A UI-only change
+   restores the previous files and container automatically.** A config change goes
+   the same way, with `--set <dotted.path>=<value>` (repeatable): never edit
+   `config/config.yaml` by hand. A UI-only change
    takes the same path: commit and push it to the UI's `main`, run
    `build-release.sh`, deploy with `upgrade.sh`. Never build `management.html` by
    hand or copy one into `static/`: its version would not follow the
@@ -150,9 +163,9 @@ It writes a report to a new thread on every run.
 **It deploys nothing when** the preflight fails, a conflict or failure can't be
 fixed without changing fork behaviour, or checks still fail. In those cases it
 pushes the work in progress to `origin` as branch `sync/<tag>` for review, and
-leaves `main` and production untouched. Cosmetic UI timing (artificial delays,
-splash duration, animations) is never a reason to stop: see the test rule under
-*Rules*.
+leaves `main` and production untouched. An upstream test that asserts behaviour a
+fork feature changes on purpose is never a reason to stop: it is deleted, see the
+test rule under *Rules*.
 
 Pause or change it from T3's scheduled tasks. If you fix things by hand, do it on
 `main` before the next run: the task refuses to start when local `main` differs
@@ -168,7 +181,7 @@ Backend:
 
 | File | Fork change |
 |---|---|
-| `sdk/cliproxy/auth/selector.go` | `WeightedRoundRobinSelector.resetBoost` field. `SessionAffinitySelector.Pick` calls `withoutFableExcluded` right after setting its metadata (unless `rebind-on: never`). |
+| `sdk/cliproxy/auth/selector.go` | `WeightedRoundRobinSelector.resetBoost` field. `SessionAffinitySelector.Pick` calls `withoutFableExcluded` right after setting its metadata, unless `s.rebindNeverForModel(model)` (`rebind-on: never`, globally or, since v8.1.10, for that model through `rebind-on-models`). |
 | `sdk/cliproxy/auth/selector_weighted.go` | `reserveForRequest` (bare selector and session affinity, since v8.0.62) calls `s.reserveWeeklyResetScoped(ctx, model, …)` instead of `reserveScoped`: unbound picks are ranked with the route model, bound and pinned picks keep configured weights. |
 | `sdk/cliproxy/auth/scheduler_weighted.go`, `scheduler.go` | `pickWeightedPoolLocked` takes the request `model` (both call sites in `scheduler.go` pass it) and runs `s.weeklyResetPoolLocked(model, …)` on unpinned pools; quota data comes from the newest auth snapshot. **Rule: wherever upstream reserves weighted-round-robin credit, the ranking must be applied.** The helpers live in `weekly_reset_boost.go`. |
 | `sdk/cliproxy/service_config.go` | `weekly-reset-weighted-round-robin` / `weekly-reset-wrr` in the strategy switch, built with `NewWeeklyResetWeightedRoundRobinSelector()`, or `NewFableResetWeightedRoundRobinSelector()` with `routing.fable-reset-target: true` (`routingRuntimeState.fableResetTarget`). Both weighted strategies go through `ReuseWeightedRoundRobinSelector`, which keeps upstream's reuse of the existing selector on reloads only when it ranks the same way (so switching back to `weighted-round-robin` drops the ranking). |
@@ -180,6 +193,9 @@ Backend:
 | `sdk/api/handlers/openai/codex_client_models.go`, `…_test.go` | `filterCodexClientModelsByProvider` and `TestOpenAIModelsProviderCatalog`. |
 | `sdk/api/handlers/handlers_execution.go`, `handlers_stream.go` | `filterAntigravityACPProviders` runs right before each `AuthManager.Execute`/`ExecuteCount`/`ExecuteStream` call, after upstream's early diversions (route plugin executor and, since v8.1.6, the Home local-executor `grant` block), so only the AuthManager path drops Antigravity for non-ACP requests. |
 | `sdk/cliproxy/auth/conductor_execution.go` | `VerifyInference` asks the executor's `RejectVerifyInference` before resolving the route model. |
+| `sdk/cliproxy/auth/selector.go`, `scheduler.go` (#17) | Expiry checks in `isAuthBlockedForModelWithOptions`, `isCredentialBlocked` and `demoteExpiredTokensLocked` skip a credential for which `antigravityAllowsExpiredOnDemandRefresh` (in the fork's `antigravity_ondemand_refresh.go`) holds: lazy refresh mode only. |
+| `sdk/cliproxy/auth/conductor_cooldown.go`, `conductor.go` (#17) | `storeAntigravityLazyRefresh(cfg)` right after `m.runtimeConfig.Store` in `setConfigSnapshotLocked`, and `(nil)` in `NewManager`. |
+| `sdk/cliproxy/service_models.go` (#17) | In lazy refresh mode, a cold-start Antigravity credential with an expired token and no stored hints registers the static Gemini catalog. |
 
 UI:
 
@@ -200,6 +216,7 @@ UI:
 | `src/types/routing.ts`, `src/services/api/routing.ts`, `src/features/routing/logic.ts`, `routing/components/{PolicyPanel,MemberCard,WeightDialog}.tsx` | Routing page: `weekly-reset-weighted-round-robin` (and `weekly-reset-wrr`) is in `ROUTING_STRATEGIES` and `normalizeRoutingStrategy`, and counts as weighted through `isWeightedRoutingStrategy` (weight badges, weight dialog, traffic shares). Without it the page shows production's strategy as round-robin. `tests/routingWeeklyReset.test.ts` covers it. |
 | `src/features/quota/QuotaPage.module.scss`, `src/services/api/index.ts` | Row skeleton style and the `quotaHistory` export. |
 | `tests/authFileCooldowns.test.ts` | A `label()` helper compares translations as React renders them (escaped quotes and apostrophes). New upstream assertions that compare raw `i18n.t(…)` with markup get it too. |
+| `src/features/quota/providers/codex/confirmResetCredit.tsx`, `tests/confirmResetCredit.test.ts`, `codex_quota.reset_confirm_message` in the locales | No credit picker (upstream's since v1.29.5): the confirmation is the plain message (upstream's v1.29.2 text, restored in all seven locales) and redeems the soonest-expiring credit, picked again on confirm. `ResetCreditPicker.*` is deleted; its two strings stay unused in the locales so upstream edits to them rebase cleanly. The test file's picker cases are replaced by the fork's. |
 | `src/utils/quota/relativeTime.ts`, `tests/quotaRelativeTime.test.ts` | Days start at 48 h, so a reset 24–47 h away reads in hours and shows whether it is inside the 36 h priority window; the upstream test matches. |
 
 ## Watch list in upstream release notes
@@ -272,6 +289,13 @@ Older images stay local until pruned, so rolling back the image is instant.
 
 - `management.disable-auto-update-panel: true` must stay set. Otherwise the
   backend downloads the official UI over the fork UI every few hours.
+- `oauth.providers.antigravity.refresh-mode: lazy` must stay set (added with
+  `upgrade.sh --set` in the v8.1.17 deploy). It stops upstream's background
+  Antigravity token refresh and model probes, and turns on the fork's on-demand
+  selection (#17): an Antigravity credential with an expired token stays selectable
+  and is refreshed by the request that picks it. Upstream's lazy mode alone only wakes
+  credentials one at a time until one works, so routing would stick to the warm one.
+  Without the setting, Antigravity behaves as upstream (refresh 30 min before expiry).
 - Quota history lives in `config/quota-history/` (root-owned, 35-day retention).
   `reset-grants.json` there holds each Claude account's banked resets (the
   `cedar_ember` block of `/api/oauth/usage`). The collector reads an account once,
@@ -328,28 +352,35 @@ Older images stay local until pruned, so rolling back the image is instant.
     request whose model contains `fable` goes to it alone. Other models skip it
     once weekly used + (100 − Fable used)/2 ≥ 100, unless it is the only candidate.
     This outranks session affinity: a session bound to an account it keeps the
-    request off is rebound (except with `session-affinity-rebind-on: never`).
+    request off is rebound (except with `session-affinity-rebind-on: never`, globally or for that
+    model through `session-affinity-rebind-on-models`).
     Claude headers have no Fable window, so the collector polls Claude usage every
     interval even while header samples arrive.
     When its Fable is used up, the next account becomes the target and the UI's ⚡
     lights up; a claim through `api-call` clears the hint until the re-read.
     Chosen by simulation: it claims about two more resets per
     heavy week than plain weekly-reset routing.
+- The Antigravity ACP User-Agent (`internal/misc/antigravity_acp.go`) pins the
+  version and build changelist of the `agy` that T3 Code installs on baghdad
+  (`/srv/work/.t3/tools/antigravity-acp/linux-x64/`, active release in
+  `active.json`). Version: `<binary> --version`. Changelist: the binary's build
+  stamp, `strings -n 6 <binary> | grep -o -m1 'google_src/files/[0-9]*' | cut -d/ -f3`.
+  When T3 Code updates `agy`, bump both with a fixup to the ACP commit and its test.
 - Upstream's `sdk/cliproxy` tests `TestHandleAuthUpdates_SameRevisionWait…`,
   `TestEndToEndAuthFileReplacement…` and `TestServiceHeartbeatFailover…` are
-  timing-sensitive and flake on unmodified upstream too; `verify.sh` retries that
-  package once.
+  timing-sensitive and flake on unmodified upstream too; `verify.sh` runs every
+  package and retries a failing one once.
 - Since v8.0.56, upstream's `internal/api` test
   `TestServerResponsesWebsocketReauthorizesEachTurn` also flakes on unmodified
   upstream (about half of runs): its temp-dir cleanup races a request log that is
-  still being written (`directory not empty`). `verify.sh` doesn't retry it;
-  re-run `verify.sh`.
+  still being written (`directory not empty`); the package retry covers it.
 
 ## Scripts
 
 | Script | Purpose |
 |---|---|
 | `fork/sync-upstream.sh <repo> [tag]` | Rebase the fork stack onto an upstream tag on `sync/<tag>`, then verify. |
+| `fork/config-set.py <in> <out> <path>=<value>…` | Used by `upgrade.sh --set`: adds or changes scalar keys by dotted path and keeps the rest of the file byte for byte; refuses lists and anything that doesn't parse back to exactly the requested change. |
 | `fork/verify.sh <repo> [base]` | The checks: backend gofmt, vet, tests, build; UI `bun run verify`. |
 | `fork/build-release.sh [ui-repo]` | Build the image and UI from both `main` branches and smoke-test them. |
-| `fork/upgrade.sh --image … [--ui …] [--check]` | Atomic production upgrade with automatic rollback. For rehearsals against a copy, set `PROD`, `CONTAINER`, `BASE` and `PUBLIC`. |
+| `fork/upgrade.sh --image … [--ui …] [--set path=value]… [--check]` | Atomic production upgrade with automatic rollback. `--set` stages a `config.yaml` change that ships with the image, is checked through the management API and rolls back with it (not for secrets: values are logged). For rehearsals against a copy, set `PROD`, `CONTAINER`, `BASE` and `PUBLIC`. |
