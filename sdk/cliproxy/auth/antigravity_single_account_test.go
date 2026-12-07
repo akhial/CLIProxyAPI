@@ -1,0 +1,730 @@
+package auth
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+)
+
+type singleAccountStatusErr struct {
+	status     int
+	code       string
+	retryAfter *time.Duration
+}
+
+func (e singleAccountStatusErr) Error() string              { return e.code }
+func (e singleAccountStatusErr) StatusCode() int            { return e.status }
+func (e singleAccountStatusErr) ErrorCode() string          { return e.code }
+func (e singleAccountStatusErr) RetryAfter() *time.Duration { return e.retryAfter }
+
+type singleAccountExecutor struct {
+	mu      sync.Mutex
+	calls   []string
+	fail    func(authID string) error
+	stream  func(ctx context.Context, a *Auth) (*cliproxyexecutor.StreamResult, error)
+	refresh func(ctx context.Context, a *Auth) (*Auth, error)
+}
+
+func (e *singleAccountExecutor) Identifier() string { return "antigravity" }
+func (e *singleAccountExecutor) CountTokens(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, nil
+}
+func (e *singleAccountExecutor) HttpRequest(context.Context, *Auth, *http.Request) (*http.Response, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (e *singleAccountExecutor) Execute(_ context.Context, a *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	e.mu.Lock()
+	e.calls = append(e.calls, a.ID)
+	fail := e.fail
+	e.mu.Unlock()
+	if fail != nil {
+		if err := fail(a.ID); err != nil {
+			return cliproxyexecutor.Response{}, err
+		}
+	}
+	return cliproxyexecutor.Response{Payload: []byte(`{"ok":true}`)}, nil
+}
+
+func (e *singleAccountExecutor) ExecuteStream(ctx context.Context, a *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	e.mu.Lock()
+	e.calls = append(e.calls, a.ID)
+	stream := e.stream
+	e.mu.Unlock()
+	if stream != nil {
+		return stream(ctx, a)
+	}
+	return nil, errors.New("not implemented")
+}
+
+func (e *singleAccountExecutor) Refresh(ctx context.Context, a *Auth) (*Auth, error) {
+	e.mu.Lock()
+	refresh := e.refresh
+	e.mu.Unlock()
+	if refresh != nil {
+		return refresh(ctx, a)
+	}
+	return a, nil
+}
+
+func (e *singleAccountExecutor) setFail(fail func(authID string) error) {
+	e.mu.Lock()
+	e.fail = fail
+	e.mu.Unlock()
+}
+
+func (e *singleAccountExecutor) takeCalls() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	calls := e.calls
+	e.calls = nil
+	return calls
+}
+
+const singleAccountModel = "gemini-single-account-test"
+
+func registerAntigravityAuth(t *testing.T, manager *Manager, id string, models ...string) *Auth {
+	t.Helper()
+	auth := &Auth{
+		ID:       id,
+		Provider: "antigravity",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"type":         "antigravity",
+			"access_token": "token-" + id,
+			"expired":      time.Now().Add(time.Hour).Format(time.RFC3339),
+		},
+	}
+	if _, err := manager.Register(context.Background(), auth); err != nil {
+		t.Fatalf("Register(%s): %v", id, err)
+	}
+	if len(models) > 0 {
+		infos := make([]*registry.ModelInfo, len(models))
+		for i, m := range models {
+			infos[i] = &registry.ModelInfo{ID: m}
+		}
+		registry.GetGlobalRegistry().RegisterClient(id, "antigravity", infos)
+	}
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(id)
+		clearQuotaHints(id)
+	})
+	return auth
+}
+
+func newSingleAccountManager(t *testing.T, ids ...string) (*Manager, *singleAccountExecutor) {
+	t.Helper()
+	manager := NewManager(nil, &RoundRobinSelector{}, nil)
+	cfg := &internalconfig.Config{}
+	cfg.Antigravity.SingleAccount = true
+	manager.SetConfig(cfg)
+	exec := &singleAccountExecutor{}
+	manager.RegisterExecutor(exec)
+	for _, id := range ids {
+		registerAntigravityAuth(t, manager, id, singleAccountModel)
+	}
+	return manager, exec
+}
+
+func executeSingleAccount(manager *Manager) error {
+	_, err := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: singleAccountModel}, cliproxyexecutor.Options{})
+	return err
+}
+
+func idleSingleAccount(manager *Manager, d time.Duration) {
+	g := &manager.antigravityGuard
+	g.mu.Lock()
+	g.lastUsed = g.lastUsed.Add(-d)
+	g.mu.Unlock()
+}
+
+func quotaErr(reset time.Duration) error {
+	return singleAccountStatusErr{status: http.StatusTooManyRequests, code: "RESOURCE_EXHAUSTED", retryAfter: &reset}
+}
+
+func putAuthInQuotaCooldown(manager *Manager, authID string, d time.Duration) {
+	manager.MarkResult(context.Background(), Result{
+		AuthID:     authID,
+		Provider:   "antigravity",
+		Model:      singleAccountModel,
+		Error:      &Error{Code: "RESOURCE_EXHAUSTED", HTTPStatus: http.StatusTooManyRequests},
+		RetryAfter: &d,
+	})
+}
+
+// putActiveInCooldown warms one account, fails its next request with failErr,
+// asserts the failure was not retried on another account, and returns its ID.
+func putActiveInCooldown(t *testing.T, manager *Manager, exec *singleAccountExecutor, failErr error) string {
+	t.Helper()
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("initial request: %v", err)
+	}
+	first := exec.takeCalls()[0]
+	exec.setFail(func(authID string) error {
+		if authID == first {
+			return failErr
+		}
+		return nil
+	})
+	if err := executeSingleAccount(manager); err == nil {
+		t.Fatal("request on failing account succeeded, want error")
+	}
+	assertCalls(t, exec, first)
+	return first
+}
+
+func assertCalls(t *testing.T, exec *singleAccountExecutor, want ...string) {
+	t.Helper()
+	if calls := exec.takeCalls(); !slices.Equal(calls, want) {
+		t.Fatalf("calls = %v, want %v", calls, want)
+	}
+}
+
+func assertBlockedLocally(t *testing.T, manager *Manager, exec *singleAccountExecutor, why string) {
+	t.Helper()
+	if err := executeSingleAccount(manager); err == nil {
+		t.Fatalf("request succeeded (%s), want local cooldown error", why)
+	}
+	assertCalls(t, exec)
+}
+
+func assertHaltedErr(t *testing.T, err error) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), "restart the proxy") {
+		t.Fatalf("error = %v, want the halt error", err)
+	}
+}
+
+func otherID(first, a, b string) string {
+	if first == a {
+		return b
+	}
+	return a
+}
+
+func TestAntigravitySingleAccount_StaysOnOneAccount(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-stay-a", "sa-stay-b")
+	for i := range 4 {
+		if err := executeSingleAccount(manager); err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+	}
+	calls := exec.takeCalls()
+	if len(calls) != 4 {
+		t.Fatalf("calls = %v, want 4", calls)
+	}
+	for _, id := range calls {
+		if id != calls[0] {
+			t.Fatalf("calls = %v, want one account (round-robin would alternate)", calls)
+		}
+	}
+}
+
+func TestAntigravitySingleAccount_LongQuotaCooldownSwitchesOnlyAfterIdle(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-long-a", "sa-long-b")
+	first := putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
+
+	idleSingleAccount(manager, 9*time.Minute)
+	assertBlockedLocally(t, manager, exec, "within 10 minutes")
+
+	idleSingleAccount(manager, 2*time.Minute)
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("request after 10 minutes: %v", err)
+	}
+	assertCalls(t, exec, otherID(first, "sa-long-a", "sa-long-b"))
+}
+
+func TestAntigravitySingleAccount_ShortQuotaCooldownWaits(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-short-a", "sa-short-b")
+	putActiveInCooldown(t, manager, exec, quotaErr(25*time.Minute))
+
+	idleSingleAccount(manager, 11*time.Minute)
+	assertBlockedLocally(t, manager, exec, "reset under 30 minutes away")
+}
+
+func TestAntigravitySingleAccount_RunningRequestBlocksSwitch(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-busy-a", "sa-busy-b")
+	first := putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
+
+	stream := manager.beginInFlight("antigravity")
+	idleSingleAccount(manager, 11*time.Minute)
+	assertBlockedLocally(t, manager, exec, "another Antigravity request is running")
+
+	stream.end()
+	// Ending the stream renews lastUsed, so an immediate request stays on the active account.
+	assertBlockedLocally(t, manager, exec, "immediately after stream ended")
+
+	idleSingleAccount(manager, 11*time.Minute)
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("request 10 minutes after stream ended: %v", err)
+	}
+	assertCalls(t, exec, otherID(first, "sa-busy-a", "sa-busy-b"))
+}
+
+func TestAntigravitySingleAccount_FirstPickHasEarliestWeeklyReset(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-rank-a", "sa-rank-b", "sa-rank-c")
+	now := time.Now()
+	SetWeeklyQuotaHint("sa-rank-a", WeeklyQuota{ResetAt: now.Add(5 * 24 * time.Hour), UsedPercent: 10}, now)
+	SetWeeklyQuotaHint("sa-rank-b", WeeklyQuota{ResetAt: now.Add(2 * 24 * time.Hour), UsedPercent: 40}, now)
+	SetWeeklyQuotaHint("sa-rank-c", WeeklyQuota{ResetAt: now.Add(24 * time.Hour), UsedPercent: 100}, now)
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	assertCalls(t, exec, "sa-rank-b")
+}
+
+func TestAntigravitySingleAccount_TOSViolationStopsAntigravity(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-tos-a", "sa-tos-b")
+	exec.setFail(func(string) error {
+		return singleAccountStatusErr{status: http.StatusForbidden, code: "tos_violation"}
+	})
+	if err := executeSingleAccount(manager); err == nil {
+		t.Fatal("request succeeded, want the TOS error")
+	}
+	if calls := exec.takeCalls(); len(calls) != 1 {
+		t.Fatalf("calls = %v, want one", calls)
+	}
+	exec.setFail(nil)
+	assertHaltedErr(t, executeSingleAccount(manager))
+	assertCalls(t, exec)
+}
+
+func TestAntigravitySingleAccount_DisabledKeepsRoundRobin(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-off-a", "sa-off-b")
+	manager.SetConfig(&internalconfig.Config{})
+	for i := range 2 {
+		if err := executeSingleAccount(manager); err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+	}
+	if calls := exec.takeCalls(); len(calls) != 2 || calls[0] == calls[1] {
+		t.Fatalf("calls = %v, want both accounts", calls)
+	}
+}
+
+func TestAntigravitySingleAccount_RevokedGrantOnRefreshStopsAntigravity(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-revoked-a", "sa-revoked-b")
+	base, ok := manager.GetByID("sa-revoked-b")
+	if !ok {
+		t.Fatal("auth sa-revoked-b not registered")
+	}
+	_ = manager.recordRefreshFailure(context.Background(), base.ID, base, "", 0, false, time.Now(), antigravity.TerminalOAuthGrantError("invalid_grant: Token has been expired or revoked."))
+	assertHaltedErr(t, executeSingleAccount(manager))
+	assertCalls(t, exec)
+}
+
+func TestAntigravitySingleAccount_CapacityCooldownDoesNotSwitch(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-capacity-a", "sa-capacity-b")
+	hour := time.Hour
+	capacityErr := singleAccountStatusErr{
+		status:     http.StatusTooManyRequests,
+		code:       `{"error":{"details":[{"reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`,
+		retryAfter: &hour,
+	}
+	putActiveInCooldown(t, manager, exec, capacityErr)
+	idleSingleAccount(manager, 11*time.Minute)
+	assertBlockedLocally(t, manager, exec, "capacity is not account quota")
+}
+
+func TestAntigravitySingleAccount_AlternativeTargetQueryDoesNotSwitch(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-query-a", "sa-query-b")
+	first := putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
+	idleSingleAccount(manager, 11*time.Minute)
+	manager.HasAlternativeTargetForModel(context.Background(), []string{"antigravity"}, singleAccountModel, cliproxyexecutor.Options{}, first)
+	if active := manager.antigravityGuard.active; active != first {
+		t.Fatalf("active = %s after a query, want %s", active, first)
+	}
+}
+
+func TestAntigravitySingleAccount_StalePickIsRejected(t *testing.T) {
+	manager, _ := newSingleAccountManager(t, "sa-stale-a", "sa-stale-b")
+	manager.antigravityGuard.active = "sa-stale-b"
+	if err := manager.confirmAntigravityPick("sa-stale-a", time.Now()); err == nil {
+		t.Fatal("pick of a no longer active account accepted, want switch-wait error")
+	}
+	if err := manager.confirmAntigravityPick("sa-stale-b", time.Now()); err != nil {
+		t.Fatalf("pick of the active account: %v", err)
+	}
+	manager.antigravityGuard.halted = "sa-stale-a"
+	assertHaltedErr(t, manager.confirmAntigravityPick("sa-stale-b", time.Now()))
+}
+
+func TestAntigravitySingleAccount_DiscoveryKeepsAccountBusy(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-probe-a", "sa-probe-b")
+	putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
+
+	manager.runAntigravityDiscovery(context.Background(), "other-model", func(context.Context, string) {
+		idleSingleAccount(manager, 11*time.Minute)
+		assertBlockedLocally(t, manager, exec, "during a probe")
+	})
+
+	// The probe may have contacted the account, so it counts as a use.
+	assertBlockedLocally(t, manager, exec, "right after a probe")
+	idleSingleAccount(manager, 11*time.Minute)
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("request 10 minutes after the probe: %v", err)
+	}
+}
+
+func TestAntigravitySingleAccount_QuotaPollOnlyForActiveAccount(t *testing.T) {
+	manager, _ := newSingleAccountManager(t, "sa-poll-a", "sa-poll-b")
+	if !manager.AntigravityQuotaPollAllowed("sa-poll-b", false) {
+		t.Fatal("poll refused before any account is active")
+	}
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	active := manager.antigravityGuard.active
+	other := otherID(active, "sa-poll-a", "sa-poll-b")
+	if !manager.AntigravityQuotaPollAllowed(active, false) || manager.AntigravityQuotaPollAllowed(other, false) {
+		t.Fatalf("poll allowed: active %v, other %v; want true, false", manager.AntigravityQuotaPollAllowed(active, false), manager.AntigravityQuotaPollAllowed(other, false))
+	}
+	if !manager.AntigravityQuotaPollAllowed(other, true) {
+		t.Fatal("baseline poll of another account refused before a halt")
+	}
+	manager.antigravityGuard.halted = active
+	if manager.AntigravityQuotaPollAllowed(active, false) || manager.AntigravityQuotaPollAllowed(other, true) {
+		t.Fatal("poll allowed after a halt")
+	}
+}
+
+func TestAntigravitySingleAccount_EarlyQuotaResetClearsInactiveCooldownsAndHints(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-reset-a", "sa-reset-b", "sa-reset-c")
+	now := time.Now()
+	SetWeeklyQuotaHint("sa-reset-a", WeeklyQuota{ResetAt: now.Add(2 * 24 * time.Hour), UsedPercent: 20}, now)
+	SetWeeklyQuotaHint("sa-reset-b", WeeklyQuota{ResetAt: now.Add(5 * 24 * time.Hour), UsedPercent: 100}, now)
+	SetSessionQuotaHint("sa-reset-b", SessionQuota{Limited: true, UsedPercent: 100, ResetAt: now.Add(4 * time.Hour)}, now)
+	putAuthInQuotaCooldown(manager, "sa-reset-b", 5*time.Hour)
+
+	claude := &Auth{
+		ID:             "sa-reset-claude",
+		Provider:       "claude",
+		Status:         StatusError,
+		Unavailable:    true,
+		NextRetryAfter: now.Add(3 * time.Hour),
+		Quota:          QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: now.Add(3 * time.Hour)},
+	}
+	if _, err := manager.Register(context.Background(), claude); err != nil {
+		t.Fatalf("Register(claude): %v", err)
+	}
+	SetWeeklyQuotaHint(claude.ID, WeeklyQuota{ResetAt: now.Add(3 * 24 * time.Hour), UsedPercent: 100}, now)
+	t.Cleanup(func() { clearQuotaHints(claude.ID) })
+
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("initial request: %v", err)
+	}
+	assertCalls(t, exec, "sa-reset-a")
+
+	if resetIDs := manager.ResetAntigravityQuotaPool(context.Background()); len(resetIDs) != 3 {
+		t.Fatalf("ResetAntigravityQuotaPool() = %v, want 3 Antigravity IDs", resetIDs)
+	}
+	if _, _, ok := WeeklyQuotaHint("sa-reset-b"); ok {
+		t.Fatal("sa-reset-b weekly hint still present after pool-wide reset")
+	}
+	if _, _, ok := SessionQuotaHint("sa-reset-b"); ok {
+		t.Fatal("sa-reset-b session hint still present after pool-wide reset")
+	}
+	if b, _ := manager.GetByID("sa-reset-b"); len(CooldownSnapshotForAuth(b, time.Now())) != 0 {
+		t.Fatalf("sa-reset-b cooldowns = %+v, want none", CooldownSnapshotForAuth(b, time.Now()))
+	}
+	if c, _ := manager.GetByID(claude.ID); len(CooldownSnapshotForAuth(c, time.Now())) == 0 {
+		t.Fatal("claude cooldown was lifted by Antigravity pool reset")
+	}
+	if _, _, ok := WeeklyQuotaHint(claude.ID); !ok {
+		t.Fatal("claude weekly hint was cleared by Antigravity pool reset")
+	}
+
+	// Give C a post-reset exhausted hint so B (unknown/fresh) must outrank C once A runs out.
+	SetWeeklyQuotaHint("sa-reset-c", WeeklyQuota{ResetAt: now.Add(6 * 24 * time.Hour), UsedPercent: 100}, now.Add(time.Minute))
+	exec.setFail(func(authID string) error {
+		if authID == "sa-reset-a" {
+			return quotaErr(5 * time.Hour)
+		}
+		return nil
+	})
+	if err := executeSingleAccount(manager); err == nil {
+		t.Fatal("request on exhausted A succeeded, want quota error")
+	}
+	assertCalls(t, exec, "sa-reset-a")
+
+	idleSingleAccount(manager, 11*time.Minute)
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("request after switch: %v", err)
+	}
+	assertCalls(t, exec, "sa-reset-b")
+}
+
+func TestAntigravitySingleAccount_EarlyQuotaResetNoOpWhenDisabled(t *testing.T) {
+	manager, _ := newSingleAccountManager(t, "sa-reset-off-a", "sa-reset-off-b")
+	manager.SetConfig(&internalconfig.Config{})
+	now := time.Now()
+	SetWeeklyQuotaHint("sa-reset-off-b", WeeklyQuota{ResetAt: now.Add(5 * 24 * time.Hour), UsedPercent: 100}, now)
+	putAuthInQuotaCooldown(manager, "sa-reset-off-b", 5*time.Hour)
+
+	if ids := manager.ResetAntigravityQuotaPool(context.Background()); len(ids) != 0 {
+		t.Fatalf("ResetAntigravityQuotaPool() = %v when disabled, want empty", ids)
+	}
+	if _, _, ok := WeeklyQuotaHint("sa-reset-off-b"); !ok {
+		t.Fatal("hint cleared when single-account mode is disabled")
+	}
+	if b, _ := manager.GetByID("sa-reset-off-b"); len(CooldownSnapshotForAuth(b, time.Now())) == 0 {
+		t.Fatal("cooldown lifted when single-account mode is disabled")
+	}
+}
+
+func TestAntigravitySingleAccount_QuotaRecheckDue(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-recheck-a")
+	first := putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
+
+	assertBlockedLocally(t, manager, exec, "refused request refreshes lastRequest")
+	if !manager.AntigravityQuotaRecheckDue(first) {
+		t.Fatal("AntigravityQuotaRecheckDue(active) = false, want true when no alternative exists")
+	}
+	if manager.AntigravityQuotaRecheckDue("sa-recheck-other") {
+		t.Fatal("AntigravityQuotaRecheckDue(inactive) = true, want false")
+	}
+
+	// Stale lastRequest (>15m ago) stops background rechecks until another request arrives.
+	manager.antigravityGuard.mu.Lock()
+	manager.antigravityGuard.lastRequest = time.Now().Add(-16 * time.Minute)
+	manager.antigravityGuard.mu.Unlock()
+	if manager.AntigravityQuotaRecheckDue(first) {
+		t.Fatal("AntigravityQuotaRecheckDue() = true after 15m without requests, want false")
+	}
+	_ = executeSingleAccount(manager)
+	if !manager.AntigravityQuotaRecheckDue(first) {
+		t.Fatal("AntigravityQuotaRecheckDue() = false after fresh refused request, want true")
+	}
+
+	// An available second account suppresses recheck so the normal switch takes over.
+	registerAntigravityAuth(t, manager, "sa-recheck-b", singleAccountModel)
+	if manager.AntigravityQuotaRecheckDue(first) {
+		t.Fatal("AntigravityQuotaRecheckDue() = true when another account can take over, want false")
+	}
+
+	// Once B is also in quota cooldown, recheck is due again so an early reset revives the pool.
+	putAuthInQuotaCooldown(manager, "sa-recheck-b", 5*time.Hour)
+	if !manager.AntigravityQuotaRecheckDue(first) {
+		t.Fatal("AntigravityQuotaRecheckDue() = false when all alternatives are blocked, want true")
+	}
+
+	manager.SetConfig(&internalconfig.Config{})
+	if manager.AntigravityQuotaRecheckDue(first) {
+		t.Fatal("AntigravityQuotaRecheckDue() = true when single-account mode is disabled, want false")
+	}
+}
+
+func TestAntigravitySingleAccount_RefreshForQuotaRecheck(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-ref-a", "sa-ref-b")
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("initial request: %v", err)
+	}
+	active := exec.takeCalls()[0]
+	inactive := otherID(active, "sa-ref-a", "sa-ref-b")
+
+	var refreshedIDs []string
+	exec.refresh = func(_ context.Context, a *Auth) (*Auth, error) {
+		refreshedIDs = append(refreshedIDs, a.ID)
+		cloned := a.Clone()
+		cloned.Metadata["access_token"] = "fresh-" + a.ID
+		cloned.Metadata["expired"] = time.Now().Add(time.Hour).Format(time.RFC3339)
+		return cloned, nil
+	}
+
+	inactiveAuth, _ := manager.GetByID(inactive)
+	if _, err := manager.RefreshAntigravityForQuotaRecheck(context.Background(), inactiveAuth); err == nil {
+		t.Fatal("RefreshAntigravityForQuotaRecheck(inactive) succeeded, want error")
+	}
+	if len(refreshedIDs) != 0 {
+		t.Fatalf("refreshed = %v, want none for inactive account", refreshedIDs)
+	}
+
+	activeAuth, _ := manager.GetByID(active)
+	token, err := manager.RefreshAntigravityForQuotaRecheck(context.Background(), activeAuth)
+	if err != nil {
+		t.Fatalf("RefreshAntigravityForQuotaRecheck(active): %v", err)
+	}
+	if token != "fresh-"+active || !slices.Equal(refreshedIDs, []string{active}) {
+		t.Fatalf("token = %q, refreshed = %v; want fresh-%s, [%s]", token, refreshedIDs, active, active)
+	}
+}
+
+func TestAntigravitySingleAccount_QuotaPollRenewsLastUsed(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-polluse-a", "sa-polluse-b")
+	first := putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
+	other := otherID(first, "sa-polluse-a", "sa-polluse-b")
+
+	idleSingleAccount(manager, 11*time.Minute)
+	if !manager.AntigravityQuotaPollAllowed(first, false) {
+		t.Fatal("poll of active account refused")
+	}
+	assertBlockedLocally(t, manager, exec, "immediately after active account poll")
+
+	idleSingleAccount(manager, 11*time.Minute)
+	manager.NoteAntigravityQuotaPollDone(first)
+	assertBlockedLocally(t, manager, exec, "immediately after poll finished")
+
+	// A baseline poll of a non-active account must not renew the active account's lastUsed.
+	idleSingleAccount(manager, 11*time.Minute)
+	if !manager.AntigravityQuotaPollAllowed(other, true) {
+		t.Fatal("baseline poll of non-active account refused")
+	}
+	manager.NoteAntigravityQuotaPollDone(other)
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("request after baseline poll on non-active account: %v", err)
+	}
+	assertCalls(t, exec, other)
+}
+
+func TestAntigravitySingleAccount_CancelledStreamRenewsLastUsed(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-cancel-a", "sa-cancel-b")
+	chunkSent := make(chan struct{})
+	exec.stream = func(ctx context.Context, _ *Auth) (*cliproxyexecutor.StreamResult, error) {
+		ch := make(chan cliproxyexecutor.StreamChunk, 1)
+		ch <- cliproxyexecutor.StreamChunk{Payload: []byte(`{"delta":"hi"}`)}
+		close(chunkSent)
+		go func() {
+			<-ctx.Done()
+			close(ch)
+		}()
+		return &cliproxyexecutor.StreamResult{Chunks: ch}, nil
+	}
+
+	streamCtx, cancel := context.WithCancel(context.Background())
+	res, err := manager.ExecuteStream(streamCtx, []string{"antigravity"}, cliproxyexecutor.Request{Model: singleAccountModel}, cliproxyexecutor.Options{})
+	if err != nil {
+		t.Fatalf("ExecuteStream: %v", err)
+	}
+	<-chunkSent
+	if _, ok := <-res.Chunks; !ok {
+		t.Fatal("stream closed before first chunk")
+	}
+	first := exec.takeCalls()[0]
+
+	// Another request puts A into a 5h cooldown while the stream runs past 10 minutes.
+	exec.setFail(func(authID string) error {
+		if authID == first {
+			return quotaErr(5 * time.Hour)
+		}
+		return nil
+	})
+	if err := executeSingleAccount(manager); err == nil {
+		t.Fatal("expected quota error on active account")
+	}
+	assertCalls(t, exec, first)
+	idleSingleAccount(manager, 11*time.Minute)
+
+	// Cancel and wait for the wrapped stream to drain so scope.end() has completed.
+	cancel()
+	for range res.Chunks {
+	}
+
+	assertBlockedLocally(t, manager, exec, "immediately after cancelled stream")
+
+	idleSingleAccount(manager, 11*time.Minute)
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("request 10 minutes after cancelled stream: %v", err)
+	}
+	assertCalls(t, exec, otherID(first, "sa-cancel-a", "sa-cancel-b"))
+}
+
+func TestAntigravitySingleAccount_SwitchFallsBackToFreshColdAccount(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-cold-a")
+	cfg := &internalconfig.Config{}
+	cfg.Antigravity.SingleAccount = true
+	cfg.Antigravity.RefreshMode = "lazy"
+	manager.SetConfig(cfg)
+
+	registerAntigravityAuth(t, manager, "sa-cold-c", "other-model-only") // published catalog without model
+	registerAntigravityAuth(t, manager, "sa-cold-b")                     // freshly added, unknown catalog
+
+	first := putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
+	if first != "sa-cold-a" {
+		t.Fatalf("first = %s, want sa-cold-a", first)
+	}
+
+	var probed []string
+	manager.SetLazyAntigravityCatalogResolver(func(ctx context.Context, model string) {
+		for _, id := range []string{"sa-cold-a", "sa-cold-b", "sa-cold-c"} {
+			if !IsLazyAntigravityCatalogAuthExcluded(ctx, id) {
+				probed = append(probed, id)
+				if id == "sa-cold-b" {
+					registry.GetGlobalRegistry().RegisterClient(id, "antigravity", []*registry.ModelInfo{{ID: model}})
+				}
+			}
+		}
+	})
+
+	idleSingleAccount(manager, 11*time.Minute)
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("request after idle switch to cold account: %v", err)
+	}
+	assertCalls(t, exec, "sa-cold-b")
+	if !slices.Equal(probed, []string{"sa-cold-b"}) {
+		t.Fatalf("discovery probed = %v, want only [sa-cold-b]", probed)
+	}
+}
+
+func TestAntigravitySingleAccount_FirstPickPrefersUsableColdOverBlockedWarm(t *testing.T) {
+	// At startup (no active account), a warm account in a quota cooldown must not
+	// win over a freshly added account that lazy discovery can still probe.
+	manager, exec := newSingleAccountManager(t, "sa-start-a")
+	cfg := &internalconfig.Config{}
+	cfg.Antigravity.SingleAccount = true
+	cfg.Antigravity.RefreshMode = "lazy"
+	manager.SetConfig(cfg)
+	registerAntigravityAuth(t, manager, "sa-start-b") // unknown catalog
+	putAuthInQuotaCooldown(manager, "sa-start-a", 5*time.Hour)
+
+	var probed []string
+	manager.SetLazyAntigravityCatalogResolver(func(ctx context.Context, model string) {
+		for _, id := range []string{"sa-start-a", "sa-start-b"} {
+			if !IsLazyAntigravityCatalogAuthExcluded(ctx, id) {
+				probed = append(probed, id)
+				if id == "sa-start-b" {
+					registry.GetGlobalRegistry().RegisterClient(id, "antigravity", []*registry.ModelInfo{{ID: model}})
+				}
+			}
+		}
+	})
+
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("first request: %v", err)
+	}
+	assertCalls(t, exec, "sa-start-b")
+	if !slices.Equal(probed, []string{"sa-start-b"}) {
+		t.Fatalf("discovery probed = %v, want only [sa-start-b]", probed)
+	}
+}
+
+func TestAntigravitySingleAccount_ZeroWeightActiveIsReplacedAfterIdle(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-weight-a", "sa-weight-b")
+	manager.SetSelector(&WeightedRoundRobinSelector{})
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("first request: %v", err)
+	}
+	first := exec.takeCalls()[0]
+
+	auth, _ := manager.GetByID(first)
+	auth.Attributes = map[string]string{AttributeWeight: "0"}
+	if _, err := manager.Update(context.Background(), auth); err != nil {
+		t.Fatalf("Update(weight 0): %v", err)
+	}
+	assertBlockedLocally(t, manager, exec, "zero-weight active account within the idle gap")
+
+	idleSingleAccount(manager, 11*time.Minute)
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("request after idle: %v", err)
+	}
+	assertCalls(t, exec, otherID(first, "sa-weight-a", "sa-weight-b"))
+}

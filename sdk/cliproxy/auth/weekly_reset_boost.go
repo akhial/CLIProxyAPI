@@ -527,6 +527,13 @@ func SessionQuotaHint(authID string) (SessionQuota, time.Time, bool) {
 	return defaultSessionQuotaHints.get(authID)
 }
 
+// clearQuotaHints drops any recorded weekly and 5-hour quota hints for authID
+// so routing treats its quota as unknown until a new observation arrives.
+func clearQuotaHints(authID string) {
+	defaultWeeklyQuotaHints.delete(authID)
+	defaultSessionQuotaHints.delete(authID)
+}
+
 // SetRoutingStats records the session share and drain measured for a credential.
 // Replacement and observedAt follow SetWeeklyQuotaHint.
 func SetRoutingStats(authID string, stats RoutingStats, observedAt time.Time) {
@@ -581,6 +588,16 @@ func (r *quotaHintRegistry[V]) get(authID string) (V, time.Time, bool) {
 	defer r.mu.RUnlock()
 	hint, ok := r.hints[strings.TrimSpace(authID)]
 	return hint.value, hint.observedAt, ok
+}
+
+func (r *quotaHintRegistry[V]) delete(authID string) {
+	authID = strings.TrimSpace(authID)
+	if r == nil || authID == "" {
+		return
+	}
+	r.mu.Lock()
+	delete(r.hints, authID)
+	r.mu.Unlock()
 }
 
 // evictOldestLocked drops the hint with the oldest observation. Callers hold r.mu.
