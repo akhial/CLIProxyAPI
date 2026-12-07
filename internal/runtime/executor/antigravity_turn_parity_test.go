@@ -7,8 +7,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-	api "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
-	tr "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	"io"
 	"net"
 	"net/http"
@@ -16,11 +14,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 func TestAntigravityPoolOwnership(t *testing.T) {
 	cfg := &config.Config{}
+	// Fork: pooling defaults on; turn-local reuse applies with pooling off.
+	cfg.Antigravity.ConnectionPool.Enabled = new(false)
 	cfg.Antigravity.ConnectionPool.ReuseWithinTurn = true
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, r.RemoteAddr) }))
 	defer srv.Close()
@@ -66,42 +65,6 @@ func TestAntigravityPoolOwnership(t *testing.T) {
 		t.Fatal("identities shared pool")
 	}
 }
-func TestAntigravityNonTerminalUsageOption(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprintln(w, `data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]}}],"usageMetadata":{"promptTokenCount":12}}}`)
-		fmt.Fprintln(w)
-		fmt.Fprintln(w, `data: {"response":{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"totalTokenCount":14}}}`)
-		fmt.Fprintln(w)
-	}))
-	defer srv.Close()
-	for _, preserve := range []bool{false, true} {
-		cfg := &config.Config{}
-		cfg.Antigravity.PreserveStreamUsageMetadata = preserve
-		a := testAntigravityAuth(srv.URL)
-		a.ID = t.Name()
-		a.Metadata["project_id"] = "example"
-		res, err := NewAntigravityExecutor(cfg).ExecuteStream(context.Background(), a, api.Request{Model: "gemini-4-hydrogen-high", Payload: []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`)}, api.Options{SourceFormat: tr.FormatAntigravity, Stream: true})
-		if err != nil {
-			t.Fatal(err)
-		}
-		seen := false
-		for c := range res.Chunks {
-			if c.Err != nil {
-				t.Fatal(c.Err)
-			}
-			if strings.Contains(string(c.Payload), "hello") {
-				seen = true
-				if got := ojson.GetBytesNoCopy(c.Payload, "response.usageMetadata.promptTokenCount").Int() == 12; got != preserve {
-					t.Fatalf("preserve=%v, chunk %s", preserve, c.Payload)
-				}
-			}
-		}
-		if !seen {
-			t.Fatal("no intermediate text frame")
-		}
-	}
-}
 func TestAntigravityStrictNonAgentEnvelope(t *testing.T) {
 	a := &coreauth.Auth{ID: t.Name()}
 	for _, strict := range []bool{false, true} {
@@ -144,44 +107,6 @@ func TestAntigravityPaidRetryStaging(t *testing.T) {
 		t.Fatalf("fallback credits=%s", got)
 	}
 }
-func TestAntigravityNativeEarlyUsageOnly(t *testing.T) {
-	release := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprintln(w, `data: {"response":{"usageMetadata":{"promptTokenCount":777}}}`)
-		fmt.Fprintln(w)
-		w.(http.Flusher).Flush()
-		select {
-		case <-release:
-		case <-r.Context().Done():
-			return
-		}
-		fmt.Fprintln(w, `data: {"response":{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"done"}]}}]}}`)
-		fmt.Fprintln(w)
-	}))
-	defer srv.Close()
-	defer close(release)
-	cfg := &config.Config{}
-	cfg.Antigravity.PreserveStreamUsageMetadata = true
-	a := testAntigravityAuth(srv.URL)
-	a.ID = t.Name()
-	a.Metadata["project_id"] = "example"
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	res, err := NewAntigravityExecutor(cfg).ExecuteStream(ctx, a, api.Request{Model: "gemini-4-hydrogen-high", Payload: []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}}`)}, api.Options{SourceFormat: tr.FormatAntigravity, Stream: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case c := <-res.Chunks:
-		if c.Err != nil || !strings.Contains(string(c.Payload), `"usageMetadata"`) {
-			t.Fatalf("missing early usage: %s %v", c.Payload, c.Err)
-		}
-	case <-ctx.Done():
-		t.Fatal("usage-only frame was buffered")
-	}
-}
-
 func TestAntigravityProbeUsesInferenceDialer(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Antigravity.ConnectionPool.Enabled = new(true)

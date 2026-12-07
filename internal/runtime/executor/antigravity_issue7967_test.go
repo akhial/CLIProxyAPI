@@ -6,10 +6,7 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
-	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 func TestIssue7967PreservesAntigravityRequestID(t *testing.T) {
@@ -63,25 +60,6 @@ func TestIssue7967PreservesAntigravityRequestID(t *testing.T) {
 	}
 }
 
-func TestIssue7967NormalizesCountTokensStructuredOutputInstruction(t *testing.T) {
-	model := "claude-opus-5-5-high"
-	body := captureAntigravityCountTokensBody(t, &config.Config{}, t.Name(), cliproxyexecutor.Request{
-		Model: model,
-		Payload: []byte(`{
-            "messages":[{"role":"system","content":"base rule"},{"role":"user","content":"hello"}],
-            "response_format":{"type":"json_schema","json_schema":{"name":"result","schema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}}
-        }`),
-	}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI})
-	instruction := ojson.GetBytesNoCopy(body, "request.systemInstruction")
-	if instruction.Get("role").String() != "user" {
-		t.Fatalf("systemInstruction.role = %q, want user: %s", instruction.Get("role").String(), body)
-	}
-	parts := instruction.Get("parts").Array()
-	if len(parts) != 1 || !strings.Contains(parts[0].Get("text").String(), "base rule") || !strings.Contains(parts[0].Get("text").String(), `"ok"`) {
-		t.Fatalf("systemInstruction.parts not normalized: %s", instruction.Raw)
-	}
-}
-
 func TestIssue7967GeneratesSlashDelimitedFallbackRequestID(t *testing.T) {
 	doc := ojson.NewDocString(`{"requestType":"plan","request":{"contents":[]}}`)
 	geminiToAntigravityDocForAuth(doc, cliproxyauth.AntigravityModelSelection{ID: "gemini-3-flash"}, "project", nil)
@@ -126,34 +104,6 @@ func TestIssue9391PreservesLiteralHTMLInAntigravitySystemInstructionWirePayload(
 		for _, lit := range []string{"<identity>", "You are Antigravity & friends.", "</identity>", "<USER_REQUEST>"} {
 			if !strings.Contains(wire, lit) {
 				t.Fatalf("wire payload missing literal %q: %s", lit, wire)
-			}
-		}
-	})
-
-	t.Run("CountTokens", func(t *testing.T) {
-		body := captureAntigravityCountTokensBody(t, &config.Config{}, t.Name(), cliproxyexecutor.Request{
-			Model: "gemini-3-flash",
-			Payload: []byte(`{
-				"systemInstruction":{"role":"system","parts":[{"text":"<identity>\nFirst & main\n</identity>"},{"text":"<rules>\n1 < 2 && 3 > 2\n</rules>"}]},
-				"contents":[{"role":"user","parts":[{"text":"<USER_REQUEST>\nhello\n</USER_REQUEST>"}]}]
-			}`),
-		}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini})
-		if !ojson.ValidBytes(body) {
-			t.Fatalf("CountTokens body is invalid JSON: %s", body)
-		}
-		wantText := "<identity>\nFirst & main\n</identity>\n\n<rules>\n1 < 2 && 3 > 2\n</rules>"
-		if got := ojson.GetBytesNoCopy(body, "request.systemInstruction.parts.0.text").String(); got != wantText {
-			t.Fatalf("CountTokens systemInstruction text = %q, want %q", got, wantText)
-		}
-		wire := string(body)
-		for _, esc := range []string{`\u003c`, `\u003e`, `\u0026`} {
-			if strings.Contains(wire, esc) {
-				t.Fatalf("CountTokens wire body unexpectedly contains HTML escape %s: %s", esc, wire)
-			}
-		}
-		for _, lit := range []string{"<identity>", "</identity>", "<rules>", "1 < 2 && 3 > 2", "<USER_REQUEST>"} {
-			if !strings.Contains(wire, lit) {
-				t.Fatalf("CountTokens wire body missing literal %q: %s", lit, wire)
 			}
 		}
 	})

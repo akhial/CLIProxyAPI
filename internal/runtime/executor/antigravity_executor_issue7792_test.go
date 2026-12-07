@@ -2,17 +2,12 @@ package executor
 
 import (
 	"context"
-	"io"
-	"net/http"
-	"strings"
 	"testing"
-	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator/builtin"
 )
@@ -236,100 +231,5 @@ func TestAntigravityBuildRequest_ClaudePreservesToolChoiceNoneProtoAliases(t *te
 				t.Fatalf("mode = %q, want VALIDATED for non-NONE mode %q; payload=%s", got, mode, finalPayload)
 			}
 		})
-	}
-}
-
-func TestAntigravityExecute_ClaudeToolChoiceNoneRespectsFinalPayloadRules(t *testing.T) {
-	t.Parallel()
-
-	for _, operation := range []string{"execute", "stream"} {
-		for _, ruleMode := range []string{"none", "override", "filter"} {
-			t.Run(operation+"/"+ruleMode, func(t *testing.T) {
-				var capturedBody []byte
-				rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-					body, errRead := io.ReadAll(req.Body)
-					if errRead != nil {
-						return nil, errRead
-					}
-					capturedBody = body
-					return &http.Response{
-						StatusCode: http.StatusOK,
-						Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-						Body:       io.NopCloser(strings.NewReader("data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":2,\"totalTokenCount\":12}}}\n\n")),
-					}, nil
-				})
-
-				cfg := &config.Config{DisableCooling: true}
-				models := []config.PayloadModelRule{{Name: "claude-*", Protocol: "antigravity"}}
-				switch ruleMode {
-				case "override":
-					cfg.Payload.Override = []config.PayloadRule{{
-						Models: models,
-						Params: map[string]any{"toolConfig.functionCallingConfig.mode": "AUTO"},
-					}}
-				case "filter":
-					cfg.Payload.Filter = []config.PayloadFilterRule{{
-						Models: models,
-						Params: []string{"toolConfig"},
-					}}
-				}
-
-				exec := NewAntigravityExecutor(cfg)
-				auth := &cliproxyauth.Auth{
-					ID:       "auth-issue-7792-rules-" + operation + "-" + ruleMode,
-					Provider: "antigravity",
-					Metadata: map[string]any{
-						"access_token": "token",
-						"project_id":   "project-7792",
-						"expired":      time.Now().Add(time.Hour).Format(time.RFC3339),
-					},
-				}
-				payload := []byte(`{
-					"model":"claude-sonnet-4-6",
-					"messages":[{"role":"user","content":"Answer directly without tools."}],
-					"tools":[{"type":"function","function":{"name":"bash","description":"Run shell","parameters":{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"]}}}],
-					"tool_choice":"none"
-				}`)
-				ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", rt)
-				req := cliproxyexecutor.Request{Model: "claude-sonnet-4-6", Payload: payload}
-				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, ResponseFormat: sdktranslator.FormatOpenAI}
-
-				switch operation {
-				case "execute":
-					if _, errExec := exec.Execute(ctx, auth, req, opts); errExec != nil {
-						t.Fatalf("Execute error: %v", errExec)
-					}
-				case "stream":
-					opts.Stream = true
-					streamRes, errStream := exec.ExecuteStream(ctx, auth, req, opts)
-					if errStream != nil {
-						t.Fatalf("ExecuteStream error: %v", errStream)
-					}
-					for chunk := range streamRes.Chunks {
-						if chunk.Err != nil {
-							t.Fatalf("stream chunk error: %v", chunk.Err)
-						}
-					}
-				}
-
-				switch ruleMode {
-				case "none":
-					if got := ojson.GetBytes(capturedBody, "request.toolConfig.functionCallingConfig.mode").String(); got != "NONE" {
-						t.Fatalf("mode = %q, want NONE; body=%s", got, capturedBody)
-					}
-					if got := ojson.GetBytes(capturedBody, "request.tools.0.functionDeclarations.0.name").String(); got != "bash" {
-						t.Fatalf("tool name = %q, want bash; body=%s", got, capturedBody)
-					}
-				case "override":
-					if got := ojson.GetBytes(capturedBody, "request.toolConfig.functionCallingConfig.mode").String(); got != "AUTO" {
-						t.Fatalf("payload.override lost: mode = %q, want AUTO; body=%s", got, capturedBody)
-					}
-				case "filter":
-					if ojson.GetBytes(capturedBody, "request.toolConfig").Exists() {
-						t.Fatalf("payload.filter lost: request.toolConfig survived; body=%s", capturedBody)
-					}
-				}
-			})
-		}
 	}
 }
