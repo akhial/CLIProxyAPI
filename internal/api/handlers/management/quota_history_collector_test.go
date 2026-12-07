@@ -3,9 +3,11 @@ package management
 import (
 	"context"
 	"errors"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -1288,5 +1290,29 @@ func TestQuotaHistoryCollector_AntigravityRechecksRateLimitedActiveAccountAndRef
 	}
 	if updatedB, _ := manager.GetByID(authB.ID); len(coreauth.CooldownSnapshotForAuth(updatedB, now)) != 0 {
 		t.Fatalf("authB cooldowns = %+v, want none after pool-wide early reset", coreauth.CooldownSnapshotForAuth(updatedB, now))
+	}
+}
+
+func TestAntigravityAPICallUserAgent(t *testing.T) {
+	antigravity := &coreauth.Auth{Provider: "antigravity"}
+	for _, tc := range []struct {
+		name   string
+		auth   *coreauth.Auth
+		rawURL string
+		want   string
+		ok     bool
+	}{
+		{"cloud code quota", antigravity, "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary", misc.AntigravityUserAgent(), true},
+		{"userinfo uses Go default", antigravity, "https://www.googleapis.com/oauth2/v2/userinfo", "", true},
+		{"other provider untouched", &coreauth.Auth{Provider: "claude"}, "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist", "", false},
+		{"non-Google host untouched", antigravity, "https://example.com/x", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u, _ := url.Parse(tc.rawURL)
+			got, ok := antigravityAPICallUserAgent(tc.auth, u)
+			if got != tc.want || ok != tc.ok {
+				t.Fatalf("antigravityAPICallUserAgent() = (%q, %v), want (%q, %v)", got, ok, tc.want, tc.ok)
+			}
+		})
 	}
 }

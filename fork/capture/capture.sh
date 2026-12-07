@@ -26,7 +26,10 @@ iface=$(ip route get 8.8.8.8 | sed -n 's/.* dev \([^ ]*\).*/\1/p')
 google_nets=$(curl -fsS https://www.gstatic.com/ipranges/goog.json |
 	python3 -c 'import json, sys; print(" or ".join("net " + (p.get("ipv4Prefix") or p["ipv6Prefix"]) for p in json.load(sys.stdin)["prefixes"]))')
 
+# Key logs decrypt everything captured, including OAuth tokens: owner-only.
+umask 077
 mkdir -p "$out"
+chmod 700 "$out"
 sudo cat "$cpa_bin" >"$out/.cpa-bin"
 agy_off=$(go run "$here/gofuncaddr.go" "$agy_bin" "$func")
 cpa_off=$(go run "$here/gofuncaddr.go" "$out/.cpa-bin" "$func")
@@ -56,6 +59,7 @@ cleanup() {
 	fi
 	wait 2>/dev/null || true
 	sudo chown -R "$(id -u):$(id -g)" "$out"
+	chmod -R go-rwx "$out"
 	echo "stopped=$(date -Is)" >>"$out/meta.txt"
 	echo "capture saved in $out"
 }

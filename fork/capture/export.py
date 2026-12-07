@@ -12,6 +12,8 @@ opening files outside the home directory.
 Usage: fork/capture/export.py <capture-dir>
 """
 
+import datetime
+import gzip
 import hashlib
 import json
 import os
@@ -20,32 +22,58 @@ import subprocess
 import sys
 import tempfile
 
-SECRET_FIELDS = {"access_token", "refresh_token", "id_token", "client_secret", "code", "code_verifier"}
+SECRET_KEY_RE = re.compile(r"(?i)(authorization|token|secret|password|cookie|api[_-]?key|code_verifier|^code$|^key$)")
+SECRET_VALUE_RES = [
+    re.compile(r"(?i)(bearer\s+)([A-Za-z0-9._~+/=-]{8,})"),
+    re.compile(r"(ya29\.[A-Za-z0-9._-]+)"),
+    re.compile(r"(1//[A-Za-z0-9._-]{20,})"),
+]
 
 
 def tag(value):
-    return "<redacted:" + hashlib.sha256(value.encode()).hexdigest()[:8] + ">"
+    return "<redacted:" + hashlib.sha256(str(value).encode()).hexdigest()[:8] + ">"
+
+
+def redact_text(text):
+    for pattern in SECRET_VALUE_RES:
+        if pattern.groups == 2:
+            text = pattern.sub(lambda m: m.group(1) + tag(m.group(2)), text)
+        else:
+            text = pattern.sub(lambda m: tag(m.group(1)), text)
+    return text
 
 
 def redact_header(name, value):
-    if name.lower() in ("authorization", "x-goog-api-key", "cookie"):
+    if SECRET_KEY_RE.search(name):
         scheme, sep, token = value.partition(" ")
         return f"{scheme} {tag(token)}" if sep else tag(value)
-    return value
+    return redact_text(value)
 
 
 def redact_json(obj):
+    """Redacts secret-named keys and token-looking strings at any depth."""
     if isinstance(obj, dict):
-        return {k: tag(v) if k in SECRET_FIELDS and isinstance(v, str) else redact_json(v) for k, v in obj.items()}
+        return {
+            k: tag(v) if isinstance(v, str) and SECRET_KEY_RE.search(k) else redact_json(v)
+            for k, v in obj.items()
+        }
     if isinstance(obj, list):
         return [redact_json(v) for v in obj]
+    if isinstance(obj, str):
+        return redact_text(obj)
     return obj
 
 
-def decode_body(hexdata, content_type):
-    if not hexdata:
+def decode_body(raw, content_type, content_encoding=""):
+    if not raw:
         return None
-    raw = bytes.fromhex(hexdata.replace(":", ""))
+    if isinstance(raw, str):
+        raw = bytes.fromhex(raw.replace(":", ""))
+    if "gzip" in content_encoding:
+        try:
+            raw = gzip.decompress(raw)
+        except (OSError, EOFError):
+            return {"undecodable": content_encoding, "bytes": len(raw)}
     text = raw.decode("utf-8", errors="replace")
     if "json" in content_type:
         try:
@@ -54,17 +82,17 @@ def decode_body(hexdata, content_type):
             pass
     if "x-www-form-urlencoded" in content_type:
         pairs = [p.split("=", 1) + [""] for p in text.split("&")]
-        return [[k, tag(v) if k in SECRET_FIELDS else v] for k, v, *_ in pairs]
+        return [[k, tag(v) if SECRET_KEY_RE.search(k) else redact_text(v)] for k, v, *_ in pairs]
     if "event-stream" in content_type:
         events = []
         for line in text.splitlines():
             if line.startswith("data:"):
                 try:
-                    events.append(json.loads(line[5:].strip()))
+                    events.append(redact_json(json.loads(line[5:].strip())))
                 except ValueError:
-                    events.append(line[5:].strip())
+                    events.append(redact_text(line[5:].strip()))
         return {"sse": events}
-    return {"text": text[:20000]}
+    return {"text": redact_text(text[:20000])}
 
 
 def tshark(pcap, keylog, display_filter, fields, extra=()):
@@ -87,6 +115,75 @@ def parse_lines(lines):
         name, _, value = line.rstrip("\r\n").partition(": ")
         headers.append([name, redact_header(name, value)])
     return headers
+
+
+def epoch(value):
+    try:
+        return float(value)
+    except ValueError:
+        # Full JSON output renders the epoch as ISO 8601 with nanoseconds.
+        whole, _, frac = value.rstrip("Z").partition(".")
+        return datetime.datetime.fromisoformat(whole + "+00:00").timestamp() + float("0." + (frac or "0"))
+
+
+def as_list(value):
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def http2_exchanges(pcap, keylog, stream_owner):
+    """Rebuilds HTTP/2 exchanges from HEADERS and DATA frames per (tcp stream, h2 stream)."""
+    cmd = [
+        "tshark", "-r", "-", "-o", f"tls.keylog_file:{keylog}", "-Y", "http2.type==0 || http2.type==1",
+        "-T", "json", "--no-duplicate-keys", "-J", "http2 tcp frame",
+    ]
+    with open(pcap, "rb") as src:
+        out = subprocess.run(cmd, stdin=src, capture_output=True, check=True).stdout
+    flows = {}
+    order = []
+    for packet in json.loads(out or b"[]"):
+        layers = packet["_source"]["layers"]
+        tcp_stream = layers["tcp"]["tcp.stream"]
+        ts = epoch(layers["frame"]["frame.time_epoch"])
+        for http2 in as_list(layers.get("http2")):
+            for frame in as_list(http2.get("http2.stream")):
+                if not isinstance(frame, dict) or frame.get("http2.type") not in ("0", "1"):
+                    continue
+                key = (tcp_stream, frame.get("http2.streamid"))
+                flow = flows.get(key)
+                if flow is None:
+                    flow = flows[key] = {"ts": ts, "req_h": [], "resp_h": [], "req_b": bytearray(), "resp_b": bytearray()}
+                    order.append(key)
+                if frame["http2.type"] == "1":
+                    headers = [[h.get("http2.header.name", ""), h.get("http2.header.value", "")] for h in as_list(frame.get("http2.header"))]
+                    if any(n == ":status" for n, _ in headers):
+                        flow["resp_h"] = headers
+                    elif not flow["req_h"]:
+                        flow["req_h"] = headers
+                    continue
+                data = frame.get("http2.data.data", "")
+                if data:
+                    target = flow["resp_b"] if flow["resp_h"] else flow["req_b"]
+                    target.extend(bytes.fromhex(data.replace(":", "")))
+    exchanges = []
+    for key in order:
+        flow = flows[key]
+        req = dict(flow["req_h"])
+        if ":method" not in req:
+            continue
+        resp = dict(flow["resp_h"])
+        exchanges.append({
+            "who": stream_owner.get(key[0], "other"), "ts": flow["ts"], "stream": int(key[0]),
+            "http_version": "HTTP/2", "method": req[":method"],
+            "url": f"{req.get(':scheme', 'https')}://{req.get(':authority', '')}{req.get(':path', '')}",
+            "request_headers": [[n, redact_header(n, v)] for n, v in flow["req_h"]],
+            "request_body": decode_body(bytes(flow["req_b"]), req.get("content-type", ""), req.get("content-encoding", "")),
+            "status": int(resp.get(":status", "0") or 0),
+            "response_headers": [[n, redact_header(n, v)] for n, v in flow["resp_h"]],
+            "response_body": decode_body(bytes(flow["resp_b"]), resp.get("content-type", ""), resp.get("content-encoding", "")),
+        })
+    return exchanges
 
 
 def main():
@@ -120,6 +217,7 @@ def main():
         ],
     )
     stream_owner = {}
+    os.umask(0o077)
     with open(os.path.join(directory, "hellos.jsonl"), "w") as out:
         for h in hellos:
             who = keys.get(first(h, "tls.handshake.random").replace(":", ""), "other")
@@ -171,14 +269,18 @@ def main():
                 req["response_headers"] = parse_lines(m.get("http.response.line", []))
                 req["response_body"] = decode_body(first(m, "http.file_data"), ctype)
 
+    exchanges = [requests[frame] for frame in order] + http2_exchanges(pcap, keylog, stream_owner)
+    exchanges.sort(key=lambda r: r["ts"])
+
     count = 0
+    old_umask = os.umask(0o077)
     with open(os.path.join(directory, "requests.jsonl"), "w") as out:
-        for frame in order:
-            req = requests[frame]
+        for req in exchanges:
             if req["who"] == "other":
                 continue
             out.write(json.dumps(req, ensure_ascii=False) + "\n")
             count += 1
+    os.umask(old_umask)
     os.unlink(keylog)
     print(f"{count} requests, {sum(1 for h in hellos if stream_owner.get(first(h, 'tcp.stream')) != 'other')} hellos")
 
