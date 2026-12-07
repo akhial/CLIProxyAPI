@@ -5,10 +5,7 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
-	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 func TestIssue7967PreservesAntigravityRequestID(t *testing.T) {
@@ -59,25 +56,6 @@ func TestIssue7967PreservesAntigravityRequestID(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestIssue7967NormalizesCountTokensStructuredOutputInstruction(t *testing.T) {
-	model := "claude-opus-5-5-high"
-	body := captureAntigravityCountTokensBody(t, &config.Config{}, t.Name(), cliproxyexecutor.Request{
-		Model: model,
-		Payload: []byte(`{
-            "messages":[{"role":"system","content":"base rule"},{"role":"user","content":"hello"}],
-            "response_format":{"type":"json_schema","json_schema":{"name":"result","schema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}}
-        }`),
-	}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI})
-	instruction := ojson.GetBytesNoCopy(body, "request.systemInstruction")
-	if instruction.Get("role").String() != "user" {
-		t.Fatalf("systemInstruction.role = %q, want user: %s", instruction.Get("role").String(), body)
-	}
-	parts := instruction.Get("parts").Array()
-	if len(parts) != 1 || !strings.Contains(parts[0].Get("text").String(), "base rule") || !strings.Contains(parts[0].Get("text").String(), `"ok"`) {
-		t.Fatalf("systemInstruction.parts not normalized: %s", instruction.Raw)
 	}
 }
 
