@@ -2,7 +2,9 @@
 # Atomic production upgrade: swap the backend image (and optionally the
 # management UI), health-check, and roll back automatically on any failure.
 #
-# Usage: fork/upgrade.sh --image <tag> [--ui <management.html>] [--check]
+# Usage: fork/upgrade.sh --image <tag> [--ui <management.html>] [--set <path>=<value>]... [--check]
+#   --set     set a config.yaml value by dotted path (e.g. oauth.providers.antigravity.refresh-mode=lazy);
+#             repeatable, not for secrets. Staged, verified and rolled back with the image.
 #   --check   preflight + staging only; changes nothing.
 # Overridable for rehearsals: PROD, CONTAINER, BASE, PUBLIC. See fork/PLAYBOOK.md.
 set -Eeuo pipefail
@@ -13,16 +15,19 @@ BASE=${BASE:-http://127.0.0.1:8317}
 PUBLIC=${PUBLIC:-https://baghdad.komodo-spectrum.ts.net:8317}
 NEW_IMAGE=''
 UI_FILE=''
+SETS=()
 CHECK_ONLY=0
+FORK_DIR=$(dirname "$(realpath "$0")")
 while (($#)); do
   case $1 in
     --image) NEW_IMAGE=$2; shift 2 ;;
     --ui) UI_FILE=$(realpath "$2"); shift 2 ;;
+    --set) SETS+=("$2"); shift 2 ;;
     --check) CHECK_ONLY=1; shift ;;
     *) echo "unknown argument: $1" >&2; exit 64 ;;
   esac
 done
-[[ -n $NEW_IMAGE ]] || { echo "usage: upgrade.sh --image <tag> [--ui <file>] [--check]" >&2; exit 64; }
+[[ -n $NEW_IMAGE ]] || { echo "usage: upgrade.sh --image <tag> [--ui <file>] [--set <path>=<value>]... [--check]" >&2; exit 64; }
 
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 BACKUP=$PROD/backups/pre-upgrade-$TS
@@ -34,7 +39,7 @@ die() {
 }
 
 cd "$PROD"
-STAGED=(compose.yaml.upgrade-new static/management.html.upgrade-new)
+STAGED=(compose.yaml.upgrade-new static/management.html.upgrade-new config/config.yaml.upgrade-new)
 trap 'rm -f "${STAGED[@]}"' EXIT
 
 # ---------------------------------------------------------------- preflight
@@ -85,6 +90,12 @@ if [[ -n $UI_FILE ]]; then
   install -m 0644 "$UI_FILE" static/management.html.upgrade-new
   [[ $(sha256sum static/management.html.upgrade-new | cut -d' ' -f1) == "$UI_SHA" ]] || die "staged UI corrupt"
 fi
+if ((${#SETS[@]})); then
+  cp -p config/config.yaml config/config.yaml.upgrade-new
+  python3 -I "$FORK_DIR/config-set.py" config/config.yaml config/config.yaml.upgrade-new "${SETS[@]}" ||
+    die "could not stage the config change"
+  log "config change staged: ${SETS[*]}"
+fi
 log "staged files validated"
 if [[ $CHECK_ONLY == 1 ]]; then
   log "check only: no changes made"
@@ -113,6 +124,22 @@ healthy() {
     { log "quota history endpoint not working"; return 1; }
   mgmt config 2>/dev/null | python3 -c "import json,sys; assert json.load(sys.stdin).get('routing',{}).get('strategy','') == '$STRATEGY'" 2>/dev/null ||
     { log "routing strategy changed"; return 1; }
+  local set
+  for set in "${SETS[@]}"; do
+    # The value is a YAML scalar; an empty one ("" or null) may be omitted from the config.
+    mgmt config 2>/dev/null | python3 -c 'import json,sys,yaml
+path, _, want = sys.argv[1].partition("=")
+node = json.load(sys.stdin)
+for key in path.strip().split("."):
+    node = node.get(key) if isinstance(node, dict) else None
+want = want.strip()
+parsed = yaml.safe_load(want) if want else None
+if parsed in ("", None):
+    assert node in ("", None)
+else:
+    assert node == parsed or str(node).lower() == want.lower()' "$set" 2>/dev/null ||
+      { log "config value not in effect: ${set%%=*}"; return 1; }
+  done
   logs=$(docker logs "$CONTAINER" 2>&1)
   [[ $logs == *'quota history: recording'* ]] || { log "collector did not start"; return 1; }
 }
@@ -141,6 +168,7 @@ docker compose stop || die "could not stop the container (nothing changed)"
 trap rollback ERR
 mv -f compose.yaml.upgrade-new compose.yaml
 [[ -z $UI_FILE ]] || mv -f static/management.html.upgrade-new static/management.html
+((${#SETS[@]} == 0)) || mv -f config/config.yaml.upgrade-new config/config.yaml
 log "starting $NEW_IMAGE"
 docker compose up -d --pull never
 healthy || rollback
