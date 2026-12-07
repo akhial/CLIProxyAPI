@@ -195,6 +195,7 @@ Backend:
 | `sdk/cliproxy/auth/conductor_execution.go` | `VerifyInference` asks the executor's `RejectVerifyInference` before resolving the route model. |
 | `sdk/cliproxy/auth/selector.go`, `scheduler.go` (#17) | Expiry checks in `isAuthBlockedForModelWithOptions`, `isCredentialBlocked` and `demoteExpiredTokensLocked` skip a credential for which `antigravityAllowsExpiredOnDemandRefresh` (in the fork's `antigravity_ondemand_refresh.go`) holds: lazy refresh mode only. |
 | `sdk/cliproxy/auth/conductor_cooldown.go`, `conductor.go` (#17) | `storeAntigravityLazyRefresh(cfg)` right after `m.runtimeConfig.Store` in `setConfigSnapshotLocked`, and `(nil)` in `NewManager`. |
+| `sdk/cliproxy/auth/conductor_execution.go`, `conductor_refresh.go`, `conductor_cooldown.go`, `conductor_selection.go`, `conductor_inflight.go`, `conductor.go` (single account) | `pickNextMixedWithLazyDiscovery` calls `pickNextMixedGuarded` in place of both `pickNextMixed` calls and returns early on `isRequestStopError(errPick)`. `EnsureLazyAntigravityCatalog` invokes the resolver through `runAntigravityDiscovery`. `recordRefreshFailure` calls `haltAntigravitySingleAccountOnRefreshError` first. `markResult` calls `observeAntigravitySingleAccountResult(result)` right after the `antigravityTargetRejected` check. `HasAlternativeTargetForModel` checks `antigravityQueryExclusions` (read-only) and skips the excluded accounts. `inFlightScope.end` calls `observeAntigravityInFlightEnd` before decrementing in-flight counts (wired in `beginInFlight`). `Manager.antigravityGuard` field. The logic lives in the fork's `antigravity_single_account.go`. `internal/config/config_types.go`: `AntigravityConfig.SingleAccount`. The quota collector (fork file) gates Antigravity polls via `AntigravityQuotaPollAllowed` / `NoteAntigravityQuotaPollDone`, rechecks a rate-limited active account via `AntigravityQuotaRecheckDue` + `RefreshAntigravityForQuotaRecheck`, and propagates early Antigravity quota resets pool-wide via `ResetAntigravityQuotaPool`. |
 | `sdk/cliproxy/service_models.go` (#17) | In lazy refresh mode, a cold-start Antigravity credential with an expired token and no stored hints registers the static Gemini catalog. |
 
 UI:
@@ -296,6 +297,48 @@ Older images stay local until pruned, so rolling back the image is instant.
   and is refreshed by the request that picks it. Upstream's lazy mode alone only wakes
   credentials one at a time until one works, so routing would stick to the warm one.
   Without the setting, Antigravity behaves as upstream (refresh 30 min before expiry).
+- `oauth.providers.antigravity.single-account: true` keeps Antigravity on one account
+  at a time (`antigravity_single_account.go`, in memory, so a restart forgets the
+  active account):
+  - Every request goes to the active account. No other account serves a request
+    while an Antigravity request (stream included) is running or within 10 minutes of
+    the active one's last pick, result, scope end (including cancelled streams), or
+    quota poll, so a quota 429 is not retried on another account and concurrent
+    requests share the account.
+  - The router moves on only when the active account is in a quota cooldown that ends
+    more than 30 minutes out, and it has been idle for 10 minutes. Until then requests
+    fail locally with its cooldown. A cooldown whose last error is
+    `MODEL_CAPACITY_EXHAUSTED` never counts as quota. A switch is decided and made
+    under the guard lock; every pick is checked against the active account under the
+    same lock and renews its last use, and a pick made stale by a concurrent switch or
+    halt is rejected (429 `antigravity_account_switch_wait`, or the halt's 503). A
+    lazy catalog probe is counted under the same lock, keeps the account busy while it
+    runs, and counts as a use when it ends if the account could serve the model. `HasAlternativeTargetForModel` only queries.
+  - The next account is the available one with the earliest weekly reset
+    (`WeeklyResetRouting`, from the quota history hints). Accounts whose last reading
+    shows an exhausted 5-hour or weekly window go after those with an unknown reset.
+    Accounts with zero weight or a published catalog without the route model are
+    skipped; when no warm account qualifies, switches and startup fall back to
+    accounts with an unknown catalog (nothing published yet) in the same tier order
+    so lazy discovery probes only the newly active account. A usable unknown-catalog
+    account still beats a blocked warm one when there is no active account. An active
+    account that is removed, disabled or set to weight 0 is replaced after the idle gap.
+  - Lazy catalog discovery and the stream handler's alternative-target check skip the
+    excluded accounts. The quota collector polls only the active account for new
+    activity (the one-time baseline poll stays and does not renew the active
+    account's last use), and none at all after a halt. Polling the active account
+    renews its last use at start and completion. While the active account is in a
+    quota cooldown with no other switchable account and an Antigravity request
+    arrived within 15 minutes, the collector rechecks it on its normal jittered
+    schedule (refreshing an expired token through the manager's refresh path) so
+    early resets are not missed. When the collector detects an early quota reset on
+    an Antigravity account in single-account mode, it treats the reset as pool-wide
+    (`ResetAntigravityQuotaPool`): lifting quota cooldowns and dropping stale
+    weekly/5-hour hints (and cached collector windows) on all Antigravity accounts
+    without polling inactive ones.
+  - A 403 TOS_VIOLATION or a revoked grant on any account, from a request or a token
+    refresh, stops all Antigravity requests (503 `antigravity_halted`) until the proxy
+    restarts.
 - Quota history lives in `config/quota-history/` (root-owned, 35-day retention).
   `reset-grants.json` there holds each Claude account's banked resets (the
   `cedar_ember` block of `/api/oauth/usage`). The collector reads an account once,

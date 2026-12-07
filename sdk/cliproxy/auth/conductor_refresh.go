@@ -2079,7 +2079,7 @@ func (m *Manager) EnsureLazyAntigravityCatalog(ctx context.Context, model string
 	f := m.lazyAntigravityCatalog
 	m.mu.RUnlock()
 	if f != nil {
-		f(ctx, model)
+		m.runAntigravityDiscovery(ctx, model, f)
 	}
 }
 
@@ -2738,6 +2738,7 @@ func (m *Manager) recordRefreshFailure(ctx context.Context, id string, base *Aut
 	if m == nil || base == nil || err == nil {
 		return err
 	}
+	m.haltAntigravitySingleAccountOnRefreshError(base.Provider, id, err)
 	var decision RefreshFailureDecision
 	var disabledSnapshot *Auth
 	var schedulerSnapshot *Auth
