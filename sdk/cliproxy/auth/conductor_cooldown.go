@@ -2387,6 +2387,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	if antigravityTargetRejected(result) {
 		return false
 	}
+	m.observeAntigravitySingleAccountResult(result)
 	routedModel := antigravityResultModel(ctx, result)
 	if routedModel != "" {
 		result.Model = routedModel
