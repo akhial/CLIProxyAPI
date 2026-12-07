@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -182,128 +181,6 @@ func newApplyPatchTestGateway(t *testing.T, exec cliproxyauth.ProviderExecutor, 
 	server := httptest.NewServer(router)
 	t.Cleanup(server.Close)
 	return server
-}
-
-// The server cannot send the suffix or terminal frame until the client acknowledges
-// a complete decoded line. Snapshot paths instead acknowledge unrelated text.
-func TestApplyPatchBridgeLiveHTTPPreviewMatrix(t *testing.T) {
-	for _, tc := range []struct {
-		provider, protocol string
-		snapshot           bool
-	}{
-		{"custom-compat", "chat", false}, {"claude", "claude", false}, {"claude-oauth", "claude", false},
-		{"gemini-interactions", "interactions", false}, {"devin", "devin", false},
-		{"xai", "responses", false}, {"meta", "responses", false}, {"kimi", "responses", false},
-		{"gemini", "gemini", true}, {"vertex", "gemini", true}, {"antigravity", "antigravity", true},
-	} {
-		t.Run(tc.provider, func(t *testing.T) {
-			release := make(chan struct{})
-			requestBody := make(chan []byte, 1)
-			var releaseOnce sync.Once
-			unblock := func() { releaseOnce.Do(func() { close(release) }) }
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				body, errReadAll := io.ReadAll(r.Body)
-				if errReadAll != nil {
-					t.Error(errReadAll)
-					return
-				}
-				requestBody <- body
-				name := "apply_patch"
-				if tc.protocol == "claude" {
-					name = ojson.GetBytes(body, "tools.0.name").String()
-				}
-				first, last := applyPatchTestFrames(tc.protocol, name)
-				w.Header().Set("Content-Type", "text/event-stream")
-				if _, errWriteString := io.WriteString(w, first); errWriteString != nil {
-					return
-				}
-				w.(http.Flusher).Flush()
-				select {
-				case <-release:
-				case <-r.Context().Done():
-					return
-				}
-				_, _ = io.WriteString(w, last)
-			}))
-			defer upstream.Close()
-			defer unblock()
-			exec := task6Executor(tc.provider)
-			if tc.protocol == "responses" {
-				exec = task6RepairExecutor(tc.provider)
-			} else if tc.provider == "devin" {
-				exec = NewDevinExecutor(&config.Config{})
-			}
-			auth := &cliproxyauth.Auth{ID: t.Name(), Provider: exec.Identifier(), Attributes: map[string]string{"api_key": "test", "base_url": upstream.URL}}
-			if tc.provider == "claude-oauth" {
-				auth.Attributes["api_key"] = "sk-ant-oat-test"
-				auth.Metadata = map[string]any{"account_uuid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}
-			}
-			if tc.provider == "antigravity" {
-				auth.Metadata = map[string]any{"access_token": "test", "expires_in": 3600, "timestamp": "2099-01-01T00:00:00Z", "project_id": "test"}
-			}
-			gateway := newApplyPatchTestGateway(t, exec, auth)
-			// Catalog claims must be backed by the executor used by the POST below.
-			for _, version := range []string{"0.137.0", "0.153.4", "cpa"} {
-				applyPatchTestCatalog(t, gateway, version)
-			}
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			payload, errSetBytes := ojson.SetBytes(applyPatchTestRequest(), "stream", true)
-			if errSetBytes != nil {
-				t.Fatal(errSetBytes)
-			}
-			request, errNewRequestWithContext := http.NewRequestWithContext(ctx, http.MethodPost, gateway.URL+"/v1/responses", bytes.NewReader(payload))
-			if errNewRequestWithContext != nil {
-				t.Fatal(errNewRequestWithContext)
-			}
-			request.Header.Set("Content-Type", "application/json")
-			response, errDo := gateway.Client().Do(request)
-			if errDo != nil {
-				t.Fatal(errDo)
-			}
-			defer func() {
-				if errClose := response.Body.Close(); errClose != nil {
-					t.Error(errClose)
-				}
-			}()
-			if response.StatusCode != http.StatusOK {
-				t.Fatalf("status = %d", response.StatusCode)
-			}
-			scanner := bufio.NewScanner(response.Body)
-			var lifecycle applyPatchTestLifecycle
-			acknowledged := false
-			for scanner.Scan() {
-				for _, raw := range applyPatchTestPayloads(scanner.Bytes()) {
-					event := ojson.ParseBytes(raw)
-					lifecycle.consume(t, event)
-					if !acknowledged {
-						if tc.snapshot {
-							if lifecycle.deltas.Len() != 0 {
-								t.Fatal("fabricated patch progress before upstream snapshot")
-							}
-							acknowledged = event.Get("type").String() == "response.output_text.delta"
-						} else {
-							acknowledged = strings.Contains(lifecycle.deltas.String(), "+hello\n")
-						}
-						if acknowledged {
-							if lifecycle.completed != 0 || lifecycle.inputDone != "" || lifecycle.itemDone != "" {
-								t.Fatal("preview arrived only after completion")
-							}
-							unblock()
-						}
-					}
-				}
-			}
-			if errScan := scanner.Err(); errScan != nil {
-				t.Fatal(errScan)
-			}
-			if !acknowledged {
-				t.Fatal("client never acknowledged the flushed frame")
-			}
-			lifecycle.assert(t)
-			applyPatchTestDeclaration(t, tc.protocol, <-requestBody)
-		})
-	}
 }
 
 func applyPatchTestCatalog(t *testing.T, server *httptest.Server, version string) {

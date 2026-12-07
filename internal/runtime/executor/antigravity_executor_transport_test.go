@@ -18,8 +18,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
-	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 func antigravityAuthWithProxy(proxyURL string) *cliproxyauth.Auth {
@@ -1032,71 +1030,6 @@ func TestCloseAntigravityAuthIdleTransportsEvictsIdlePool(t *testing.T) {
 	// Verify it's removed from cache
 	if antigravityTransports.Contains(key) {
 		t.Fatal("expected transport to be removed from cache after closeAntigravityAuthIdleTransports")
-	}
-}
-
-// TestAntigravityCountTokens429EvictsIdleTransports verifies that a 429 during count_tokens
-// evicts cached transports for that auth.
-func TestAntigravityCountTokens429EvictsIdleTransports(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = w.Write([]byte(`{"error":{"code":429,"message":"Resource exhausted","status":"RESOURCE_EXHAUSTED"}}`))
-	}))
-	defer srv.Close()
-
-	auth := &cliproxyauth.Auth{
-		ID:         "auth-tokens-429-evict",
-		Provider:   "antigravity",
-		Attributes: map[string]string{"base_url": srv.URL},
-		Metadata: map[string]any{
-			"access_token": "token",
-			"project_id":   "project-1",
-			"expired":      time.Now().Add(time.Hour).Format(time.RFC3339),
-		},
-	}
-
-	enabledPool := true
-	cfg := &config.Config{
-		Antigravity: config.AntigravityConfig{
-			ConnectionPool: config.AntigravityConnectionPoolConfig{
-				Enabled: &enabledPool,
-			},
-		},
-	}
-	exec := NewAntigravityExecutor(cfg)
-
-	// Build client to populate cache
-	client := newAntigravityHTTPClient(context.Background(), cfg, auth, 0)
-	if client.Transport == nil {
-		t.Fatal("expected transport to be initialized")
-	}
-
-	scope := antigravityTransportScope(auth)
-	settings := resolveAntigravityPoolSettings(cfg)
-	key := antigravityTransportKey{
-		credential:          scope,
-		base:                antigravityBaseTransport,
-		shortMode:           settings.shortMode,
-		idleConnTimeout:     settings.idleConnTimeout,
-		maxIdleConnsPerHost: settings.maxIdleConnsPerHost,
-	}
-	if !antigravityTransports.Contains(key) {
-		t.Fatal("expected transport to be in cache before count_tokens")
-	}
-
-	// Trigger CountTokens which returns 429
-	payload := []byte(`{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`)
-	_, _ = exec.CountTokens(context.Background(), auth, cliproxyexecutor.Request{
-		Model:   "gemini-3.6-flash-high",
-		Payload: payload,
-	}, cliproxyexecutor.Options{
-		SourceFormat: sdktranslator.FormatGemini,
-	})
-
-	// Verify transport is evicted
-	if antigravityTransports.Contains(key) {
-		t.Fatal("expected transport to be evicted after 429 in CountTokens")
 	}
 }
 

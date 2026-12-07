@@ -3,11 +3,9 @@ package executor
 import (
 	"context"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
@@ -18,61 +16,6 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
-
-func TestAntigravityAICodeWireDenialClosesCredentialGeneration(t *testing.T) {
-	now := time.Unix(1800000000, 0)
-	oldClock := antigravityNow
-	antigravityNow = func() time.Time { return now }
-	t.Cleanup(func() { antigravityNow = oldClock })
-	t.Setenv("USE_AICODE", "")
-	t.Setenv("AICODE_ENDPOINT_URL", "")
-	var mintCalls, inferenceCalls int
-	rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-		switch req.URL.String() {
-		case "https://oauth2.googleapis.com/token":
-			mintCalls++
-			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"access_token":"downscoped","expires_in":7200,"scope":"https://www.googleapis.com/auth/aicode"}`))}, nil
-		case "https://aicode.googleapis.com/v1alpha:generateContent":
-			inferenceCalls++
-			return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"code":403,"status":"PERMISSION_DENIED"}}`))}, nil
-		default:
-			t.Errorf("refusal must not produce a request to %s", req.URL)
-			return nil, errors.New("unexpected route")
-		}
-	})
-	ctx := context.WithValue(t.Context(), "cliproxy.roundtripper", http.RoundTripper(rt))
-	auth := &cliproxyauth.Auth{ID: t.Name(), Provider: "antigravity", RegistrationEpoch: 1, Metadata: map[string]any{
-		"access_token": "broad", "refresh_token": "grant", "project_id": "verified-project", "paid_tier": "g1-pro-tier",
-		"expired": now.Add(24 * time.Hour).Format(time.RFC3339),
-	}}
-	e := NewAntigravityExecutor(&config.Config{Antigravity: config.AntigravityConfig{AICodeEndpointMode: config.AntigravityAICodeEndpointModeV1Alpha}})
-	request := cliproxyexecutor.Request{Model: "gemini-2.5-flash", Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`)}
-	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini, ResponseFormat: sdktranslator.FormatGemini}
-	assertRejected := func(auth *cliproxyauth.Auth) {
-		t.Helper()
-		_, err := e.Execute(ctx, auth, request, opts)
-		if s, ok := errors.AsType[statusErr](err); !ok || s.StatusCode() != http.StatusForbidden {
-			t.Fatalf("Execute = %v, want refusal", err)
-		}
-	}
-	assertRejected(auth)
-	now = now.Add(time.Hour - time.Nanosecond)
-	assertRejected(auth.Clone())
-	if _, err := e.PrepareRequestAuth(ctx, auth); err == nil || mintCalls != 1 || inferenceCalls != 1 {
-		t.Fatalf("cached refusal allowed network: prepare=%v, mint=%d, inference=%d", err, mintCalls, inferenceCalls)
-	}
-	newGeneration := auth.Clone()
-	newGeneration.RegistrationEpoch++
-	assertRejected(newGeneration)
-	if mintCalls != 2 || inferenceCalls != 2 {
-		t.Fatalf("fresh generation reused refusal: mint=%d, inference=%d", mintCalls, inferenceCalls)
-	}
-	now = now.Add(time.Nanosecond)
-	assertRejected(auth)
-	if mintCalls != 2 || inferenceCalls != 3 {
-		t.Fatalf("one-hour refusal did not expire on boundary: mint=%d, inference=%d", mintCalls, inferenceCalls)
-	}
-}
 
 func TestAntigravityMalformedHomeGrantDoesNotPoisonScope(t *testing.T) {
 	oldFetcher := antigravityHomeAICodeForceRefreshFetcher

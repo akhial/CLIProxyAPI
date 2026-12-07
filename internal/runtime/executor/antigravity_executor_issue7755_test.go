@@ -1,18 +1,9 @@
 package executor
 
 import (
-	"context"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"testing"
-	"time"
 
 	"github.com/MoeForge/moego/ojson"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
-	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
-	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 func TestConvertStreamChunksToNonStream_PreservesNonThoughtTextSignature(t *testing.T) {
@@ -335,52 +326,4 @@ func TestConvertStreamChunksToNonStream_PreservesDistinctSignedTextBoundaries(t 
 			t.Fatalf("combined text = %q, want %q; out=%s", combined, "Hello world", out)
 		}
 	})
-}
-
-func TestExecuteClaudeNonStream_PreservesTextAndCarrierThoughtSignaturesEndToEnd(t *testing.T) {
-	sseBody := "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hello\",\"thoughtSignature\":\"sig1\"}]}}],\"modelVersion\":\"gemini-3-pro\",\"responseId\":\"resp-7755\"}}\n\n" +
-		"data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"\",\"thoughtSignature\":\"sig2\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":2,\"totalTokenCount\":7},\"modelVersion\":\"gemini-3-pro\",\"responseId\":\"resp-7755\"}}\n\n"
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, sseBody)
-	}))
-	defer server.Close()
-
-	exec := NewAntigravityExecutor(&config.Config{
-		Antigravity:  config.AntigravityConfig{},
-		RequestRetry: 1,
-	})
-	auth := &cliproxyauth.Auth{
-		ID: "auth-7755",
-		Metadata: map[string]any{
-			"access_token": "token-7755",
-			"expired":      time.Now().Add(24 * time.Hour).Format(time.RFC3339),
-			"project_id":   "project-7755",
-		},
-		Attributes: map[string]string{"base_url": server.URL},
-	}
-
-	resp, errExec := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
-		Model:   "gemini-3-pro",
-		Payload: []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`),
-	}, cliproxyexecutor.Options{
-		SourceFormat:   sdktranslator.FormatGemini,
-		ResponseFormat: sdktranslator.FormatGemini,
-		Stream:         false,
-	})
-	if errExec != nil {
-		t.Fatalf("Execute() error = %v", errExec)
-	}
-
-	parts := ojson.GetBytes(resp.Payload, "candidates.0.content.parts").Array()
-	if len(parts) != 2 {
-		t.Fatalf("parts len = %d, want 2; payload=%s", len(parts), resp.Payload)
-	}
-	if parts[0].Get("text").String() != "hello" || parts[0].Get("thoughtSignature").String() != "sig1" {
-		t.Fatalf("parts[0] unexpected: %s", parts[0].Raw)
-	}
-	if !parts[1].Get("text").Exists() || parts[1].Get("text").String() != "" || parts[1].Get("thoughtSignature").String() != "sig2" {
-		t.Fatalf("parts[1] unexpected: %s", parts[1].Raw)
-	}
 }

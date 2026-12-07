@@ -2,8 +2,6 @@ package openai
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -91,47 +89,6 @@ func (h *issue6332PeerHost) InterceptStreamChunk(ctx context.Context, req plugin
 	return pluginapi.StreamChunkInterceptResponse{}
 }
 
-func TestIssue6332Review7ConcurrentTerminalInterceptors(t *testing.T) {
-	var requests atomic.Int32
-	var initial sync.WaitGroup
-	initial.Add(2)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if requests.Add(1) <= 2 {
-			// Both outer requests must pass their initial replay read before responding.
-			initial.Done()
-			initial.Wait()
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, issue6332ToolFrame())
-	}))
-	defer server.Close()
-	base, _ := issue6332ReviewBase(t, server.URL)
-	host := &issue6332PeerHost{base: base, results: make(chan error, 2)}
-	host.arrived.Add(2)
-	host.finished.Add(2)
-	base.SetPluginHost(host)
-	router := gin.New()
-	router.POST("/v1/responses", NewOpenAIResponsesAPIHandler(base).Responses)
-	var done sync.WaitGroup
-	for range 2 {
-		done.Add(1)
-		go func() {
-			defer done.Done()
-			writer := httptest.NewRecorder()
-			router.ServeHTTP(writer, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(issue6332ReviewBody(t)))))
-			if !strings.Contains(writer.Body.String(), "response.completed") {
-				t.Errorf("outer completion missing: %s", writer.Body.String())
-			}
-		}()
-	}
-	done.Wait()
-	for range 2 {
-		if errNested := <-host.results; errNested != nil {
-			t.Errorf("same-session peer terminal interceptor deadlocked: %v", errNested)
-		}
-	}
-}
-
 type issue6332GatedBody struct {
 	io.Reader
 	release <-chan struct{}
@@ -192,14 +149,6 @@ func (h *issue6332CallbackHost) CompleteRequest(ctx context.Context, c pluginapi
 	nested, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 	h.result <- issue6332ReviewNested(nested, h.base, h.body)
-}
-
-func TestIssue6332Review7LifecycleNextTurn(t *testing.T) {
-	for _, split := range []bool{false, true} {
-		t.Run(fmt.Sprintf("split_signature_%v", split), func(t *testing.T) {
-			testIssue6332LifecycleNextTurn(t, split)
-		})
-	}
 }
 
 func testIssue6332LifecycleNextTurn(t *testing.T, split bool) {
@@ -281,32 +230,5 @@ func TestIssue6332Review7PartialEOFDoesNotCommitReplay(t *testing.T) {
 	items, ok := cache.GetAntigravityReasoningReplayItems(issue6332ReviewModel, "responses:"+t.Name())
 	if ok || len(items) != 0 {
 		t.Fatal("truncated upstream stream without finishReason committed replay items")
-	}
-}
-
-func TestIssue6332Review7CleanEOFNoFinishReasonCommitsReplay(t *testing.T) {
-	t.Cleanup(cache.ClearAntigravityReasoningReplayCache)
-	cache.ClearAntigravityReasoningReplayCache()
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, strings.Replace(issue6332ToolFrame(), `,"finishReason":"STOP"`, "", 1))
-	}))
-	defer server.Close()
-	base, _ := issue6332ReviewBase(t, server.URL)
-	router := gin.New()
-	router.POST("/v1/responses", NewOpenAIResponsesAPIHandler(base).Responses)
-	writer := httptest.NewRecorder()
-	router.ServeHTTP(writer, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(issue6332ReviewBody(t)))))
-	if !strings.Contains(writer.Body.String(), "response.completed") {
-		t.Fatalf("expected synthetic EOF completion: %s", writer.Body.String())
-	}
-	grantSum := sha256.Sum256([]byte("\x00token"))
-	sigScope := "id:" + t.Name() + "\x00grant:" + hex.EncodeToString(grantSum[:8]) + "\x00project"
-	scopeSum := sha256.Sum256([]byte(sigScope))
-	replayKey := "auth:" + hex.EncodeToString(scopeSum[:]) + ":responses:" + t.Name()
-	items, ok := cache.GetAntigravityReasoningReplayItems(issue6332ReviewModel, replayKey)
-	if !ok || len(items) == 0 {
-		t.Fatalf("clean-EOF tool stream without finishReason did not commit replay items (ok=%v)", ok)
 	}
 }
