@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -226,7 +227,7 @@ func TestAICodeControlPlaneFetchHelpers(t *testing.T) {
 		}
 	})
 
-	t.Run("default probe transport uses HTTP/1.1 with ALPN omitted", func(t *testing.T) {
+	t.Run("default probe transport uses HTTP/1.1 with ALPN http/1.1", func(t *testing.T) {
 		tr, errTr := newAntigravityProbeTransport("")
 		if errTr != nil {
 			t.Fatalf("newAntigravityProbeTransport error: %v", errTr)
@@ -237,8 +238,8 @@ func TestAICodeControlPlaneFetchHelpers(t *testing.T) {
 		if tr.ForceAttemptHTTP2 || tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
 			t.Fatalf("probe transport must enforce HTTP/1.1: ForceAttemptHTTP2=%v TLSNextProto=%#v", tr.ForceAttemptHTTP2, tr.TLSNextProto)
 		}
-		if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.NextProtos) != 0 {
-			t.Fatalf("probe transport must omit ALPN NextProtos: %#v", tr.TLSClientConfig)
+		if tr.TLSClientConfig == nil || !slices.Equal(tr.TLSClientConfig.NextProtos, []string{"http/1.1"}) {
+			t.Fatalf("probe transport must offer only http/1.1 ALPN: %#v", tr.TLSClientConfig)
 		}
 	})
 }
@@ -671,7 +672,7 @@ func TestClaimAICodeBankedQuotaResetProbe(t *testing.T) {
 		if seenAuth != "Bearer aicode-claim-tok" || seenProj != "qp-claim-1" || seenCT != "application/json" {
 			t.Fatalf("headers: auth=%q proj=%q ct=%q", seenAuth, seenProj, seenCT)
 		}
-		if !strings.HasPrefix(seenUA, "antigravity/hub/") || !strings.HasPrefix(seenAPIClient, "gl-go/") {
+		if !strings.HasPrefix(seenUA, "antigravity/cli/") || !strings.HasPrefix(seenAPIClient, "gl-go/") {
 			t.Fatalf("client headers: ua=%q apiClient=%q", seenUA, seenAPIClient)
 		}
 		if !strings.Contains(seenBody, `"resetId":"rst-1"`) || !strings.Contains(seenBody, `"requestId":"req-claim-1"`) {
