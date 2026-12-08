@@ -1129,6 +1129,9 @@ func TestAntigravityACPTitleMatchesNativeCheckpoint(t *testing.T) {
 	if got := ojson.GetBytes(payload, "requestType").String(); got != "checkpoint" {
 		t.Fatalf("requestType = %q, want checkpoint", got)
 	}
+	if got := ojson.GetBytes(payload, "model").String(); got != "gemini-3.5-flash-lite" {
+		t.Fatalf("model = %q, want native flash-lite tier gemini-3.5-flash-lite", got)
+	}
 	if got := ojson.GetBytes(payload, "request.generationConfig").Raw; got != `{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"LOW"}}` {
 		t.Fatalf("generationConfig = %s, want low thinking without maxOutputTokens", got)
 	}
