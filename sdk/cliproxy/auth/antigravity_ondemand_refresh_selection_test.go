@@ -305,3 +305,29 @@ func TestAntigravityExpiredAuth_ProactiveModeKeepsExpiryBlock(t *testing.T) {
 		t.Fatal("back to the default refresh mode: expired Antigravity auth is selectable, want blocked")
 	}
 }
+
+func TestAntigravityExpiredAuth_OrphanedUnavailableReconcilesInLazyMode(t *testing.T) {
+	now := time.Date(2026, 12, 8, 8, 0, 0, 0, time.UTC)
+	orphaned := &Auth{
+		ID:          "ag-orphaned-lazy",
+		Provider:    "antigravity",
+		Status:      StatusActive,
+		Unavailable: true,
+		Metadata: map[string]any{
+			"access_token":  "expired-access",
+			"refresh_token": "valid-refresh",
+			"expired":       now.Add(-time.Hour).Format(time.RFC3339),
+		},
+	}
+
+	if IsOrphanedAuthUnavailable(orphaned, now) {
+		t.Fatal("proactive mode: expired Antigravity auth treated as orphaned, want false")
+	}
+	useLazyAntigravityRefresh(t)
+	if !AntigravityAllowsExpiredOnDemandRefresh(orphaned, now) {
+		t.Fatal("lazy mode: AntigravityAllowsExpiredOnDemandRefresh = false, want true")
+	}
+	if !IsOrphanedAuthUnavailable(orphaned, now) {
+		t.Fatal("lazy mode: expired Antigravity auth with stale Unavailable=true must reconcile as orphaned")
+	}
+}
