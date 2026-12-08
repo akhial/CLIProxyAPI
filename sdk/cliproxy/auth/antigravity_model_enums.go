@@ -323,11 +323,14 @@ func normalizeAntigravityAICodeCatalogMetadata(meta *AntigravityAICodeCatalogMet
 }
 
 // AntigravityTieredModelConfig holds the normalized flashLite, flash, and pro
-// model ID tiers persisted alongside credential-scoped model enums in KV snapshots.
+// model ID tiers and the catalog's image generation models, persisted alongside
+// credential-scoped model enums in KV snapshots.
 type AntigravityTieredModelConfig struct {
 	FlashLite []string `json:"flashLite,omitempty"`
 	Flash     []string `json:"flash,omitempty"`
 	Pro       []string `json:"pro,omitempty"`
+	// ImageGeneration lists the image models; agy's generate_image uses the first.
+	ImageGeneration []string `json:"imageGeneration,omitempty"`
 }
 
 // IsEmpty reports whether all tier slices are empty.
@@ -335,7 +338,7 @@ func (c *AntigravityTieredModelConfig) IsEmpty() bool {
 	if c == nil {
 		return true
 	}
-	return len(c.FlashLite) == 0 && len(c.Flash) == 0 && len(c.Pro) == 0
+	return len(c.FlashLite) == 0 && len(c.Flash) == 0 && len(c.Pro) == 0 && len(c.ImageGeneration) == 0
 }
 
 // Clone returns a deep copy of the tiered model config.
@@ -354,9 +357,10 @@ func (c *AntigravityTieredModelConfig) Clone() *AntigravityTieredModelConfig {
 		return out
 	}
 	return &AntigravityTieredModelConfig{
-		FlashLite: cloneSlice(c.FlashLite),
-		Flash:     cloneSlice(c.Flash),
-		Pro:       cloneSlice(c.Pro),
+		FlashLite:       cloneSlice(c.FlashLite),
+		Flash:           cloneSlice(c.Flash),
+		Pro:             cloneSlice(c.Pro),
+		ImageGeneration: cloneSlice(c.ImageGeneration),
 	}
 }
 
@@ -451,9 +455,10 @@ func normalizeAntigravityTieredModelConfig(cfg *AntigravityTieredModelConfig) *A
 		return nil
 	}
 	out := &AntigravityTieredModelConfig{
-		FlashLite: normalizeAntigravityTieredModelSlice(cfg.FlashLite),
-		Flash:     normalizeAntigravityTieredModelSlice(cfg.Flash),
-		Pro:       normalizeAntigravityTieredModelSlice(cfg.Pro),
+		FlashLite:       normalizeAntigravityTieredModelSlice(cfg.FlashLite),
+		Flash:           normalizeAntigravityTieredModelSlice(cfg.Flash),
+		Pro:             normalizeAntigravityTieredModelSlice(cfg.Pro),
+		ImageGeneration: normalizeAntigravityTieredModelSlice(cfg.ImageGeneration),
 	}
 	if out.IsEmpty() {
 		return nil
@@ -2117,9 +2122,10 @@ func parseAntigravityTieredModelConfigFromResult(snapshot ojson.Result) *Antigra
 		return normalizeAntigravityTieredModelSlice(raw)
 	}
 	cfg := &AntigravityTieredModelConfig{
-		FlashLite: parseSlice("flashLite", "flash_lite"),
-		Flash:     parseSlice("flash", ""),
-		Pro:       parseSlice("pro", ""),
+		FlashLite:       parseSlice("flashLite", "flash_lite"),
+		Flash:           parseSlice("flash", ""),
+		Pro:             parseSlice("pro", ""),
+		ImageGeneration: parseSlice("imageGeneration", ""),
 	}
 	if cfg.IsEmpty() {
 		return nil

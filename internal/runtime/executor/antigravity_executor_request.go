@@ -80,9 +80,15 @@ func antigravityRequestOptionsFromContext(ctx context.Context) antigravityReques
 }
 
 // isAntigravityOrderedRequestType reports whether a request type is serialized
-// in the native agent key order: agent turns and ACP checkpoint (title) calls.
+// in the native agent key order: agent turns and ACP checkpoint (title) and
+// image_gen calls.
 func isAntigravityOrderedRequestType(reqType string) bool {
-	return isAntigravityAgentRequestType(reqType) || strings.TrimSpace(reqType) == "checkpoint"
+	switch strings.TrimSpace(reqType) {
+	case "checkpoint", "image_gen":
+		return true
+	default:
+		return isAntigravityAgentRequestType(reqType)
+	}
 }
 
 func isAntigravityAgentRequestType(reqType string) bool {
@@ -160,6 +166,7 @@ func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, aut
 		return prepared, errDenied
 	}
 	useCredits := !countTokens && antigravityShouldBypassShortCooldown(ctx, e.cfg)
+	isACPImage := helps.IsAntigravityACPImageRequest(req, opts)
 	rejectCooldown := func(model string, err error) error {
 		prepared.cooldownRejected = true
 		if model != baseModel {
@@ -170,6 +177,9 @@ func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, aut
 	translate := func(credential *cliproxyauth.Auth) error {
 		translateCtx := cache.WithSignatureCacheScope(ctx, antigravitySignatureCacheScope(credential))
 		model := helps.SelectAntigravityRequestModel(translateCtx, e.cfg, credential, req.Model, baseModel, from.String(), source, countTokens)
+		// Native agy (OAuth) sends the account catalog's model where API-key
+		// agy asked for a built-in fallback.
+		model = helps.SelectAntigravityACPCatalogModel(translateCtx, e.cfg, credential, model, opts, isACPImage)
 		if model.ID != baseModel {
 			if errCooldown := cliproxyauth.CheckAntigravityTargetModel(ctx, credential, model.ID, time.Now(), useCredits); errCooldown != nil {
 				return rejectCooldown(model.ID, errCooldown)
@@ -784,8 +794,9 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		}
 	}
 	isAgent := geminiToAntigravityDocForAuthWithACP(doc, selection, projectID, auth, reqOpts.preserveSafetySettings, reqOpts.crossAccountFailover, e.cfg != nil && e.cfg.Antigravity.StrictHubEnvelope, acpMeta, derivedSessionIDs...)
-	// Native agy serializes its checkpoint (title) requests in the agent key order.
-	isAgent = isAgent || acpMeta.IsTitle
+	// Native agy serializes its checkpoint (title) and image_gen requests in
+	// the agent key order.
+	isAgent = isAgent || acpMeta.IsTitle || acpMeta.IsImage
 	if useAICode {
 		if !reqOpts.preserveSafetySettings {
 			_ = doc.Delete("request.safety_settings")
@@ -832,8 +843,8 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	// contents, and systemInstruction; avoid re-synthesizing them.
 	if !isContinuationReq {
 		switch {
-		case acpMeta.IsTitle:
-			// Native agy title (checkpoint) requests carry no output limit.
+		case acpMeta.IsTitle || acpMeta.IsImage:
+			// Native agy title (checkpoint) and image_gen requests carry no output limit.
 			stripAntigravityMaxOutputTokensDoc(doc)
 		case acpMeta.Matched && !isClaudeModel && selection.MaxOutputTokens > 0:
 			// Native agy turns always request the model's catalog output limit,
@@ -2108,7 +2119,7 @@ func geminiToAntigravityDocForAuthWithACP(doc *ojson.Doc, selection cliproxyauth
 	helps.SetStringIfDifferentDoc(doc, "model", modelName)
 	helps.SetStringIfDifferentDoc(doc, "userAgent", "antigravity")
 
-	isImageModel := strings.Contains(strings.ToLower(modelName), "image")
+	isImageModel := strings.Contains(strings.ToLower(modelName), "image") || acpMeta.IsImage
 	deleteAllRequestTypes := func() {
 		for _, key := range []string{"requestType", "request_type"} {
 			for doc.Get(key).Exists() {
@@ -2168,7 +2179,8 @@ func geminiToAntigravityDocForAuthWithACP(doc *ojson.Doc, selection cliproxyauth
 	}
 	helps.CanonicalizeAntigravityLabelsDoc(doc)
 	helps.ScrubAntigravityForbiddenLabelsDoc(doc)
-	if !isImageModel && reqType == "agent" && helps.ShouldPromoteAntigravitySubagentRequestTypeDoc(doc) {
+	// Native agy sends its subagents as agent requests.
+	if !isImageModel && reqType == "agent" && !acpMeta.Matched && helps.ShouldPromoteAntigravitySubagentRequestTypeDoc(doc) {
 		reqType = "custom_agent"
 		_ = doc.Set("requestType", reqType)
 	}
