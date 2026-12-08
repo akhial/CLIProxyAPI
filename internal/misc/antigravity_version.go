@@ -24,7 +24,8 @@ const (
 	// newer models for clients below 2.23.0, so this floor must stay at or above
 	// that version.
 	antigravityFallbackVersion = "2.37.0"
-	antigravityHubPlatform     = "os_type=darwin; arch=arm64"
+	antigravityDefaultOS       = "darwin"
+	antigravityDefaultArch     = "arm64"
 	antigravityVersionCacheTTL = 6 * time.Hour
 	antigravityFetchTimeout    = 10 * time.Second
 )
@@ -244,23 +245,31 @@ func antigravityEffectiveVersion() string {
 	return version
 }
 
-// AntigravityUserAgent returns the User-Agent string used by the Antigravity Hub family.
+// AntigravityUserAgent returns the User-Agent for Antigravity calls made outside
+// a host session (model lists, project discovery, quota).
 func AntigravityUserAgent() string { return AntigravityUserAgentForPlatform("") }
 
+// AntigravityUserAgentForPlatform returns the agy CLI User-Agent without
+// host_path, which native agy sends on its non-generation Cloud Code calls.
+// platform is "os/arch", "host", or empty for the darwin/arm64 default.
 func AntigravityUserAgentForPlatform(platform string) string {
-	version, changelist := resolveAntigravityHubVersionAndChangelist(AntigravityLatestVersion())
-	platformLabel := antigravityHubPlatform
+	return antigravityServiceUserAgent("", platform)
+}
+
+// AntigravityUserAgentForAuth is AntigravityUserAgent for a given account.
+func AntigravityUserAgentForAuth(authID string) string {
+	return antigravityServiceUserAgent(authID, "")
+}
+
+func antigravityServiceUserAgent(authID, platform string) string {
+	osName, arch := antigravityDefaultOS, antigravityDefaultArch
 	if platform == "host" {
 		platform = runtime.GOOS + "/" + runtime.GOARCH
 	}
-	if osName, arch, ok := strings.Cut(platform, "/"); ok {
-		platformLabel = "os_type=" + osName + "; arch=" + arch
+	if osPart, archPart, ok := strings.Cut(platform, "/"); ok && strings.TrimSpace(osPart) != "" && strings.TrimSpace(archPart) != "" {
+		osName, arch = osPart, archPart
 	}
-	metadata := "aidev_client; " + platformLabel
-	if changelist != "" {
-		metadata += "; cl=" + changelist
-	}
-	return fmt.Sprintf("antigravity/hub/%s (%s)", version, metadata)
+	return AntigravityCLIServiceUserAgent(authID, osName, arch)
 }
 
 func isAntigravityFamilyUserAgent(lower string) bool {
@@ -305,6 +314,9 @@ func AntigravityOnboardUserUserAgent(userAgent string) string {
 // AntigravityVersionFromUserAgent extracts the Antigravity version prefix from
 // either the short or long Antigravity UA forms.
 func AntigravityVersionFromUserAgent(userAgent string) string {
+	if strings.TrimSpace(userAgent) == "" {
+		return antigravityEffectiveVersion()
+	}
 	base := antigravityBaseUserAgent(userAgent)
 	lower := strings.ToLower(base)
 	if strings.HasPrefix(lower, "antigravity/hub/") {

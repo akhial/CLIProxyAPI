@@ -118,7 +118,7 @@ func TestParseAntigravityModelCapabilityHints(t *testing.T) {
 func TestPersistedAntigravityCapabilityHintsRoundTrip(t *testing.T) {
 	updatedAt := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	expiresAt := updatedAt.Add(3 * time.Hour)
-	userAgent := "antigravity/hub/2.34.0 (aidev_client; os_type=darwin; arch=arm64; cl=1026637980)"
+	userAgent := "antigravity/cli/2.34.0 (aidev_client; os_type=darwin; arch=arm64; cl=1026637980)"
 	proxyWithCreds := "http://proxy-user:proxy-secret@proxy.example.com:8080"
 	routeFingerprint := AntigravityCapabilityRouteFingerprint(proxyWithCreds, userAgent)
 	if routeFingerprint == "" {
@@ -133,7 +133,7 @@ func TestPersistedAntigravityCapabilityHintsRoundTrip(t *testing.T) {
 	if AntigravityCapabilityRouteFingerprint("http://other-proxy:8080", userAgent) == routeFingerprint {
 		t.Fatal("expected different route fingerprints for distinct proxy URLs")
 	}
-	if AntigravityCapabilityRouteFingerprint(proxyWithCreds, "antigravity/hub/2.35.0") == routeFingerprint {
+	if AntigravityCapabilityRouteFingerprint(proxyWithCreds, "antigravity/cli/2.35.0") == routeFingerprint {
 		t.Fatal("expected different route fingerprints for distinct user agents")
 	}
 	if gotEmpty := AntigravityCapabilityRouteFingerprint(proxyWithCreds, "   "); gotEmpty != "" {
@@ -394,7 +394,7 @@ func TestFetchAntigravityAvailableModels(t *testing.T) {
 	})
 }
 
-func TestFetchAntigravityAvailableModels_EnforcesHTTP11WithoutALPN(t *testing.T) {
+func TestFetchAntigravityAvailableModels_EnforcesHTTP11ALPN(t *testing.T) {
 	var mu sync.Mutex
 	var clientHelloProtos []string
 	var requestProto string
@@ -551,8 +551,8 @@ func TestFetchAntigravityAvailableModels_EnforcesHTTP11WithoutALPN(t *testing.T)
 			gotProxyCount := proxyConnCount
 			mu.Unlock()
 
-			if len(gotHelloProtos) != 0 {
-				t.Fatalf("ClientHello ALPN = %v, want no ALPN extension", gotHelloProtos)
+			if !slices.Equal(gotHelloProtos, []string{"http/1.1"}) {
+				t.Fatalf("ClientHello ALPN = %v, want [http/1.1]", gotHelloProtos)
 			}
 			if gotProto != "HTTP/1.1" {
 				t.Fatalf("request protocol = %q, want HTTP/1.1", gotProto)
@@ -611,7 +611,7 @@ func TestFetchAntigravityAvailableModels_PreservesCustomDefaultRoundTripper(t *t
 	}
 }
 
-func TestNewAntigravityProbeTransport_HTTP11AndNoALPN(t *testing.T) {
+func TestNewAntigravityProbeTransport_HTTP11ALPN(t *testing.T) {
 	origDefault := http.DefaultTransport
 	t.Cleanup(func() {
 		http.DefaultTransport = origDefault
@@ -634,8 +634,8 @@ func TestNewAntigravityProbeTransport_HTTP11AndNoALPN(t *testing.T) {
 		if tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
 			t.Fatalf("TLSNextProto = %#v, want non-nil empty map", tr.TLSNextProto)
 		}
-		if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.NextProtos) != 0 {
-			t.Fatalf("TLSClientConfig = %#v, want non-nil config with empty NextProtos", tr.TLSClientConfig)
+		if tr.TLSClientConfig == nil || !slices.Equal(tr.TLSClientConfig.NextProtos, []string{"http/1.1"}) {
+			t.Fatalf("TLSClientConfig = %#v, want non-nil config with NextProtos [http/1.1]", tr.TLSClientConfig)
 		}
 	})
 
@@ -665,8 +665,8 @@ func TestNewAntigravityProbeTransport_HTTP11AndNoALPN(t *testing.T) {
 			if tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
 				t.Fatalf("proxy %q TLSNextProto = %#v, want non-nil empty map", proxyURL, tr.TLSNextProto)
 			}
-			if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.NextProtos) != 0 {
-				t.Fatalf("proxy %q TLSClientConfig = %#v, want non-nil config with empty NextProtos", proxyURL, tr.TLSClientConfig)
+			if tr.TLSClientConfig == nil || !slices.Equal(tr.TLSClientConfig.NextProtos, []string{"http/1.1"}) {
+				t.Fatalf("proxy %q TLSClientConfig = %#v, want non-nil config with NextProtos [http/1.1]", proxyURL, tr.TLSClientConfig)
 			}
 			tr.CloseIdleConnections()
 		}
@@ -739,8 +739,8 @@ func TestNewAntigravityProbeTransport_HTTP11AndNoALPN(t *testing.T) {
 		gotNegotiated := negotiatedProtocol
 		mu.Unlock()
 
-		if len(gotHelloProtos) != 0 {
-			t.Fatalf("ClientHello ALPN = %v, want no ALPN extension", gotHelloProtos)
+		if !slices.Equal(gotHelloProtos, []string{"http/1.1"}) {
+			t.Fatalf("ClientHello ALPN = %v, want [http/1.1]", gotHelloProtos)
 		}
 		if gotProto != "HTTP/1.1" {
 			t.Fatalf("request protocol = %q, want HTTP/1.1", gotProto)

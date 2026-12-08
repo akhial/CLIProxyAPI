@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -88,7 +89,7 @@ func TestResolveAntigravityGroundingURLsWithTokenUsesAuthenticatedRewriteURI(t *
 		accessToken = "ya29.test-rewrite-uri-token"
 	)
 
-	t.Run("authenticated_http11_no_alpn_post_rewriteUri_and_preserves_rawThought", func(t *testing.T) {
+	t.Run("authenticated_http11_alpn_post_rewriteUri_and_preserves_rawThought", func(t *testing.T) {
 		var reqCount atomic.Int32
 		var sawMethod, sawPath, sawAuth, sawContentType, sawUA, sawProto, sawOriginalURI string
 		var sawClientALPN []string
@@ -177,8 +178,8 @@ func TestResolveAntigravityGroundingURLsWithTokenUsesAuthenticatedRewriteURI(t *
 		if sawProto != "HTTP/1.1" {
 			t.Fatalf("protocol = %q, want HTTP/1.1", sawProto)
 		}
-		if len(sawClientALPN) != 0 {
-			t.Fatalf("TLS ALPN SupportedProtos = %v, want empty (no ALPN)", sawClientALPN)
+		if !slices.Equal(sawClientALPN, []string{"http/1.1"}) {
+			t.Fatalf("TLS ALPN SupportedProtos = %v, want [http/1.1]", sawClientALPN)
 		}
 		if sawOriginalURI != redirectURL {
 			t.Fatalf("originalUri = %q, want %q", sawOriginalURI, redirectURL)
@@ -202,7 +203,7 @@ func TestResolveAntigravityGroundingURLsWithTokenUsesAuthenticatedRewriteURI(t *
 		}
 	})
 
-	t.Run("passthrough_transport_decorator_preserves_http11_no_alpn", func(t *testing.T) {
+	t.Run("passthrough_transport_decorator_preserves_http11_alpn", func(t *testing.T) {
 		var decoratorCalls atomic.Int32
 		var sawProto string
 		var sawClientALPN []string
@@ -249,8 +250,8 @@ func TestResolveAntigravityGroundingURLsWithTokenUsesAuthenticatedRewriteURI(t *
 		if sawProto != "HTTP/1.1" {
 			t.Fatalf("protocol = %q, want HTTP/1.1 even with active decorator", sawProto)
 		}
-		if len(sawClientALPN) != 0 {
-			t.Fatalf("TLS ALPN SupportedProtos = %v, want empty (no ALPN) even with active decorator", sawClientALPN)
+		if !slices.Equal(sawClientALPN, []string{"http/1.1"}) {
+			t.Fatalf("TLS ALPN SupportedProtos = %v, want [http/1.1] even with active decorator", sawClientALPN)
 		}
 	})
 

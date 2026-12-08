@@ -409,6 +409,14 @@ Older images stay local until pruned, so rolling back the image is instant.
   `active.json`). Version: `<binary> --version`. Changelist: the binary's build
   stamp, `strings -n 6 <binary> | grep -o -m1 'google_src/files/[0-9]*' | cut -d/ -f3`.
   When T3 Code updates `agy`, bump both with a fixup to the ACP commit and its test.
+  The default `host_path` there is the T3 Code build seen in captured agy traffic;
+  bump it with the next capture.
+- To compare the fork's Antigravity traffic with native `agy`, run
+  `fork/capture/capture.sh` on baghdad (passive: tcpdump plus an eBPF probe that
+  logs TLS keys from the agy and proxy processes, so nothing sits in the path),
+  then `fork/capture/export.py <dir>` to decrypt it into `requests.jsonl` and
+  `hellos.jsonl`. Run a reference agy over OAuth (not through the proxy) at the
+  same time. Captures hold prompts and redacted tokens; keep them out of git.
 - Upstream's `sdk/cliproxy` tests `TestHandleAuthUpdates_SameRevisionWait…`,
   `TestEndToEndAuthFileReplacement…` and `TestServiceHeartbeatFailover…` are
   timing-sensitive and flake on unmodified upstream too; `verify.sh` runs every
