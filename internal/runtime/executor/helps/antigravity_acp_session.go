@@ -29,6 +29,9 @@ const (
 	acpHostHeader         = "X-ACP-Host"
 
 	acpTitleSystemPromptPrefix = "You are a conversation title generator."
+	// acpDefaultTitleModel is the flash-lite tier native agy uses for checkpoint
+	// (title) requests when the account catalog has no tieredModelIds.
+	acpDefaultTitleModel = "gemini-3.5-flash-lite"
 
 	acpSessionCacheMaxEntries    = 2048
 	acpPendingPromptTTL          = 2 * time.Minute
@@ -569,6 +572,20 @@ func acpUserPromptCount(contents ojson.Result) int {
 		}
 	}
 	return count
+}
+
+// AntigravityACPTitleModel returns the model native agy sends checkpoint
+// (title) requests to: the account catalog's first flashLite tier model. In
+// API-key mode agy asks for its own fallback flash-lite instead.
+func AntigravityACPTitleModel(tiered *auth.AntigravityTieredModelConfig) string {
+	if tiered != nil {
+		for _, id := range tiered.FlashLite {
+			if id = strings.TrimSpace(id); id != "" {
+				return id
+			}
+		}
+	}
+	return acpDefaultTitleModel
 }
 
 // normalizeACPTitleRequest aligns an API-key title request with native agy's
