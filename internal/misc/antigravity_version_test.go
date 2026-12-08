@@ -46,52 +46,6 @@ func TestAntigravityFallbackVersionMeetsBackendFloor(t *testing.T) {
 	}
 }
 
-func TestAntigravityUserAgentUsesHubFamily(t *testing.T) {
-	const hub2390UA = "antigravity/hub/2.39.0 (aidev_client; os_type=darwin; arch=arm64; cl=1038497264)"
-	for _, tc := range []struct {
-		version string
-		want    string
-	}{
-		{"2.23.0", hub2390UA},
-		{"2.24.0", hub2390UA},
-		{"2.29.0", hub2390UA},
-		{"2.32.1", hub2390UA},
-		{"2.32.2", hub2390UA},
-		{"2.33.0", hub2390UA},
-		{"2.34.0", hub2390UA},
-		{"2.35.0", hub2390UA},
-		{"2.35.1", hub2390UA},
-		{"2.35.2", hub2390UA},
-		{"2.36.0", hub2390UA},
-		{"2.37.0", hub2390UA},
-		{"2.38.0", hub2390UA},
-		{"2.39.0", hub2390UA},
-		{"2.30.0", hub2390UA},
-		{"2.40.0", hub2390UA},
-	} {
-		t.Run(tc.version, func(t *testing.T) {
-			restore := overrideAntigravityVersionCacheForTest(t, tc.version, time.Now().Add(time.Hour))
-			defer restore()
-			if got := AntigravityUserAgent(); got != tc.want {
-				t.Fatalf("AntigravityUserAgent() = %q, want %q", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestAntigravityUserAgentPinsUnmappedVersionUsingNumericSemverOrder(t *testing.T) {
-	antigravityHubChangelists["2.100.0"] = "1099999999"
-	defer delete(antigravityHubChangelists, "2.100.0")
-
-	restore := overrideAntigravityVersionCacheForTest(t, "2.101.0", time.Now().Add(time.Hour))
-	defer restore()
-
-	want := "antigravity/hub/2.100.0 (aidev_client; os_type=darwin; arch=arm64; cl=1099999999)"
-	if got := AntigravityUserAgent(); got != want {
-		t.Fatalf("AntigravityUserAgent() = %q, want %q", got, want)
-	}
-}
-
 func TestAntigravityFallbackVersionHasMatchingChangelist(t *testing.T) {
 	if antigravityFallbackVersion != "2.39.0" {
 		t.Fatalf("antigravityFallbackVersion = %q, want %q", antigravityFallbackVersion, "2.39.0")
@@ -133,33 +87,6 @@ func TestAntigravityVersionFromUserAgentFallbackMatchesPinnedHubVersion(t *testi
 		if got := AntigravityVersionFromUserAgent(ua); got != "2.39.0" {
 			t.Fatalf("AntigravityVersionFromUserAgent(%q) = %q, want %q", ua, got, "2.39.0")
 		}
-	}
-}
-
-func TestAntigravityLoadCodeAssistUserAgentUsesShortUA(t *testing.T) {
-	restore := overrideAntigravityVersionCacheForTest(t, "2.35.2", time.Now().Add(time.Hour))
-	defer restore()
-
-	want := "antigravity/hub/2.39.0 (aidev_client; os_type=darwin; arch=arm64; cl=1038497264)"
-	if got := AntigravityLoadCodeAssistUserAgent(""); got != want {
-		t.Fatalf("AntigravityLoadCodeAssistUserAgent() = %q, want %q", got, want)
-	}
-	if got := AntigravityLoadCodeAssistUserAgent(want); got != want {
-		t.Fatalf("AntigravityLoadCodeAssistUserAgent(configured) = %q, want %q", got, want)
-	}
-}
-
-func TestAntigravityOnboardUserUserAgentUsesPureGoHubUA(t *testing.T) {
-	restore := overrideAntigravityVersionCacheForTest(t, "2.39.0", time.Now().Add(time.Hour))
-	defer restore()
-
-	want := "antigravity/hub/2.39.0 (aidev_client; os_type=darwin; arch=arm64; cl=1038497264)"
-	if got := AntigravityOnboardUserUserAgent(""); got != want {
-		t.Fatalf("AntigravityOnboardUserUserAgent() = %q, want %q", got, want)
-	}
-	legacy := want + " google-api-nodejs-client/10.3.0"
-	if got := AntigravityOnboardUserUserAgent(legacy); got != want {
-		t.Fatalf("AntigravityOnboardUserUserAgent(legacy) = %q, want %q", got, want)
 	}
 }
 
@@ -501,10 +428,6 @@ func TestAntigravityVersionMinimumFloor2390(t *testing.T) {
 		if got := AntigravityLatestVersion(); got != "2.39.0" {
 			t.Fatalf("AntigravityLatestVersion() = %q, want %q", got, "2.39.0")
 		}
-		wantUA := "antigravity/hub/2.39.0 (aidev_client; os_type=darwin; arch=arm64; cl=1038497264)"
-		if gotUA := AntigravityUserAgent(); gotUA != wantUA {
-			t.Fatalf("AntigravityUserAgent() = %q, want %q", gotUA, wantUA)
-		}
 	})
 
 	t.Run("newer manifest above 2.39.0 still upgrades", func(t *testing.T) {
@@ -542,5 +465,25 @@ func setAntigravityVersionProxyURLForTest(proxyURL string) func() {
 		antigravityVersionProxyURL = old
 		antigravityVersionProxyProvider = oldProvider
 		antigravityVersionMu.Unlock()
+	}
+}
+
+func TestAntigravityServiceUserAgentsUseCLIForm(t *testing.T) {
+	restore := overrideAntigravityVersionCacheForTest(t, "2.38.0", time.Now().Add(time.Hour))
+	defer restore()
+
+	want := "antigravity/cli/" + AntigravityCLIVersion + " (aidev_client; os_type=darwin; arch=arm64; cl=" + AntigravityCLIChangelist + "; auth_method=consumer; datacollection_opt_in=false)"
+	for name, got := range map[string]string{
+		"AntigravityUserAgent":               AntigravityUserAgent(),
+		"AntigravityLoadCodeAssistUserAgent": AntigravityLoadCodeAssistUserAgent(""),
+		"AntigravityOnboardUserUserAgent":    AntigravityOnboardUserUserAgent(""),
+	} {
+		if got != want {
+			t.Fatalf("%s() = %q, want %q", name, got, want)
+		}
+	}
+	linux := "antigravity/cli/" + AntigravityCLIVersion + " (aidev_client; os_type=linux; arch=amd64; cl=" + AntigravityCLIChangelist + "; auth_method=consumer; datacollection_opt_in=false)"
+	if got := AntigravityUserAgentForPlatform("linux/amd64"); got != linux {
+		t.Fatalf("AntigravityUserAgentForPlatform(linux/amd64) = %q, want %q", got, linux)
 	}
 }

@@ -22,6 +22,7 @@ import (
 )
 
 const (
+	acpTrajectorySource   = "CORTEX_TRAJECTORY_SOURCE_CLI"
 	acpConversationHeader = "X-ACP-Conversation-ID"
 	acpRootHeader         = "X-ACP-Root-Conversation-ID"
 	acpStepHeader         = "X-ACP-Step"
@@ -65,6 +66,7 @@ type acpSessionCorrelator struct {
 	pendingTitle map[string][]acpPendingSession
 	recentMain   map[string][]acpPendingSession
 	callSeq      map[string]uint64
+	callCount    map[string]int
 	callSeqOrder []string
 	lastMillis   map[string]int64
 	workerOS     map[string]acpPlatform
@@ -80,6 +82,7 @@ func newACPSessionCorrelator() *acpSessionCorrelator {
 		pendingTitle: make(map[string][]acpPendingSession),
 		recentMain:   make(map[string][]acpPendingSession),
 		callSeq:      make(map[string]uint64),
+		callCount:    make(map[string]int),
 		lastMillis:   make(map[string]int64),
 		workerOS:     make(map[string]acpPlatform),
 	}
@@ -120,6 +123,13 @@ func (c *acpSessionCorrelator) lookupWorkerPlatform(caller string) (acpPlatform,
 }
 
 func (c *acpSessionCorrelator) nextCall(identity string, minSeq uint64) (stamp int64, seq uint64) {
+	stamp, seq, _ = c.nextIndexedCall(identity, minSeq)
+	return stamp, seq
+}
+
+// nextIndexedCall also returns how many calls the conversation made before this
+// one, which native agy uses as the request_id label suffix.
+func (c *acpSessionCorrelator) nextIndexedCall(identity string, minSeq uint64) (stamp int64, seq uint64, index int) {
 	nowMs := c.now().UnixMilli()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -128,6 +138,7 @@ func (c *acpSessionCorrelator) nextCall(identity string, minSeq uint64) (stamp i
 			evict := c.callSeqOrder[0]
 			c.callSeqOrder = c.callSeqOrder[1:]
 			delete(c.callSeq, evict)
+			delete(c.callCount, evict)
 			delete(c.lastMillis, evict)
 		}
 		c.callSeqOrder = append(c.callSeqOrder, identity)
@@ -136,7 +147,9 @@ func (c *acpSessionCorrelator) nextCall(identity string, minSeq uint64) (stamp i
 	c.callSeq[identity] = seq
 	stamp = max(nowMs, c.lastMillis[identity]+1)
 	c.lastMillis[identity] = stamp
-	return stamp, seq
+	index = c.callCount[identity]
+	c.callCount[identity] = index + 1
+	return stamp, seq, index
 }
 
 func (c *acpSessionCorrelator) sessionForTitle(scope, promptText string) string {
@@ -280,7 +293,7 @@ func randomACPSessionID() string {
 	return HashAntigravitySessionID([]byte("acp-fallback\x00" + uuid.NewString()))
 }
 
-func resolveACPUserAgent(doc *ojson.Doc, opts executor.Options, caller string) string {
+func resolveACPUserAgent(doc *ojson.Doc, opts executor.Options, caller, authID string) string {
 	if opts.Headers != nil {
 		if incoming := strings.TrimSpace(opts.Headers.Get("User-Agent")); incoming != "" {
 			if strings.HasPrefix(strings.ToLower(incoming), "antigravity/") {
@@ -305,7 +318,7 @@ func resolveACPUserAgent(doc *ojson.Doc, opts executor.Options, caller string) s
 	if hostPath == "" {
 		hostPath = misc.AntigravityDefaultHostPath
 	}
-	return misc.AntigravityCLIUserAgent(platform.osType, platform.arch, hostPath)
+	return misc.AntigravityCLIUserAgentForAuth(authID, platform.osType, platform.arch, hostPath)
 }
 
 // AntigravityACPCountTokens detects whether a countTokens request comes from
@@ -322,7 +335,7 @@ func AntigravityACPCountTokens(doc *ojson.Doc, opts executor.Options) (bool, str
 	if !hasExplicit && agyConversationID(doc) == "" && !isAntigravityACPTitleRequest(doc) {
 		return false, ""
 	}
-	return true, resolveACPUserAgent(doc, opts, caller)
+	return true, resolveACPUserAgent(doc, opts, caller, "")
 }
 
 // ValidateAntigravityACPRequest enforces that Antigravity serves only official
@@ -426,11 +439,12 @@ func ApplyAntigravityACPRequestDoc(doc *ojson.Doc, opts executor.Options, accoun
 					_ = doc.Set("requestId", "checkpoint/"+uuid.NewString())
 				}
 				_ = doc.Delete("request.labels")
+				normalizeACPTitleRequest(doc)
 				return AntigravityACPRequestMeta{
 					Matched:   true,
 					IsTitle:   true,
 					SessionID: sessionID,
-					UserAgent: resolveACPUserAgent(doc, opts, caller),
+					UserAgent: resolveACPUserAgent(doc, opts, caller, acpAuthID(account)),
 				}, nil
 			}
 			return AntigravityACPRequestMeta{}, nil
@@ -476,6 +490,29 @@ func ApplyAntigravityACPRequestDoc(doc *ojson.Doc, opts executor.Options, accoun
 		turns = *explicitStep
 	}
 
+	callerStep := -1
+	if rawStep := strings.TrimSpace(doc.Get("request.labels.last_step_index").String()); rawStep != "" {
+		if parsedStep, errStep := strconv.Atoi(rawStep); errStep == nil && parsedStep >= 0 {
+			callerStep = parsedStep
+		}
+	}
+	callIndex := turns
+	if strings.TrimSpace(doc.Get("requestId").String()) == "" {
+		effectiveStep := lastStep
+		if callerStep >= 0 {
+			effectiveStep = callerStep
+		}
+		stamp, seq, index := defaultACPSessionCorrelator.nextIndexedCall(identity, uint64(effectiveStep)+1)
+		_ = doc.Set("requestId", fmt.Sprintf("agent/%s/%d/%s/%d", cascadeID, stamp, trajectoryID, seq))
+		if callerStep < 0 && explicitStep == nil {
+			// Native agy's step index and call counter run over the whole
+			// trajectory: they never go back, even when API-key mode compacts
+			// the history, and the request sequence stays step+1.
+			lastStep = int(seq) - 1
+			callIndex = index
+		}
+	}
+
 	labels := doc.Get("request.labels")
 	if !labels.Exists() || labels.IsObject() {
 		setIfEmpty := func(path, value string) {
@@ -487,7 +524,7 @@ func ApplyAntigravityACPRequestDoc(doc *ojson.Doc, opts executor.Options, accoun
 		setIfEmpty("request.labels.root_cascade_id", rootCascadeID)
 		setIfEmpty("request.labels.trajectory_id", trajectoryID)
 		setIfEmpty("request.labels.last_step_index", strconv.Itoa(lastStep))
-		setIfEmpty("request.labels.request_id", trajectoryID+"-"+strconv.Itoa(turns))
+		setIfEmpty("request.labels.request_id", trajectoryID+"-"+strconv.Itoa(callIndex))
 
 		lowerModel := strings.ToLower(strings.TrimSpace(modelName))
 		setIfEmpty("request.labels.used_claude", strconv.FormatBool(strings.Contains(lowerModel, "claude")))
@@ -499,28 +536,59 @@ func ApplyAntigravityACPRequestDoc(doc *ojson.Doc, opts executor.Options, accoun
 			effectiveEnum = staticAntigravityACPModelEnums[lowerModel]
 		}
 		setIfEmpty("request.labels.model_enum", effectiveEnum)
-	}
-
-	if strings.TrimSpace(doc.Get("requestId").String()) == "" {
-		effectiveStep := lastStep
-		if rawStep := strings.TrimSpace(doc.Get("request.labels.last_step_index").String()); rawStep != "" {
-			if parsedStep, errStep := strconv.Atoi(rawStep); errStep == nil && parsedStep >= 0 {
-				effectiveStep = parsedStep
-			}
+		setIfEmpty("request.labels.trajectory_source", acpTrajectorySource)
+		// Native agy names the previous run once the user sends a follow-up.
+		if prompts := acpUserPromptCount(doc.Get("request.contents")); prompts > 1 {
+			setIfEmpty("request.labels.last_execution_id", deterministicACPUUID("execution", identity+"\x00"+strconv.Itoa(prompts-1)))
 		}
-		var minSeq uint64 = 1
-		if effectiveStep >= 0 {
-			minSeq = uint64(effectiveStep) + 1
-		}
-		stamp, seq := defaultACPSessionCorrelator.nextCall(identity, minSeq)
-		_ = doc.Set("requestId", fmt.Sprintf("agent/%s/%d/%s/%d", cascadeID, stamp, trajectoryID, seq))
 	}
 
 	return AntigravityACPRequestMeta{
 		Matched:   true,
 		SessionID: sessionID,
-		UserAgent: resolveACPUserAgent(doc, opts, caller),
+		UserAgent: resolveACPUserAgent(doc, opts, caller, acpAuthID(account)),
 	}, nil
+}
+
+// acpUserPromptCount counts user prompts: user contents without function responses.
+func acpUserPromptCount(contents ojson.Result) int {
+	count := 0
+	for _, content := range contents.Array() {
+		if content.Get("role").String() != "user" {
+			continue
+		}
+		prompt := true
+		for _, part := range content.Get("parts").Array() {
+			if part.Get("functionResponse").Exists() {
+				prompt = false
+				break
+			}
+		}
+		if prompt {
+			count++
+		}
+	}
+	return count
+}
+
+// normalizeACPTitleRequest aligns an API-key title request with native agy's
+// checkpoint call: user-role contents and low thinking.
+func normalizeACPTitleRequest(doc *ojson.Doc) {
+	for i, content := range doc.Get("request.contents").Array() {
+		if !content.Get("role").Exists() {
+			_ = doc.Set("request.contents."+strconv.Itoa(i)+".role", "user")
+		}
+	}
+	_ = doc.Delete("request.generation_config.thinking_config")
+	_ = doc.Delete("request.generationConfig.thinking_config")
+	_ = doc.SetRaw("request.generationConfig.thinkingConfig", `{"includeThoughts":true,"thinkingLevel":"LOW"}`)
+}
+
+func acpAuthID(account *auth.Auth) string {
+	if account == nil {
+		return ""
+	}
+	return account.ID
 }
 
 func acpCallerKey(meta map[string]any) string {

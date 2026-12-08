@@ -3,11 +3,13 @@ package executor
 import (
 	"context"
 	"errors"
+	"github.com/google/uuid"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -289,10 +291,10 @@ func TestAntigravityACPStreamMainAndTitleCorrelation(t *testing.T) {
 		t.Fatalf("maxOutputTokens = %d, want 65535", got)
 	}
 
-	// Tools split into 3 single-declaration entries, proto parameters converted, enums preserved, no placeholders.
+	// Tools keep native agy's single group, proto parameters converted, enums preserved, no placeholders.
 	tools := mainParsed.Get("request.tools").Array()
-	if len(tools) != 3 {
-		t.Fatalf("len(request.tools) = %d, want 3", len(tools))
+	if len(tools) != 1 || len(tools[0].Get("functionDeclarations").Array()) != 3 {
+		t.Fatalf("request.tools = %s, want one group of 3 declarations", mainParsed.Get("request.tools").Raw)
 	}
 	manageDecl := tools[0].Get("functionDeclarations.0")
 	if manageDecl.Get("parametersJsonSchema").Exists() {
@@ -311,11 +313,11 @@ func TestAntigravityACPStreamMainAndTitleCorrelation(t *testing.T) {
 	if got := manageDecl.Get("parameters.properties.TaskId.minLength"); got.Type != ojson.String || got.String() != "1" {
 		t.Fatalf("TaskId.minLength = %s (type %v), want string \"1\"", got.Raw, got.Type)
 	}
-	imageDecl := tools[1].Get("functionDeclarations.0")
+	imageDecl := tools[0].Get("functionDeclarations.1")
 	if got := imageDecl.Get("parameters.properties.ImagePaths.maxItems"); got.Type != ojson.String || got.String() != "3" {
 		t.Fatalf("ImagePaths.maxItems = %s (type %v), want string \"3\"", got.Raw, got.Type)
 	}
-	noopDecl := tools[2].Get("functionDeclarations.0")
+	noopDecl := tools[0].Get("functionDeclarations.2")
 	if noopDecl.Get("parameters.properties.reason").Exists() || noopDecl.Get("parameters.properties._placeholder").Exists() {
 		t.Fatalf("noop_tool unexpectedly received synthetic placeholder: %s", noopDecl.Raw)
 	}
@@ -1053,5 +1055,120 @@ func TestAntigravityACPDefaultConnectionPoolingReusesConnection(t *testing.T) {
 	mu.Unlock()
 	if distinct != 1 {
 		t.Fatalf("distinct upstream TCP connections = %d, want 1 with default pooling enabled", distinct)
+	}
+}
+
+// buildACPWirePayload runs an ACP Gemini request through the request builder
+// with the given catalog selection and returns the final wire payload.
+func buildACPWirePayload(t *testing.T, selection cliproxyauth.AntigravityModelSelection, worker string, geminiBody []byte) []byte {
+	t.Helper()
+	opts := cliproxyexecutor.Options{
+		Stream:          true,
+		SourceFormat:    sdktranslator.FormatGemini,
+		OriginalRequest: geminiBody,
+		Metadata:        map[string]any{cliproxyexecutor.CallerScopeMetadataKey: session.CallerScope(worker)},
+	}
+	ctx := withAntigravityRequestOptions(context.Background(), opts, cliproxyexecutor.Request{Model: selection.ID, Payload: geminiBody})
+	doc := ojson.NewDocString(`{"project":"proj-acp-test","model":"` + selection.ID + `"}`)
+	_ = doc.SetRaw("request", string(geminiBody))
+	exec := NewAntigravityExecutor(&config.Config{})
+	_, payload, errBuild := exec.buildRequestForModelDoc(ctx, testAntigravityACPAuth("https://example.com"), "token", selection, doc, true, "", "https://example.com")
+	if errBuild != nil {
+		t.Fatalf("buildRequestForModelDoc error: %v", errBuild)
+	}
+	return payload
+}
+
+// Native agy (1.5.25, captured over OAuth) asks for the catalog output limit on
+// every turn, tags turns with trajectory_source, and names the previous run in
+// last_execution_id once the user sends a follow-up.
+func TestAntigravityACPMatchesNativeTurnShape(t *testing.T) {
+	selection := cliproxyauth.AntigravityModelSelection{ID: "gemini-3.1-pro-low", MaxOutputTokens: 262144}
+	convID := "99999999-9999-4999-8999-999999999999"
+	first := sampleACPMainPayload("linux", convID, "Read README.md")
+
+	payload := buildACPWirePayload(t, selection, "worker-native-shape", first)
+	if got := ojson.GetBytes(payload, "request.generationConfig.maxOutputTokens").Int(); got != 262144 {
+		t.Fatalf("maxOutputTokens = %d, want catalog limit 262144", got)
+	}
+	if got := ojson.GetBytes(payload, "request.labels.trajectory_source").String(); got != "CORTEX_TRAJECTORY_SOURCE_CLI" {
+		t.Fatalf("trajectory_source = %q, want CORTEX_TRAJECTORY_SOURCE_CLI", got)
+	}
+	if ojson.GetBytes(payload, "request.labels.last_execution_id").Exists() {
+		t.Fatalf("first prompt must not carry last_execution_id: %s", ojson.GetBytes(payload, "request.labels").Raw)
+	}
+
+	followUp := ojson.NewDoc(first)
+	_ = followUp.SetRaw("contents.1", `{"role":"model","parts":[{"text":"Done."}]}`)
+	_ = followUp.SetRaw("contents.2", `{"role":"user","parts":[{"functionResponse":{"id":"c1","name":"read_file","response":{"output":"x"}}}]}`)
+	_ = followUp.SetRaw("contents.3", `{"role":"user","parts":[{"text":"Now summarize it."}]}`)
+	second := buildACPWirePayload(t, selection, "worker-native-shape", followUp.Bytes())
+	third := buildACPWirePayload(t, selection, "worker-native-shape", followUp.Bytes())
+	execID := ojson.GetBytes(second, "request.labels.last_execution_id").String()
+	if _, errParse := uuid.Parse(execID); errParse != nil {
+		t.Fatalf("follow-up last_execution_id = %q, want a UUID", execID)
+	}
+	if got := ojson.GetBytes(third, "request.labels.last_execution_id").String(); got != execID {
+		t.Fatalf("last_execution_id changed within one run: %q vs %q", got, execID)
+	}
+	tools := ojson.GetBytes(second, "request.tools")
+	if tools.Exists() && len(tools.Array()) != 1 {
+		t.Fatalf("request.tools = %s, want one group", tools.Raw)
+	}
+}
+
+// Native agy title (checkpoint) calls use user-role contents, low thinking, no
+// output limit, and the agent key order.
+func TestAntigravityACPTitleMatchesNativeCheckpoint(t *testing.T) {
+	selection := cliproxyauth.AntigravityModelSelection{ID: "gemini-3.1-flash-lite", MaxOutputTokens: 65535}
+	title := ojson.NewDoc(sampleACPTitlePayload("Summarize the architecture."))
+	_ = title.Delete("contents.0.role")
+	_ = title.Set("generationConfig.maxOutputTokens", 1024)
+
+	payload := buildACPWirePayload(t, selection, "worker-native-title", title.Bytes())
+	if got := ojson.GetBytes(payload, "requestType").String(); got != "checkpoint" {
+		t.Fatalf("requestType = %q, want checkpoint", got)
+	}
+	if got := ojson.GetBytes(payload, "request.generationConfig").Raw; got != `{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"LOW"}}` {
+		t.Fatalf("generationConfig = %s, want low thinking without maxOutputTokens", got)
+	}
+	raw := string(payload)
+	if !strings.HasPrefix(raw, `{"project":"proj-acp-test","requestId":"checkpoint/`) {
+		t.Fatalf("title envelope not in agent key order: %.120s", raw)
+	}
+	if !strings.Contains(raw, `"request":{"contents":[{"role":"user","parts":`) || !strings.Contains(raw, `"systemInstruction":{"role":"user"`) {
+		t.Fatalf("title request not in agent key order: %.400s", raw)
+	}
+}
+
+// Native agy's step index and request counter run over the whole trajectory:
+// when API-key mode compacts the history, they keep counting and the requestId
+// sequence stays last_step_index+1.
+func TestAntigravityACPStepCounterSurvivesCompaction(t *testing.T) {
+	selection := cliproxyauth.AntigravityModelSelection{ID: "gemini-3.1-pro-low"}
+	convID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	long := ojson.NewDoc(sampleACPMainPayload("linux", convID, "Refactor the parser."))
+	for i := 1; i <= 6; i += 2 {
+		_ = long.SetRaw("contents."+strconv.Itoa(i), `{"role":"model","parts":[{"functionCall":{"id":"c","name":"read_file","args":{}}}]}`)
+		_ = long.SetRaw("contents."+strconv.Itoa(i+1), `{"role":"user","parts":[{"functionResponse":{"id":"c","name":"read_file","response":{"output":"x"}}}]}`)
+	}
+	compacted := sampleACPMainPayload("linux", convID, "Refactor the parser.")
+
+	var lastStep int64 = -1
+	for i, body := range [][]byte{long.Bytes(), compacted} {
+		payload := buildACPWirePayload(t, selection, "worker-compaction", body)
+		labels := ojson.GetBytes(payload, "request.labels")
+		step := labels.Get("last_step_index").Int()
+		if step <= lastStep {
+			t.Fatalf("call %d last_step_index = %d, want above %d", i, step, lastStep)
+		}
+		lastStep = step
+		requestID := ojson.GetBytes(payload, "requestId").String()
+		if !strings.HasSuffix(requestID, "/"+strconv.FormatInt(step+1, 10)) {
+			t.Fatalf("call %d requestId = %q, want sequence %d", i, requestID, step+1)
+		}
+		if got := labels.Get("request_id").String(); !strings.HasSuffix(got, "-"+strconv.Itoa(i)) {
+			t.Fatalf("call %d labels.request_id = %q, want suffix -%d", i, got, i)
+		}
 	}
 }
