@@ -18,11 +18,15 @@ func storeAntigravityLazyRefresh(cfg *internalconfig.Config) {
 	antigravityLazyRefresh.Store(antigravityRefreshSettings(cfg).mode == "lazy")
 }
 
-// antigravityAllowsExpiredOnDemandRefresh reports whether an Antigravity auth
+// AntigravityAllowsExpiredOnDemandRefresh reports whether an Antigravity auth
 // with an expired or previously 401-rejected access token should remain
 // selectable so the executor can refresh it on demand. Only in lazy refresh mode:
 // there is no background refresh, and upstream's lazy discovery wakes credentials
 // one at a time, so without this the router could only pick the warm ones.
+func AntigravityAllowsExpiredOnDemandRefresh(auth *Auth, now time.Time) bool {
+	return antigravityAllowsExpiredOnDemandRefresh(auth, now)
+}
+
 func antigravityAllowsExpiredOnDemandRefresh(auth *Auth, now time.Time) bool {
 	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
 		return false
