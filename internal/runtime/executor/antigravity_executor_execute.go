@@ -231,7 +231,9 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 
 	lowerModel := strings.ToLower(baseModel)
 	isClaude := helps.IsAntigravityAnthropicModel(baseModel)
-	if isClaude || strings.Contains(lowerModel, "gemini-3-pro") || strings.Contains(lowerModel, "gemini-3.1-flash-image") {
+	// Native agy sends generate_image as one non-streaming image_gen call.
+	isACPImage := helps.IsAntigravityACPImageRequest(req, opts)
+	if isClaude || strings.Contains(lowerModel, "gemini-3-pro") || (strings.Contains(lowerModel, "gemini-3.1-flash-image") && !isACPImage) {
 		return e.executeClaudeNonStream(ctx, auth, req, opts)
 	}
 
@@ -262,7 +264,8 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	doc := ojson.NewDoc(translated)
 	incomingContToken := helps.ExtractAntigravityRequestContinuationTokenDoc(doc)
 	isContinuationReq := incomingContToken != ""
-	if !isContinuationReq {
+	// Native image_gen calls carry no thinking config.
+	if !isContinuationReq && !isACPImage {
 		if errThinking := helps.ApplyAntigravityRequestThinkingDoc(doc, req, opts, selection); errThinking != nil {
 			return resp, errThinking
 		}

@@ -76,11 +76,14 @@ const (
 )
 
 // AntigravityTieredModelConfig holds the normalized flashLite, flash, and pro
-// model ID tiers from FetchAvailableModelsResponse.tieredModelIds (field 14).
+// model ID tiers from FetchAvailableModelsResponse.tieredModelIds (field 14),
+// and the catalog's imageGenerationModelIds.
 type AntigravityTieredModelConfig struct {
 	FlashLite []string `json:"flashLite,omitempty"`
 	Flash     []string `json:"flash,omitempty"`
 	Pro       []string `json:"pro,omitempty"`
+	// ImageGeneration lists the image models; agy's generate_image uses the first.
+	ImageGeneration []string `json:"imageGeneration,omitempty"`
 }
 
 // IsEmpty reports whether all tier slices are empty.
@@ -88,7 +91,7 @@ func (c *AntigravityTieredModelConfig) IsEmpty() bool {
 	if c == nil {
 		return true
 	}
-	return len(c.FlashLite) == 0 && len(c.Flash) == 0 && len(c.Pro) == 0
+	return len(c.FlashLite) == 0 && len(c.Flash) == 0 && len(c.Pro) == 0 && len(c.ImageGeneration) == 0
 }
 
 // Clone returns a deep copy of the tiered model config.
@@ -107,9 +110,10 @@ func (c *AntigravityTieredModelConfig) Clone() *AntigravityTieredModelConfig {
 		return out
 	}
 	return &AntigravityTieredModelConfig{
-		FlashLite: cloneSlice(c.FlashLite),
-		Flash:     cloneSlice(c.Flash),
-		Pro:       cloneSlice(c.Pro),
+		FlashLite:       cloneSlice(c.FlashLite),
+		Flash:           cloneSlice(c.Flash),
+		Pro:             cloneSlice(c.Pro),
+		ImageGeneration: cloneSlice(c.ImageGeneration),
 	}
 }
 
@@ -694,12 +698,20 @@ func parseAntigravityTieredModelIDList(obj ojson.Result, camelKey, snakeKey stri
 }
 
 func parseAntigravityTieredModelIDs(top ojson.Result, disabledModels map[string]struct{}) (*AntigravityTieredModelConfig, bool) {
+	// A malformed image list only drops the image models, not the catalog.
+	imageGeneration, okImage := parseAntigravityTieredModelIDList(top, "imageGenerationModelIds", "image_generation_model_ids", disabledModels)
+	if !okImage {
+		imageGeneration = nil
+	}
 	tiered := top.Get("tieredModelIds")
 	if !tiered.Exists() {
 		tiered = top.Get("tiered_model_ids")
 	}
 	if !tiered.Exists() || tiered.Type == ojson.Null {
-		return nil, true
+		if len(imageGeneration) == 0 {
+			return nil, true
+		}
+		return &AntigravityTieredModelConfig{ImageGeneration: imageGeneration}, true
 	}
 	if !tiered.IsObject() {
 		return nil, false
@@ -717,9 +729,10 @@ func parseAntigravityTieredModelIDs(top ojson.Result, disabledModels map[string]
 		return nil, false
 	}
 	cfg := &AntigravityTieredModelConfig{
-		FlashLite: flashLite,
-		Flash:     flash,
-		Pro:       pro,
+		FlashLite:       flashLite,
+		Flash:           flash,
+		Pro:             pro,
+		ImageGeneration: imageGeneration,
 	}
 	if cfg.IsEmpty() {
 		return nil, true
@@ -759,6 +772,9 @@ func buildPersistedAntigravityTieredModelIDs(cfg *AntigravityTieredModelConfig) 
 	}
 	if p := encodeList(cfg.Pro); len(p) > 0 {
 		m["pro"] = p
+	}
+	if img := encodeList(cfg.ImageGeneration); len(img) > 0 {
+		m["imageGeneration"] = img
 	}
 	if len(m) == 0 {
 		return nil
@@ -804,9 +820,10 @@ func parsePersistedAntigravityTieredModelIDs(raw any) *AntigravityTieredModelCon
 		rawFL = rawMap["flash_lite"]
 	}
 	cfg := &AntigravityTieredModelConfig{
-		FlashLite: decodeList(rawFL),
-		Flash:     decodeList(rawMap["flash"]),
-		Pro:       decodeList(rawMap["pro"]),
+		FlashLite:       decodeList(rawFL),
+		Flash:           decodeList(rawMap["flash"]),
+		Pro:             decodeList(rawMap["pro"]),
+		ImageGeneration: decodeList(rawMap["imageGeneration"]),
 	}
 	if cfg.IsEmpty() {
 		return nil

@@ -45,8 +45,10 @@ var staticAntigravityACPModelEnums = map[string]string{
 // AntigravityACPRequestMeta carries envelope and header overrides for recognized
 // Antigravity ACP requests. When Matched is false, upstream behavior is unchanged.
 type AntigravityACPRequestMeta struct {
-	Matched   bool
-	IsTitle   bool
+	Matched bool
+	IsTitle bool
+	// IsImage marks API-key agy's generate_image call, sent as native image_gen.
+	IsImage   bool
 	SessionID string
 	UserAgent string
 }
@@ -74,6 +76,10 @@ type acpSessionCorrelator struct {
 	lastMillis   map[string]int64
 	workerOS     map[string]acpPlatform
 	workerOSOrd  []string
+	imageTurns   map[string]acpImageTurn
+	imageTurnOrd []string
+	roots        map[string]string
+	rootOrd      []string
 }
 
 var defaultACPSessionCorrelator = newACPSessionCorrelator()
@@ -88,6 +94,8 @@ func newACPSessionCorrelator() *acpSessionCorrelator {
 		callCount:    make(map[string]int),
 		lastMillis:   make(map[string]int64),
 		workerOS:     make(map[string]acpPlatform),
+		imageTurns:   make(map[string]acpImageTurn),
+		roots:        make(map[string]string),
 	}
 }
 
@@ -389,6 +397,11 @@ func ValidateAntigravityACPRequest(baseModel string, req executor.Request, opts 
 	if agyConversationIDResult(parsed) != "" || isAntigravityACPTitleResult(parsed) {
 		return nil
 	}
+	// generate_image carries no conversation; accept it right after the
+	// caller's image-generator subagent asked for it.
+	if isAntigravityACPImageResult(parsed) && defaultACPSessionCorrelator.hasImageTurn(acpCallerKey(opts.Metadata)) {
+		return nil
+	}
 	return auth.NewRequestScopedError("antigravity accepts only official Antigravity ACP Gemini requests", http.StatusBadRequest)
 }
 
@@ -450,6 +463,9 @@ func ApplyAntigravityACPRequestDoc(doc *ojson.Doc, opts executor.Options, accoun
 					UserAgent: resolveACPUserAgent(doc, opts, caller, acpAuthID(account)),
 				}, nil
 			}
+			if isACPImageSource(opts, doc) {
+				return applyACPImageRequestDoc(doc, opts, account, caller), nil
+			}
 			return AntigravityACPRequestMeta{}, nil
 		}
 		conversation = promptConversation
@@ -480,10 +496,17 @@ func ApplyAntigravityACPRequestDoc(doc *ojson.Doc, opts executor.Options, accoun
 	}
 
 	cascadeID := conversation
+	// Native agy labels its image-generator subagent with the conversation that
+	// invoked it and that conversation's root.
+	parentCascadeID := acpImageGeneratorParent(doc)
 	rootCascadeID := root
+	if rootCascadeID == "" && parentCascadeID != "" {
+		rootCascadeID = defaultACPSessionCorrelator.rootOf(scope, parentCascadeID)
+	}
 	if rootCascadeID == "" {
 		rootCascadeID = cascadeID
 	}
+	defaultACPSessionCorrelator.recordRoot(scope, cascadeID, rootCascadeID)
 	trajectoryID := deterministicACPUUID("trajectory", identity)
 
 	turns, results := antigravityAgentProgress(doc.Get("request.contents"))
@@ -524,6 +547,7 @@ func ApplyAntigravityACPRequestDoc(doc *ojson.Doc, opts executor.Options, accoun
 			}
 		}
 		setIfEmpty("request.labels.cascade_id", cascadeID)
+		setIfEmpty("request.labels.parent_cascade_id", parentCascadeID)
 		setIfEmpty("request.labels.root_cascade_id", rootCascadeID)
 		setIfEmpty("request.labels.trajectory_id", trajectoryID)
 		setIfEmpty("request.labels.last_step_index", strconv.Itoa(lastStep))
@@ -543,6 +567,14 @@ func ApplyAntigravityACPRequestDoc(doc *ojson.Doc, opts executor.Options, accoun
 		// Native agy names the previous run once the user sends a follow-up.
 		if prompts := acpUserPromptCount(doc.Get("request.contents")); prompts > 1 {
 			setIfEmpty("request.labels.last_execution_id", deterministicACPUUID("execution", identity+"\x00"+strconv.Itoa(prompts-1)))
+		}
+		if parentCascadeID != "" {
+			setIfEmpty("request.labels.subagent_type", acpImageGeneratorType)
+		}
+	}
+	if parentCascadeID != "" {
+		if step, errStep := strconv.Atoi(strings.TrimSpace(doc.Get("request.labels.last_step_index").String())); errStep == nil {
+			defaultACPSessionCorrelator.recordImageTurn(caller, doc.Get("request.labels.trajectory_id").String(), step)
 		}
 	}
 
