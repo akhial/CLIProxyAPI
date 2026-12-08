@@ -749,7 +749,7 @@ func invalidAntigravityAICodeTokenError() statusErr {
 }
 
 // newAntigravityAICodeOAuthHTTPClient builds an isolated per-credential HTTP/1.1
-// no-ALPN client for downscoped scope=auth/aicode token minting, sharing the
+// client (ALPN http/1.1) for downscoped scope=auth/aicode token minting, sharing the
 // unified Antigravity OAuth refresh transport.
 func newAntigravityAICodeOAuthHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth) (*http.Client, func()) {
 	return newAntigravityOAuthHTTPClient(ctx, cfg, auth, 0)
@@ -1466,9 +1466,9 @@ func antigravityBodyHasNonValidationStrictDenial(body []byte) bool {
 }
 
 // newAntigravityOAuthHTTPClient creates an isolated per-refresh HTTP/1.1
-// no-ALPN client for Antigravity OAuth token refresh on oauth2.googleapis.com,
+// client (ALPN http/1.1) for Antigravity OAuth token refresh on oauth2.googleapis.com,
 // matching native Antigravity Hub 2.35.2's withCloudCodeOAuthHTTPClient.
-// Any resolved *http.Transport is cloned with HTTP/2 disabled, ALPN omitted,
+// Any resolved *http.Transport is cloned with HTTP/2 disabled, ALPN limited to http/1.1,
 // and MaxIdleConnsPerHost=-1 so distinct credentials never share a TCP/TLS
 // connection and one-off refreshes do not retain idle sockets.
 func newAntigravityOAuthHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, timeout time.Duration) (*http.Client, func()) {
