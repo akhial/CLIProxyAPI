@@ -145,3 +145,15 @@ func TestApplyAntigravityACPRequestDoc_RequestIDStepFloorAcrossRestart(t *testin
 		t.Fatalf("post-preset requestId = %q, want suffix /%s/12", got, trajID)
 	}
 }
+
+func TestAntigravityACPTitleModelUsesCatalogFlashLiteTier(t *testing.T) {
+	tiered := &auth.AntigravityTieredModelConfig{FlashLite: []string{" ", "gemini-9-flash-lite"}}
+	if got := AntigravityACPTitleModel(tiered); got != "gemini-9-flash-lite" {
+		t.Fatalf("title model = %q, want catalog flash-lite tier", got)
+	}
+	for _, tiered := range []*auth.AntigravityTieredModelConfig{nil, {}} {
+		if got := AntigravityACPTitleModel(tiered); got != "gemini-3.5-flash-lite" {
+			t.Fatalf("title model without tier = %q, want gemini-3.5-flash-lite", got)
+		}
+	}
+}
