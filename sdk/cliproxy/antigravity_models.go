@@ -1867,9 +1867,10 @@ func convertSDKTieredModelConfigToCore(cfg *sdkauth.AntigravityTieredModelConfig
 		return out
 	}
 	return &coreauth.AntigravityTieredModelConfig{
-		FlashLite: cloneSlice(cfg.FlashLite),
-		Flash:     cloneSlice(cfg.Flash),
-		Pro:       cloneSlice(cfg.Pro),
+		FlashLite:       cloneSlice(cfg.FlashLite),
+		Flash:           cloneSlice(cfg.Flash),
+		Pro:             cloneSlice(cfg.Pro),
+		ImageGeneration: cloneSlice(cfg.ImageGeneration),
 	}
 }
 
@@ -1888,9 +1889,10 @@ func convertCoreTieredModelConfigToSDK(cfg *coreauth.AntigravityTieredModelConfi
 		return out
 	}
 	return &sdkauth.AntigravityTieredModelConfig{
-		FlashLite: cloneSlice(cfg.FlashLite),
-		Flash:     cloneSlice(cfg.Flash),
-		Pro:       cloneSlice(cfg.Pro),
+		FlashLite:       cloneSlice(cfg.FlashLite),
+		Flash:           cloneSlice(cfg.Flash),
+		Pro:             cloneSlice(cfg.Pro),
+		ImageGeneration: cloneSlice(cfg.ImageGeneration),
 	}
 }
 
@@ -3032,6 +3034,7 @@ func (s *Service) antigravityModelsAndCandidatesForHintsWithConfig(auth *coreaut
 	models = applyAntigravityFetchedModelCapabilities(models, hints)
 	models = applyExcludedModels(models, excluded)
 	models = applyOAuthModelAliasForAuth(cfg, "antigravity", auth.AuthKind(), auth.Attributes, models)
+	models = appendAntigravityACPFallbackModels(models, hints.tieredModelIDs)
 	models = s.appendPluginModels("antigravity", models, excluded)
 	models = applyOAuthSettingsForAuth(cfg, "antigravity", auth.AuthKind(), models)
 	return applyModelPrefixes(models, auth.Prefix, cfg.ForceModelPrefix), candidates
