@@ -197,6 +197,7 @@ Backend:
 | `sdk/cliproxy/auth/conductor_cooldown.go`, `conductor.go` (#17) | `storeAntigravityLazyRefresh(cfg)` right after `m.runtimeConfig.Store` in `setConfigSnapshotLocked`, and `(nil)` in `NewManager`. |
 | `sdk/cliproxy/auth/conductor_execution.go`, `conductor_refresh.go`, `conductor_cooldown.go`, `conductor_selection.go`, `conductor_inflight.go`, `conductor.go` (single account) | `pickNextMixedWithLazyDiscovery` calls `pickNextMixedGuarded` in place of both `pickNextMixed` calls and returns early on `isRequestStopError(errPick)`. `EnsureLazyAntigravityCatalog` invokes the resolver through `runAntigravityDiscovery`. `recordRefreshFailure` calls `haltAntigravitySingleAccountOnRefreshError` first. `markResult` calls `observeAntigravitySingleAccountResult(result)` right after the `antigravityTargetRejected` check. `HasAlternativeTargetForModel` checks `antigravityQueryExclusions` (read-only) and skips the excluded accounts. `inFlightScope.end` calls `observeAntigravityInFlightEnd` before decrementing in-flight counts (wired in `beginInFlight`). `Manager.antigravityGuard` field. The logic lives in the fork's `antigravity_single_account.go`. `internal/config/config_types.go`: `AntigravityConfig.SingleAccount`. The quota collector (fork file) gates Antigravity polls via `AntigravityQuotaPollAllowed` / `NoteAntigravityQuotaPollDone`, rechecks a rate-limited active account via `AntigravityQuotaRecheckDue` + `RefreshAntigravityForQuotaRecheck`, and propagates early Antigravity quota resets pool-wide via `ResetAntigravityQuotaPool`. |
 | `sdk/cliproxy/service_models.go` (#17) | In lazy refresh mode, a cold-start Antigravity credential with an expired token and no stored hints registers the static Gemini catalog. |
+| `sdk/auth/antigravity_models.go`, `sdk/cliproxy/auth/antigravity_model_enums.go`, `sdk/cliproxy/antigravity_models.go`, `internal/runtime/executor/antigravity_executor_request.go`, `antigravity_executor_execute.go` (ACP image generation) | `AntigravityTieredModelConfig.ImageGeneration` carries the catalog's `imageGenerationModelIds` through parsing, persistence, snapshots and both converters. `antigravityModelsAndCandidatesForHintsWithConfig` calls `appendAntigravityACPFallbackModels` right after the OAuth aliases. `prepareAntigravityRequest` passes each credential's model through `helps.SelectAntigravityACPCatalogModel`. `Execute` keeps ACP image requests (`helps.IsAntigravityACPImageRequest`) off `executeClaudeNonStream` and skips their thinking. In `buildRequestForModelDocRouted`, `acpMeta.IsImage` strips the output limit like a title and keeps the agent key order (`isAntigravityOrderedRequestType` includes `image_gen`); `geminiToAntigravityDocForAuthWithACP` treats it as an image model and does not promote ACP requests to `custom_agent`. |
 
 UI:
 
@@ -411,6 +412,17 @@ Older images stay local until pruned, so rolling back the image is instant.
   When T3 Code updates `agy`, bump both with a fixup to the ACP commit and its test.
   The default `host_path` there is the T3 Code build seen in captured agy traffic;
   bump it with the next capture.
+- agy (since 1.5.26) generates images in a built-in `image-generator` subagent
+  that calls `generate_image`. API-key agy runs that subagent on `gemini-3.8-flash`
+  and asks for `gemini-3.1-flash-image`; native agy uses the account catalog's
+  `tieredModelIds.flash[0]` and `imageGenerationModelIds[0]` (Nano Banana 3,
+  `gemini-nano-banana-3`). The fork registers those API-key IDs (and the flash-lite
+  `gemini-3.1-flash-lite-preview`) on each account whose catalog has the entry, and
+  the executor sends the catalog model (`helps/antigravity_acp_models.go`). The
+  `generate_image` call carries no conversation, so it is accepted only within 15
+  minutes of the same client key's image-generator turn, and is sent as native
+  `image_gen` named after that subagent's trajectory and tool step
+  (`helps/antigravity_acp_image.go`).
 - To compare the fork's Antigravity traffic with native `agy`, run
   `fork/capture/capture.sh` on baghdad (passive: tcpdump plus an eBPF probe that
   logs TLS keys from the agy and proxy processes, so nothing sits in the path),
