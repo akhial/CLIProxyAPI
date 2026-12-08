@@ -775,6 +775,14 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	if acpMeta.Matched {
 		reqOpts.acpUserAgent = acpMeta.UserAgent
 	}
+	if acpMeta.IsTitle {
+		// Native agy sends checkpoint (title) requests to the catalog's
+		// flash-lite tier, whatever model API-key mode asked for.
+		if titleModel := helps.AntigravityACPTitleModel(selection.TieredModelIDs); !strings.EqualFold(titleModel, modelName) {
+			selection = cliproxyauth.SelectAntigravityModel(ctx, auth, titleModel, "", e.cfg)
+			modelName = selection.ID
+		}
+	}
 	isAgent := geminiToAntigravityDocForAuthWithACP(doc, selection, projectID, auth, reqOpts.preserveSafetySettings, reqOpts.crossAccountFailover, e.cfg != nil && e.cfg.Antigravity.StrictHubEnvelope, acpMeta, derivedSessionIDs...)
 	// Native agy serializes its checkpoint (title) requests in the agent key order.
 	isAgent = isAgent || acpMeta.IsTitle
