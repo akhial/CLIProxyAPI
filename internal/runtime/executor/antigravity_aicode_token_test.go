@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -197,7 +198,7 @@ func TestMintAICodeAccessTokenDownscopedFormAndCache(t *testing.T) {
 		t.Fatalf("expected fresh mint after RegistrationEpoch bump (tok=%q calls=%d)", tokEpoch2, calls.Load())
 	}
 
-	// 6. Verify isolated HTTP/1.1 no-ALPN transport configuration for downscoped token minting.
+	// 6. Verify isolated HTTP/1.1 (ALPN http/1.1) transport configuration for downscoped token minting.
 	aicodeClient, cleanup := newAntigravityAICodeOAuthHTTPClient(context.Background(), &config.Config{}, authA)
 	defer cleanup()
 	tr, ok := aicodeClient.Transport.(*http.Transport)
@@ -207,8 +208,8 @@ func TestMintAICodeAccessTokenDownscopedFormAndCache(t *testing.T) {
 	if tr.ForceAttemptHTTP2 || tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
 		t.Fatalf("aicode OAuth transport must be HTTP/1.1 only: ForceAttemptHTTP2=%v TLSNextProto=%#v", tr.ForceAttemptHTTP2, tr.TLSNextProto)
 	}
-	if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.NextProtos) != 0 {
-		t.Fatalf("aicode OAuth transport must omit ALPN NextProtos: %#v", tr.TLSClientConfig)
+	if tr.TLSClientConfig == nil || !slices.Equal(tr.TLSClientConfig.NextProtos, []string{"http/1.1"}) {
+		t.Fatalf("aicode OAuth transport must offer only http/1.1 ALPN: %#v", tr.TLSClientConfig)
 	}
 	if tr.MaxIdleConnsPerHost != -1 {
 		t.Fatalf("aicode OAuth transport MaxIdleConnsPerHost = %d, want -1", tr.MaxIdleConnsPerHost)

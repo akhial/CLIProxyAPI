@@ -12,12 +12,12 @@ import (
 )
 
 // NormalizeAntigravityACPTools normalizes Gemini tool declarations emitted by
-// Antigravity ACP API-key mode into Cloud Code's native wire shape:
-//  1. Expands a single function-only tool group into one tool entry per declaration.
-//  2. Converts JSON Schema parametersJsonSchema declarations into Cloud Code's
-//     typed parameters schema format (uppercase types, stringified int64 bounds,
-//     preserved string enums, unsupported JSON Schema keywords removed, and no
-//     synthetic empty-object placeholder properties).
+// Antigravity ACP API-key mode into Cloud Code's native wire shape. It keeps
+// the tool grouping (native agy sends one functionDeclarations group) and
+// converts JSON Schema parametersJsonSchema declarations into Cloud Code's
+// typed parameters schema format (uppercase types, stringified int64 bounds,
+// preserved string enums, unsupported JSON Schema keywords removed, and no
+// synthetic empty-object placeholder properties).
 //
 // It returns true when ACP tool normalization handled request.tools so callers can
 // skip upstream's destructive generic tool schema sanitizer.
@@ -31,31 +31,6 @@ func NormalizeAntigravityACPTools(doc *ojson.Doc, isACP bool) (bool, error) {
 	}
 
 	toolItems := tools.Array()
-	splitACPGroup := false
-	if len(toolItems) == 1 {
-		tool := toolItems[0]
-		declarations := tool.Get("functionDeclarations")
-		if declarations.IsArray() && declarations.Get("#").Int() >= 2 && len(tool.Map()) == 1 {
-			splitACPGroup = true
-		}
-	}
-
-	type functionTool struct {
-		Declarations [1]json.RawMessage `json:"functionDeclarations"`
-	}
-
-	if splitACPGroup {
-		functions := toolItems[0].Get("functionDeclarations").Array()
-		groups := make([]functionTool, len(functions))
-		for i, function := range functions {
-			groups[i].Declarations[0] = json.RawMessage(convertACPFunctionDeclaration(function.Raw))
-		}
-		if errSet := doc.Set("request.tools", groups); errSet != nil {
-			return false, errSet
-		}
-		return true, nil
-	}
-
 	modified := false
 	rebuilt := make([]json.RawMessage, len(toolItems))
 	for i, tool := range toolItems {

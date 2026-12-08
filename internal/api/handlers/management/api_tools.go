@@ -15,6 +15,7 @@ import (
 	xaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xai"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
@@ -214,6 +215,19 @@ func (h *Handler) APICall(c *gin.Context) {
 		Timeout: defaultAPICallTimeout,
 	}
 	httpClient.Transport = h.apiCallTransport(auth, requestProxyURL)
+	if userAgent, ok := antigravityAPICallUserAgent(auth, parsedURL); ok {
+		// Calls with an Antigravity account go out like native agy's own: HTTP/1.1,
+		// ALPN http/1.1, and agy's User-Agent for that host.
+		httpClient.Transport = antigravityQuotaHistoryTransport(httpClient.Transport)
+		if userAgent == "" {
+			req.Header.Del("User-Agent")
+		} else {
+			req.Header.Set("User-Agent", userAgent)
+		}
+		if requestBody == nil {
+			req.Header.Del("Content-Type")
+		}
+	}
 
 	resp, errDo := httpClient.Do(req)
 	// A banked-reset claim may have been spent even when the outcome is unknown, so
@@ -250,6 +264,24 @@ func (h *Handler) APICall(c *gin.Context) {
 		Header:     resp.Header,
 		Body:       string(respBody),
 	})
+}
+
+// antigravityAPICallUserAgent reports whether an APICall made with auth to u
+// must look like native agy, and the User-Agent agy sends there: its CLI
+// User-Agent on Cloud Code and aicode, and Go's default (empty) elsewhere on
+// googleapis.com (userinfo, token).
+func antigravityAPICallUserAgent(auth *coreauth.Auth, u *url.URL) (string, bool) {
+	if auth == nil || u == nil || quotaHistoryProvider(auth) != "antigravity" {
+		return "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	if !strings.HasSuffix(host, ".googleapis.com") {
+		return "", false
+	}
+	if strings.HasSuffix(host, "cloudcode-pa.googleapis.com") || host == "aicode.googleapis.com" {
+		return misc.AntigravityUserAgentForAuth(auth.ID), true
+	}
+	return "", true
 }
 
 func firstNonEmptyString(values ...*string) string {
