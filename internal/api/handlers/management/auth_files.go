@@ -522,9 +522,12 @@ func isPersistentAuthFailure(auth *coreauth.Auth, now time.Time) bool {
 	if coreauth.HasUnauthorizedAuthFailure(auth) {
 		return true
 	}
-	// An OAuth credential whose access token is expired cannot be used to serve requests.
-	if exp, ok := auth.AccessTokenExpirationTime(); ok && !exp.IsZero() && !exp.After(now) {
-		return true
+	// An OAuth credential whose access token is expired cannot be used to serve requests,
+	// unless lazy Antigravity refresh mode will refresh it on demand.
+	if !coreauth.AntigravityAllowsExpiredOnDemandRefresh(auth, now) {
+		if exp, ok := auth.AccessTokenExpirationTime(); ok && !exp.IsZero() && !exp.After(now) {
+			return true
+		}
 	}
 	// An explicit token expiration status.
 	if strings.EqualFold(strings.TrimSpace(auth.StatusMessage), "token expired") {

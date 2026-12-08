@@ -1049,8 +1049,10 @@ func isOrphanedAuthUnavailable(auth *Auth, now time.Time) bool {
 	if auth.credentialRetryAfter.After(now) || effectiveAuthForceUntil(auth).After(now) {
 		return false
 	}
-	if exp, ok := auth.AccessTokenExpirationTime(); ok && !exp.IsZero() && !exp.After(now) {
-		return false
+	if !antigravityAllowsExpiredOnDemandRefresh(auth, now) {
+		if exp, ok := auth.AccessTokenExpirationTime(); ok && !exp.IsZero() && !exp.After(now) {
+			return false
+		}
 	}
 	if hasUnauthorizedAuthFailure(auth) || (auth.RequiresSignIn && !auth.HasValidAccessToken(now)) {
 		return false
