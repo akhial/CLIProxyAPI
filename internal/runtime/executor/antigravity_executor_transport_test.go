@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -92,8 +93,8 @@ func TestNewAntigravityHTTPClientSharesTransport(t *testing.T) {
 			if transport.TLSClientConfig == nil {
 				t.Fatal("Antigravity transport must carry an explicit TLS config")
 			}
-			if len(transport.TLSClientConfig.NextProtos) != 0 {
-				t.Fatalf("Antigravity must omit ALPN like the native client, got %v", transport.TLSClientConfig.NextProtos)
+			if !slices.Equal(transport.TLSClientConfig.NextProtos, []string{"http/1.1"}) {
+				t.Fatalf("Antigravity must offer only http/1.1 ALPN like the native client, got %v", transport.TLSClientConfig.NextProtos)
 			}
 			// Native Antigravity uses DefaultMaxIdleConnsPerHost of 2.
 			if transport.MaxIdleConnsPerHost < antigravityDefaultMaxIdleConnsPerHost {
@@ -213,8 +214,8 @@ func TestNewAntigravityHTTPClientRejectsTypedNilContextTransport(t *testing.T) {
 	if transport.ForceAttemptHTTP2 {
 		t.Fatal("fallback transport must not attempt HTTP/2")
 	}
-	if len(transport.TLSClientConfig.NextProtos) != 0 {
-		t.Fatalf("fallback transport must omit ALPN, got %v", transport.TLSClientConfig.NextProtos)
+	if !slices.Equal(transport.TLSClientConfig.NextProtos, []string{"http/1.1"}) {
+		t.Fatalf("fallback transport must offer only http/1.1 ALPN, got %v", transport.TLSClientConfig.NextProtos)
 	}
 }
 
@@ -711,8 +712,8 @@ func TestAntigravityTransportMatchesNativeTLSProfile(t *testing.T) {
 		t.Fatalf("close response body: %v", errClose)
 	}
 
-	if len(clientHelloProtos) != 0 {
-		t.Fatalf("ClientHello ALPN = %v, want no ALPN extension", clientHelloProtos)
+	if !slices.Equal(clientHelloProtos, []string{"http/1.1"}) {
+		t.Fatalf("ClientHello ALPN = %v, want [http/1.1]", clientHelloProtos)
 	}
 	if requestProto != "HTTP/1.1" {
 		t.Fatalf("request protocol = %q, want HTTP/1.1", requestProto)
@@ -720,8 +721,8 @@ func TestAntigravityTransportMatchesNativeTLSProfile(t *testing.T) {
 	if tlsVersion != tls.VersionTLS13 {
 		t.Fatalf("TLS version = %#x, want TLS 1.3", tlsVersion)
 	}
-	if negotiatedProtocol != "" {
-		t.Fatalf("negotiated ALPN = %q, want empty", negotiatedProtocol)
+	if negotiatedProtocol != "http/1.1" {
+		t.Fatalf("negotiated ALPN = %q, want http/1.1", negotiatedProtocol)
 	}
 }
 

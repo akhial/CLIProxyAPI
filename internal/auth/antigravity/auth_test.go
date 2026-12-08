@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -135,7 +136,7 @@ func assertLoadCodeAssistHeaders(t *testing.T, req *http.Request) {
 		t.Fatalf("X-Goog-Api-Client = %q, want empty", got)
 	}
 	userAgent := req.Header.Get("User-Agent")
-	if !strings.HasPrefix(userAgent, "antigravity/hub/") {
+	if !strings.HasPrefix(userAgent, "antigravity/cli/") {
 		t.Fatalf("User-Agent = %q", userAgent)
 	}
 	if strings.Contains(userAgent, "google-api-nodejs-client/") {
@@ -155,11 +156,11 @@ func assertOnboardUserHeaders(t *testing.T, req *http.Request) {
 		t.Fatalf("X-Goog-Api-Client = %q, want empty", got)
 	}
 	userAgent := req.Header.Get("User-Agent")
-	if !strings.HasPrefix(userAgent, "antigravity/hub/") {
+	if !strings.HasPrefix(userAgent, "antigravity/cli/") {
 		t.Fatalf("User-Agent = %q", userAgent)
 	}
 	if strings.Contains(userAgent, "google-api-nodejs-client/") {
-		t.Fatalf("User-Agent = %q, want pure-Go Hub UA without nodejs suffix", userAgent)
+		t.Fatalf("User-Agent = %q, want agy CLI UA without nodejs suffix", userAgent)
 	}
 }
 
@@ -189,7 +190,7 @@ func assertJSONNotContains(t *testing.T, req *http.Request, forbidden string) {
 	}
 }
 
-func TestNewAntigravityAuthUsesIsolatedHTTP11NoALPNTransport(t *testing.T) {
+func TestNewAntigravityAuthUsesIsolatedHTTP11ALPNTransport(t *testing.T) {
 	auth := NewAntigravityAuth(nil, nil)
 	if auth == nil || auth.httpClient == nil {
 		t.Fatal("expected non-nil default httpClient")
@@ -207,8 +208,8 @@ func TestNewAntigravityAuthUsesIsolatedHTTP11NoALPNTransport(t *testing.T) {
 	if tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
 		t.Fatalf("TLSNextProto = %#v, want non-nil empty map", tr.TLSNextProto)
 	}
-	if tr.TLSClientConfig == nil || len(tr.TLSClientConfig.NextProtos) != 0 {
-		t.Fatalf("TLSClientConfig.NextProtos = %#v, want empty", tr.TLSClientConfig)
+	if tr.TLSClientConfig == nil || !slices.Equal(tr.TLSClientConfig.NextProtos, []string{"http/1.1"}) {
+		t.Fatalf("TLSClientConfig.NextProtos = %#v, want [http/1.1]", tr.TLSClientConfig)
 	}
 	if tr.MaxIdleConnsPerHost != -1 {
 		t.Fatalf("MaxIdleConnsPerHost = %d, want -1", tr.MaxIdleConnsPerHost)
@@ -250,8 +251,8 @@ func TestNewAntigravityAuthUsesIsolatedHTTP11NoALPNTransport(t *testing.T) {
 		}
 	}()
 
-	if len(advertisedALPN) != 0 {
-		t.Fatalf("ClientHello ALPN = %v, want empty (no ALPN)", advertisedALPN)
+	if !slices.Equal(advertisedALPN, []string{"http/1.1"}) {
+		t.Fatalf("ClientHello ALPN = %v, want [http/1.1]", advertisedALPN)
 	}
 	if reqProto != "HTTP/1.1" {
 		t.Fatalf("request proto = %q, want HTTP/1.1", reqProto)
@@ -320,8 +321,8 @@ func TestNewAntigravityAuthOverridesBaseTransportHTTP2Protocols(t *testing.T) {
 		}
 	}()
 
-	if len(advertisedALPN) != 0 {
-		t.Fatalf("ClientHello ALPN = %v, want empty (no ALPN)", advertisedALPN)
+	if !slices.Equal(advertisedALPN, []string{"http/1.1"}) {
+		t.Fatalf("ClientHello ALPN = %v, want [http/1.1]", advertisedALPN)
 	}
 	if reqProto != "HTTP/1.1" {
 		t.Fatalf("request proto = %q, want HTTP/1.1", reqProto)
@@ -1417,7 +1418,7 @@ func TestClaimAICodeBankedQuotaReset(t *testing.T) {
 			if got := req.Header.Get("Content-Type"); got != "application/json" {
 				t.Fatalf("Content-Type = %q", got)
 			}
-			if got := req.Header.Get("User-Agent"); !strings.HasPrefix(got, "antigravity/hub/") {
+			if got := req.Header.Get("User-Agent"); !strings.HasPrefix(got, "antigravity/cli/") {
 				t.Fatalf("User-Agent = %q", got)
 			}
 			if got := req.Header.Get("X-Goog-Api-Client"); !strings.HasPrefix(got, "gl-go/") {
@@ -1829,8 +1830,8 @@ func TestOnboardUserSinglePostAndLROGetPolling(t *testing.T) {
 				if got := req.Header.Get("X-Goog-Api-Client"); got != "" {
 					t.Fatalf("GET X-Goog-Api-Client = %q, want omitted", got)
 				}
-				if got := req.Header.Get("User-Agent"); !strings.HasPrefix(got, "antigravity/hub/") || strings.Contains(got, "google-api-nodejs-client/") {
-					t.Fatalf("GET User-Agent = %q, want pure-Go Hub UA", got)
+				if got := req.Header.Get("User-Agent"); !strings.HasPrefix(got, "antigravity/cli/") || strings.Contains(got, "google-api-nodejs-client/") {
+					t.Fatalf("GET User-Agent = %q, want agy CLI UA", got)
 				}
 				if n < 2 {
 					return jsonResponse(`{"done":false,"name":"operations/onboard-op-42"}`), nil
