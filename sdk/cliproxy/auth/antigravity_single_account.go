@@ -370,14 +370,22 @@ func (m *Manager) chooseAntigravityAccount(auths []*Auth, active string, recent 
 		current = nil
 	}
 	if current != nil {
-		if recent || !m.hasLongQuotaCooldown(current, model, now) {
+		if !m.antigravityAccountExhausted(current, model, now) {
 			return current.ID, nil
 		}
-		if next := m.pickNextAntigravityAccount(auths, current, model, now); next != "" {
-			return next, nil
+		next := m.pickNextAntigravityAccount(auths, current, model, now)
+		if next == "" {
+			// No alternative is ready; stay on current so the caller reports its cooldown
+			// and models with quota left keep working.
+			return current.ID, nil
 		}
-		// No alternative is ready; stay on current so the caller reports its cooldown.
-		return current.ID, nil
+		if recent {
+			// Drain: send no more traffic of any model to the exhausted account, so
+			// side models with quota left (flash-lite titles) cannot keep renewing the
+			// idle gap and pin Antigravity to it.
+			return "", errAntigravitySwitchWait()
+		}
+		return next, nil
 	}
 	if active != "" && recent {
 		// Active account was removed or disabled; still honor the 10-minute idle gap.
@@ -389,7 +397,26 @@ func (m *Manager) chooseAntigravityAccount(auths []*Auth, active string, recent 
 // hasLongQuotaCooldown reports whether auth is in a non-capacity quota cooldown
 // for model ending more than antigravitySingleAccountWaitForReset from now.
 func (m *Manager) hasLongQuotaCooldown(auth *Auth, model string, now time.Time) bool {
-	checkModel := m.antigravitySingleAccountModel(auth, model)
+	return hasLongQuotaCooldownFor(auth, m.antigravitySingleAccountModel(auth, model), now)
+}
+
+// antigravityAccountExhausted reports whether auth is in a long quota cooldown for
+// model or for any other model it has state for. A request for a model with its own
+// quota (flash-lite titles) must still see the account as exhausted once the main
+// Gemini model runs out.
+func (m *Manager) antigravityAccountExhausted(auth *Auth, model string, now time.Time) bool {
+	if m.hasLongQuotaCooldown(auth, model, now) {
+		return true
+	}
+	for stateModel := range auth.ModelStates {
+		if hasLongQuotaCooldownFor(auth, stateModel, now) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasLongQuotaCooldownFor(auth *Auth, checkModel string, now time.Time) bool {
 	blocked, reason, next := isAuthBlockedForModelWithOptions(nil, auth, checkModel, now, false)
 	return blocked &&
 		reason == blockReasonCooldown &&

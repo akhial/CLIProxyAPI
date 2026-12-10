@@ -728,3 +728,57 @@ func TestAntigravitySingleAccount_ZeroWeightActiveIsReplacedAfterIdle(t *testing
 	}
 	assertCalls(t, exec, otherID(first, "sa-weight-a", "sa-weight-b"))
 }
+
+const singleAccountSideModel = "gemini-single-account-side"
+
+func executeSingleAccountModel(manager *Manager, model string) error {
+	_, err := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+	return err
+}
+
+func TestAntigravitySingleAccount_SideModelTrafficDoesNotPinExhaustedAccount(t *testing.T) {
+	// The main model runs out while a side model (flash-lite titles) still has quota
+	// on the same account. Side-model requests must not keep renewing the idle gap.
+	manager, exec := newSingleAccountManager(t)
+	registerAntigravityAuth(t, manager, "sa-side-a", singleAccountModel, singleAccountSideModel)
+	registerAntigravityAuth(t, manager, "sa-side-b", singleAccountModel, singleAccountSideModel)
+	first := putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
+	other := otherID(first, "sa-side-a", "sa-side-b")
+	exec.setFail(nil)
+
+	for _, model := range []string{singleAccountSideModel, singleAccountModel} {
+		if err := executeSingleAccountModel(manager, model); err == nil {
+			t.Fatalf("%s request right after exhaustion succeeded, want the drain wait", model)
+		}
+		assertCalls(t, exec)
+	}
+
+	idleSingleAccount(manager, 9*time.Minute)
+	if err := executeSingleAccountModel(manager, singleAccountSideModel); err == nil {
+		t.Fatal("side request within 10 minutes succeeded, want the drain wait")
+	}
+	assertCalls(t, exec)
+
+	idleSingleAccount(manager, 2*time.Minute)
+	if err := executeSingleAccountModel(manager, singleAccountSideModel); err != nil {
+		t.Fatalf("side request after 10 idle minutes: %v", err)
+	}
+	if err := executeSingleAccountModel(manager, singleAccountModel); err != nil {
+		t.Fatalf("main request after the switch: %v", err)
+	}
+	assertCalls(t, exec, other, other)
+}
+
+func TestAntigravitySingleAccount_SideModelKeepsWorkingWithoutAlternative(t *testing.T) {
+	// With nowhere to switch, the exhausted account keeps serving models with quota left.
+	manager, exec := newSingleAccountManager(t)
+	registerAntigravityAuth(t, manager, "sa-alone", singleAccountModel, singleAccountSideModel)
+	putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
+	exec.setFail(nil)
+
+	if err := executeSingleAccountModel(manager, singleAccountSideModel); err != nil {
+		t.Fatalf("side request on the only account: %v", err)
+	}
+	assertCalls(t, exec, "sa-alone")
+	assertBlockedLocally(t, manager, exec, "main model still in cooldown")
+}
