@@ -359,21 +359,22 @@ func TestAntigravitySingleAccount_StalePickIsRejected(t *testing.T) {
 	assertHaltedErr(t, manager.confirmAntigravityPick("sa-stale-b", time.Now()))
 }
 
-func TestAntigravitySingleAccount_DiscoveryKeepsAccountBusy(t *testing.T) {
+func TestAntigravitySingleAccount_DiscoverySkipsExhaustedAccount(t *testing.T) {
+	// An exhausted account serves nothing, catalog probes included, so a probe
+	// neither contacts it nor keeps it busy past the idle gap.
 	manager, exec := newSingleAccountManager(t, "sa-probe-a", "sa-probe-b")
-	putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
+	first := putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
 
-	manager.runAntigravityDiscovery(context.Background(), "other-model", func(context.Context, string) {
-		idleSingleAccount(manager, 11*time.Minute)
-		assertBlockedLocally(t, manager, exec, "during a probe")
-	})
-
-	// The probe may have contacted the account, so it counts as a use.
-	assertBlockedLocally(t, manager, exec, "right after a probe")
 	idleSingleAccount(manager, 11*time.Minute)
+	manager.runAntigravityDiscovery(context.Background(), "other-model", func(ctx context.Context, _ string) {
+		if !IsLazyAntigravityCatalogAuthExcluded(ctx, first) {
+			t.Errorf("probe may contact exhausted account %s", first)
+		}
+	})
 	if err := executeSingleAccount(manager); err != nil {
-		t.Fatalf("request 10 minutes after the probe: %v", err)
+		t.Fatalf("request after the probe: %v", err)
 	}
+	assertCalls(t, exec, otherID(first, "sa-probe-a", "sa-probe-b"))
 }
 
 func TestAntigravitySingleAccount_QuotaPollOnlyForActiveAccount(t *testing.T) {
@@ -727,4 +728,88 @@ func TestAntigravitySingleAccount_ZeroWeightActiveIsReplacedAfterIdle(t *testing
 		t.Fatalf("request after idle: %v", err)
 	}
 	assertCalls(t, exec, otherID(first, "sa-weight-a", "sa-weight-b"))
+}
+
+const singleAccountSideModel = "gemini-single-account-side"
+
+func executeSingleAccountModel(manager *Manager, model string) error {
+	_, err := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+	return err
+}
+
+func TestAntigravitySingleAccount_SideModelTrafficDoesNotPinExhaustedAccount(t *testing.T) {
+	// The main model runs out while a side model (flash-lite titles) still has quota
+	// on the same account. Side-model requests must not keep renewing the idle gap.
+	manager, exec := newSingleAccountManager(t)
+	registerAntigravityAuth(t, manager, "sa-side-a", singleAccountModel, singleAccountSideModel)
+	registerAntigravityAuth(t, manager, "sa-side-b", singleAccountModel, singleAccountSideModel)
+	first := putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
+	other := otherID(first, "sa-side-a", "sa-side-b")
+	exec.setFail(nil)
+
+	for _, model := range []string{singleAccountSideModel, singleAccountModel} {
+		if err := executeSingleAccountModel(manager, model); err == nil {
+			t.Fatalf("%s request right after exhaustion succeeded, want the drain wait", model)
+		}
+		assertCalls(t, exec)
+	}
+
+	idleSingleAccount(manager, 9*time.Minute)
+	if err := executeSingleAccountModel(manager, singleAccountSideModel); err == nil {
+		t.Fatal("side request within 10 minutes succeeded, want the drain wait")
+	}
+	assertCalls(t, exec)
+
+	idleSingleAccount(manager, 2*time.Minute)
+	if err := executeSingleAccountModel(manager, singleAccountSideModel); err != nil {
+		t.Fatalf("side request after 10 idle minutes: %v", err)
+	}
+	if err := executeSingleAccountModel(manager, singleAccountModel); err != nil {
+		t.Fatalf("main request after the switch: %v", err)
+	}
+	assertCalls(t, exec, other, other)
+}
+
+func TestAntigravitySingleAccount_ExhaustedAccountServesNoModelWithoutAlternative(t *testing.T) {
+	// Zero main-pool quota counts as zero quota: side models fail too, even with
+	// nowhere to switch.
+	manager, exec := newSingleAccountManager(t)
+	registerAntigravityAuth(t, manager, "sa-alone", singleAccountModel, singleAccountSideModel)
+	putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
+	exec.setFail(nil)
+
+	for _, model := range []string{singleAccountSideModel, singleAccountModel} {
+		if err := executeSingleAccountModel(manager, model); err == nil {
+			t.Fatalf("%s request on the exhausted only account succeeded, want its cooldown", model)
+		}
+		assertCalls(t, exec)
+	}
+}
+
+func TestAntigravitySingleAccount_AllExhaustedDoesNotHopAccounts(t *testing.T) {
+	// Every account is out of the main pool; side-model requests must not switch
+	// between them after each idle gap.
+	manager, exec := newSingleAccountManager(t)
+	registerAntigravityAuth(t, manager, "sa-hop-a", singleAccountModel, singleAccountSideModel)
+	registerAntigravityAuth(t, manager, "sa-hop-b", singleAccountModel, singleAccountSideModel)
+	first := putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
+	other := otherID(first, "sa-hop-a", "sa-hop-b")
+	putAuthInQuotaCooldown(manager, other, 6*time.Hour)
+	exec.setFail(nil)
+
+	for range 3 {
+		idleSingleAccount(manager, 11*time.Minute)
+		for _, model := range []string{singleAccountSideModel, singleAccountModel} {
+			if err := executeSingleAccountModel(manager, model); err == nil {
+				t.Fatalf("%s request with every account exhausted succeeded, want a cooldown", model)
+			}
+			assertCalls(t, exec)
+		}
+	}
+	manager.antigravityGuard.mu.Lock()
+	active := manager.antigravityGuard.active
+	manager.antigravityGuard.mu.Unlock()
+	if active != first {
+		t.Fatalf("active = %s, want %s (no hop between exhausted accounts)", active, first)
+	}
 }
