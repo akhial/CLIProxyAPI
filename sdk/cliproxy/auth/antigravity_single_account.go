@@ -370,19 +370,19 @@ func (m *Manager) chooseAntigravityAccount(auths []*Auth, active string, recent 
 		current = nil
 	}
 	if current != nil {
-		if !m.antigravityAccountExhausted(current, model, now) {
+		exhausted, until := m.antigravityAccountExhausted(current, model, now)
+		if !exhausted {
 			return current.ID, nil
 		}
 		next := m.pickNextAntigravityAccount(auths, current, model, now)
 		if next == "" {
-			// No alternative is ready; stay on current so the caller reports its cooldown
-			// and models with quota left keep working.
-			return current.ID, nil
+			// No account with quota is ready: stay on current, but serve no model on it.
+			return m.refuseExhaustedAntigravityAccount(current, model, until, now)
 		}
 		if recent {
 			// Drain: send no more traffic of any model to the exhausted account, so
-			// side models with quota left (flash-lite titles) cannot keep renewing the
-			// idle gap and pin Antigravity to it.
+			// side models with their own quota (flash-lite titles) cannot keep
+			// renewing the idle gap and pin Antigravity to it.
 			return "", errAntigravitySwitchWait()
 		}
 		return next, nil
@@ -391,38 +391,56 @@ func (m *Manager) chooseAntigravityAccount(auths []*Auth, active string, recent 
 		// Active account was removed or disabled; still honor the 10-minute idle gap.
 		return "", errAntigravitySwitchWait()
 	}
-	return m.pickNextAntigravityAccount(auths, nil, model, now), nil
+	id := m.pickNextAntigravityAccount(auths, nil, model, now)
+	if first := findEnabledAuth(auths, id); first != nil {
+		if exhausted, until := m.antigravityAccountExhausted(first, model, now); exhausted {
+			// Every account is exhausted; the pick only reports the soonest cooldown.
+			return m.refuseExhaustedAntigravityAccount(first, model, until, now)
+		}
+	}
+	return id, nil
+}
+
+// refuseExhaustedAntigravityAccount keeps an exhausted account from serving any model.
+// For the model in a quota cooldown it returns the account so the selector reports
+// that cooldown; other models (flash-lite, with their own quota) get the same
+// cooldown as an error and never reach the account, so they cannot renew the idle gap.
+func (m *Manager) refuseExhaustedAntigravityAccount(auth *Auth, model string, until, now time.Time) (string, error) {
+	if exhausted, _ := m.hasLongQuotaCooldown(auth, model, now); exhausted {
+		return auth.ID, nil
+	}
+	return "", newModelCooldownError(model, "antigravity", until.Sub(now))
 }
 
 // hasLongQuotaCooldown reports whether auth is in a non-capacity quota cooldown
 // for model ending more than antigravitySingleAccountWaitForReset from now.
-func (m *Manager) hasLongQuotaCooldown(auth *Auth, model string, now time.Time) bool {
+// It also returns when that cooldown ends.
+func (m *Manager) hasLongQuotaCooldown(auth *Auth, model string, now time.Time) (bool, time.Time) {
 	return hasLongQuotaCooldownFor(auth, m.antigravitySingleAccountModel(auth, model), now)
 }
 
 // antigravityAccountExhausted reports whether auth is in a long quota cooldown for
-// model or for any other model it has state for. A request for a model with its own
-// quota (flash-lite titles) must still see the account as exhausted once the main
-// Gemini model runs out.
-func (m *Manager) antigravityAccountExhausted(auth *Auth, model string, now time.Time) bool {
-	if m.hasLongQuotaCooldown(auth, model, now) {
-		return true
-	}
+// model or for any other model it has state for, and when the earliest such
+// cooldown ends. Running out of the shared Gemini pool (Neon, Carbon, ...) counts
+// as running out of everything, including flash-lite with its own quota.
+func (m *Manager) antigravityAccountExhausted(auth *Auth, model string, now time.Time) (bool, time.Time) {
+	exhausted, until := m.hasLongQuotaCooldown(auth, model, now)
 	for stateModel := range auth.ModelStates {
-		if hasLongQuotaCooldownFor(auth, stateModel, now) {
-			return true
+		if long, next := hasLongQuotaCooldownFor(auth, stateModel, now); long && (!exhausted || next.Before(until)) {
+			exhausted, until = true, next
 		}
 	}
-	return false
+	return exhausted, until
 }
 
-func hasLongQuotaCooldownFor(auth *Auth, checkModel string, now time.Time) bool {
+func hasLongQuotaCooldownFor(auth *Auth, checkModel string, now time.Time) (bool, time.Time) {
 	blocked, reason, next := isAuthBlockedForModelWithOptions(nil, auth, checkModel, now, false)
-	return blocked &&
+	long := blocked &&
 		reason == blockReasonCooldown &&
 		isQuotaCooldownBlock(auth, checkModel, now) &&
 		!isCapacityCooldown(auth, checkModel) &&
 		!next.IsZero() && next.Sub(now) > antigravitySingleAccountWaitForReset
+	return long, next
 }
 
 // pickNextAntigravityAccount returns the best eligible account other than current.
@@ -483,6 +501,11 @@ func (m *Manager) pickNextAntigravityAccount(auths []*Auth, current *Auth, model
 			cold = true
 		}
 		blocked, _, next := isAuthBlockedForModelWithOptions(nil, auth, m.antigravitySingleAccountModel(auth, model), now, false)
+		if !blocked {
+			// An account out of the shared pool is no replacement, even for a model
+			// with its own quota; switching to it would hop between exhausted accounts.
+			blocked, next = m.antigravityAccountExhausted(auth, model, now)
+		}
 		var cand candidate
 		if blocked {
 			if current != nil {

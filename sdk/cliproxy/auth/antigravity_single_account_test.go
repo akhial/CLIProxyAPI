@@ -359,21 +359,22 @@ func TestAntigravitySingleAccount_StalePickIsRejected(t *testing.T) {
 	assertHaltedErr(t, manager.confirmAntigravityPick("sa-stale-b", time.Now()))
 }
 
-func TestAntigravitySingleAccount_DiscoveryKeepsAccountBusy(t *testing.T) {
+func TestAntigravitySingleAccount_DiscoverySkipsExhaustedAccount(t *testing.T) {
+	// An exhausted account serves nothing, catalog probes included, so a probe
+	// neither contacts it nor keeps it busy past the idle gap.
 	manager, exec := newSingleAccountManager(t, "sa-probe-a", "sa-probe-b")
-	putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
+	first := putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
 
-	manager.runAntigravityDiscovery(context.Background(), "other-model", func(context.Context, string) {
-		idleSingleAccount(manager, 11*time.Minute)
-		assertBlockedLocally(t, manager, exec, "during a probe")
-	})
-
-	// The probe may have contacted the account, so it counts as a use.
-	assertBlockedLocally(t, manager, exec, "right after a probe")
 	idleSingleAccount(manager, 11*time.Minute)
+	manager.runAntigravityDiscovery(context.Background(), "other-model", func(ctx context.Context, _ string) {
+		if !IsLazyAntigravityCatalogAuthExcluded(ctx, first) {
+			t.Errorf("probe may contact exhausted account %s", first)
+		}
+	})
 	if err := executeSingleAccount(manager); err != nil {
-		t.Fatalf("request 10 minutes after the probe: %v", err)
+		t.Fatalf("request after the probe: %v", err)
 	}
+	assertCalls(t, exec, otherID(first, "sa-probe-a", "sa-probe-b"))
 }
 
 func TestAntigravitySingleAccount_QuotaPollOnlyForActiveAccount(t *testing.T) {
@@ -769,16 +770,46 @@ func TestAntigravitySingleAccount_SideModelTrafficDoesNotPinExhaustedAccount(t *
 	assertCalls(t, exec, other, other)
 }
 
-func TestAntigravitySingleAccount_SideModelKeepsWorkingWithoutAlternative(t *testing.T) {
-	// With nowhere to switch, the exhausted account keeps serving models with quota left.
+func TestAntigravitySingleAccount_ExhaustedAccountServesNoModelWithoutAlternative(t *testing.T) {
+	// Zero main-pool quota counts as zero quota: side models fail too, even with
+	// nowhere to switch.
 	manager, exec := newSingleAccountManager(t)
 	registerAntigravityAuth(t, manager, "sa-alone", singleAccountModel, singleAccountSideModel)
 	putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
 	exec.setFail(nil)
 
-	if err := executeSingleAccountModel(manager, singleAccountSideModel); err != nil {
-		t.Fatalf("side request on the only account: %v", err)
+	for _, model := range []string{singleAccountSideModel, singleAccountModel} {
+		if err := executeSingleAccountModel(manager, model); err == nil {
+			t.Fatalf("%s request on the exhausted only account succeeded, want its cooldown", model)
+		}
+		assertCalls(t, exec)
 	}
-	assertCalls(t, exec, "sa-alone")
-	assertBlockedLocally(t, manager, exec, "main model still in cooldown")
+}
+
+func TestAntigravitySingleAccount_AllExhaustedDoesNotHopAccounts(t *testing.T) {
+	// Every account is out of the main pool; side-model requests must not switch
+	// between them after each idle gap.
+	manager, exec := newSingleAccountManager(t)
+	registerAntigravityAuth(t, manager, "sa-hop-a", singleAccountModel, singleAccountSideModel)
+	registerAntigravityAuth(t, manager, "sa-hop-b", singleAccountModel, singleAccountSideModel)
+	first := putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
+	other := otherID(first, "sa-hop-a", "sa-hop-b")
+	putAuthInQuotaCooldown(manager, other, 6*time.Hour)
+	exec.setFail(nil)
+
+	for range 3 {
+		idleSingleAccount(manager, 11*time.Minute)
+		for _, model := range []string{singleAccountSideModel, singleAccountModel} {
+			if err := executeSingleAccountModel(manager, model); err == nil {
+				t.Fatalf("%s request with every account exhausted succeeded, want a cooldown", model)
+			}
+			assertCalls(t, exec)
+		}
+	}
+	manager.antigravityGuard.mu.Lock()
+	active := manager.antigravityGuard.active
+	manager.antigravityGuard.mu.Unlock()
+	if active != first {
+		t.Fatalf("active = %s, want %s (no hop between exhausted accounts)", active, first)
+	}
 }
