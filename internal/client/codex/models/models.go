@@ -128,15 +128,16 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 		if template, ok := templates[metadataID]; ok {
 			entry := cloneCodexClientModelMap(template)
 			entry["slug"] = id
+			allowAudio := supportsAudioInputModality(clientVersion) && servedOnlyByCodex(providersForModel, id)
 			if inherited := stringSliceValue(entry["input_modalities"]); len(inherited) > 0 {
-				filtered := filterCodexInputModalities(inherited)
+				filtered := filterCodexInputModalities(inherited, allowAudio)
 				entry["input_modalities"] = filtered
 				if !hasImageModality(filtered) {
 					delete(entry, "supports_image_detail_original")
 				}
 			}
 			info := registry.LookupModelInfo(id)
-			applyCodexClientModelCapabilities(entry, id, metadataID, info, providersForModel, clientVersion)
+			applyCodexClientModelCapabilities(entry, id, metadataID, info, providersForModel, clientVersion, allowAudio)
 			applyCodexClientDisplayName(entry, model)
 			applyCodexClientDescription(entry, model)
 			applyCodexClientBaseInstructions(entry, model)
@@ -397,7 +398,7 @@ func applyCodexClientBaseInstructions(entry map[string]any, model map[string]any
 	}
 }
 
-func applyCodexClientModelCapabilities(entry map[string]any, id, metadataID string, info *registry.ModelInfo, providersForModel ProvidersForModelFunc, clientVersion string) {
+func applyCodexClientModelCapabilities(entry map[string]any, id, metadataID string, info *registry.ModelInfo, providersForModel ProvidersForModelFunc, clientVersion string, allowAudio bool) {
 	if info != nil && info.Type == registry.OpenAIImageModelType {
 		entry["visibility"] = "hide"
 		delete(entry, "input_modalities")
@@ -451,7 +452,7 @@ func applyCodexClientModelCapabilities(entry map[string]any, id, metadataID stri
 		hasModalitiesConstraint = true
 	}
 	if hasModalitiesConstraint {
-		codexModalities := filterCodexInputModalities(constrainedModalities)
+		codexModalities := filterCodexInputModalities(constrainedModalities, allowAudio)
 		entry["input_modalities"] = codexModalities
 		if hasImageModality(codexModalities) {
 			entry["supports_image_detail_original"] = true
@@ -802,7 +803,7 @@ func applyCodexClientInputModalitiesMetadata(entry map[string]any, modalities []
 	if len(modalities) == 0 {
 		return
 	}
-	codexModalities := filterCodexInputModalities(modalities)
+	codexModalities := filterCodexInputModalities(modalities, false)
 	if len(codexModalities) == 0 {
 		return
 	}
@@ -814,15 +815,20 @@ func applyCodexClientInputModalitiesMetadata(entry map[string]any, modalities []
 	}
 }
 
-func filterCodexInputModalities(modalities []string) []any {
+// filterCodexInputModalities keeps the input modalities a Codex client can send.
+// "audio" is kept only when allowAudio is set (see servedOnlyByCodex).
+func filterCodexInputModalities(modalities []string, allowAudio bool) []any {
 	if len(modalities) == 0 {
 		return []any{}
 	}
-	codexModalities := make([]any, 0, 2)
-	seen := make(map[string]struct{}, 2)
+	codexModalities := make([]any, 0, 3)
+	seen := make(map[string]struct{}, 3)
 	for _, raw := range modalities {
 		switch modality := strings.ToLower(strings.TrimSpace(raw)); modality {
-		case "text", "image":
+		case "text", "image", "audio":
+			if modality == "audio" && !allowAudio {
+				continue
+			}
 			if _, ok := seen[modality]; ok {
 				continue
 			}
@@ -988,15 +994,45 @@ func normalizeCodexClientReasoningLevel(rawLevel string, clientVersion string) s
 // extended reasoning effort levels ("max" and "ultra"), which require Codex CLI >= 0.144.0.
 // If the version is empty or unparseable, it returns true to preserve modern features.
 func supportsExtendedReasoningLevels(clientVersion string) bool {
+	return codexClientVersionAtLeast(clientVersion, "0.144.0")
+}
+
+// supportsAudioInputModality reports whether the given clientVersion can parse the
+// "audio" input modality (Codex CLI >= 0.150.0); older clients reject the whole catalog.
+// If the version is empty or unparseable, it returns true to preserve modern features.
+func supportsAudioInputModality(clientVersion string) bool {
+	return codexClientVersionAtLeast(clientVersion, "0.150.0")
+}
+
+func codexClientVersionAtLeast(clientVersion, minVersion string) bool {
 	clientVersion = strings.TrimSpace(clientVersion)
 	if clientVersion == "" {
 		return true
 	}
-	cmp, ok := compareDottedVersions(clientVersion, "0.144.0")
+	cmp, ok := compareDottedVersions(clientVersion, minVersion)
 	if !ok {
 		return true
 	}
 	return cmp >= 0
+}
+
+// servedOnlyByCodex reports whether every route for the model goes to the Codex
+// provider. Codex requests pass audio input through to OpenAI unchanged; other
+// providers are not known to accept it, so their entries never advertise audio.
+func servedOnlyByCodex(providersForModel ProvidersForModelFunc, id string) bool {
+	if providersForModel == nil {
+		return false
+	}
+	providers := providersForModel(id)
+	if len(providers) == 0 {
+		return false
+	}
+	for _, provider := range providers {
+		if !strings.EqualFold(strings.TrimSpace(provider), "codex") {
+			return false
+		}
+	}
+	return true
 }
 
 func parseDottedVersion(version string) []int64 {
