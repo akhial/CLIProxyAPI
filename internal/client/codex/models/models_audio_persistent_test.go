@@ -65,9 +65,31 @@ const audioPersistentTemplates = `{"models":[{
 	"supports_image_detail_original":true
 }]}`
 
+// registerCodexRoute registers gpt-6.3-astra on the Codex provider with the given
+// routing-catalog input modalities.
+func registerCodexRoute(t *testing.T, modalities []string) {
+	t.Helper()
+	modelRegistry := registry.GetGlobalRegistry()
+	clientID := "codex-audio-persistent-test"
+	modelRegistry.RegisterClient(clientID, "codex", []*registry.ModelInfo{{
+		ID:                       "gpt-6.3-astra",
+		Object:                   "model",
+		OwnedBy:                  "openai",
+		Type:                     "openai",
+		SupportedInputModalities: modalities,
+	}})
+	t.Cleanup(func() { modelRegistry.UnregisterClient(clientID) })
+}
+
 func buildAudioPersistentEntry(t *testing.T, providers []string, clientVersion string) map[string]any {
 	t.Helper()
+	return buildAudioPersistentEntryWithRoute(t, providers, clientVersion, []string{"text", "image", "audio"})
+}
+
+func buildAudioPersistentEntryWithRoute(t *testing.T, providers []string, clientVersion string, routeModalities []string) map[string]any {
+	t.Helper()
 	loadTestCodexClientTemplates(t, audioPersistentTemplates)
+	registerCodexRoute(t, routeModalities)
 	resp := BuildResponseForClient([]map[string]any{{"id": "gpt-6.3-astra"}, {"id": "claude-on-default-template"}},
 		func(id string) []string {
 			if id == "gpt-6.3-astra" {
@@ -142,6 +164,14 @@ func TestCodexClientModelsResponse_AudioNeedsCodexOnlyRoute(t *testing.T) {
 		if entry := buildAudioPersistentEntry(t, providers, "0.177.1"); hasAudioModality(entry) {
 			t.Fatalf("providers %v: input_modalities = %#v, want no audio", providers, entry["input_modalities"])
 		}
+	}
+}
+
+// The Codex template for gpt-6.2-sol lists audio while OpenAI's live entry and the
+// routing catalog do not: the routing catalog wins.
+func TestCodexClientModelsResponse_AudioNeedsRoutingCatalog(t *testing.T) {
+	if entry := buildAudioPersistentEntryWithRoute(t, []string{"codex"}, "0.177.1", []string{"text", "image"}); hasAudioModality(entry) {
+		t.Fatalf("input_modalities = %#v, want no audio when the routing catalog omits it", entry["input_modalities"])
 	}
 }
 
