@@ -128,7 +128,7 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 		if template, ok := templates[metadataID]; ok {
 			entry := cloneCodexClientModelMap(template)
 			entry["slug"] = id
-			allowAudio := supportsAudioInputModality(clientVersion) && servedOnlyByCodex(providersForModel, id)
+			allowAudio := supportsAudioInputModality(clientVersion) && servedOnlyByCodex(providersForModel, id) && codexRouteListsAudio(id)
 			if inherited := stringSliceValue(entry["input_modalities"]); len(inherited) > 0 {
 				filtered := filterCodexInputModalities(inherited, allowAudio)
 				entry["input_modalities"] = filtered
@@ -1014,6 +1014,22 @@ func codexClientVersionAtLeast(clientVersion, minVersion string) bool {
 		return true
 	}
 	return cmp >= 0
+}
+
+// codexRouteListsAudio reports whether the Codex routing catalog lists audio input
+// for the model. The routing catalog decides, as for every other capability: a
+// Codex client template that lists audio is not enough on its own.
+func codexRouteListsAudio(id string) bool {
+	info := registry.LookupModelInfo(id, "codex")
+	if info == nil {
+		return false
+	}
+	for _, modality := range info.SupportedInputModalities {
+		if strings.EqualFold(strings.TrimSpace(modality), "audio") {
+			return true
+		}
+	}
+	return false
 }
 
 // servedOnlyByCodex reports whether every route for the model goes to the Codex
