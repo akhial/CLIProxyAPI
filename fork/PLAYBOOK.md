@@ -257,7 +257,11 @@ change, re-check the fork feature that depends on them:
   computed `['--x' as string]` key.
 - **Codex model catalog**: `codex_client_models.go`, `registry.GetCodexClientModelsJSON`
   and `GetModelProviders`. If upstream adds its own provider filter, prefer it and
-  keep the `provider=codex` URL working for existing Codex clients.
+  keep the `provider=codex` URL working for existing Codex clients. The fork's audio
+  input (#26/#27, `internal/client/codex/models/models.go`: `allowAudio`,
+  `servedOnlyByCodex`, `codexRouteListsAudio`) keeps `audio` for Codex-only routes whose
+  routing catalog lists it; the `persistent` effort is upstream's since v8.1.23. If
+  upstream starts passing audio through itself, drop the fork's version.
 - **Upstream ships the same thing** (quota history, a reset-aware strategy): prefer
   upstream's version and drop or slim down the fork commit.
 
