@@ -59,8 +59,9 @@ func (b *weeklyResetBoost) fableUsed(auth *Auth, now time.Time) float64 {
 	return min(100, max(0, usage.UsedPercent))
 }
 
-// weeklyUsedAndReset returns auth's weekly use and reset at now, moving a passed
-// window to the next week with nothing used.
+// weeklyUsedAndReset returns auth's weekly use and effective reset at now, moving a
+// passed window to the next week with nothing used and capping it at any earlier
+// cancelled subscription end instant.
 func (b *weeklyResetBoost) weeklyUsedAndReset(auth *Auth, now time.Time) (float64, time.Time, bool) {
 	weekly, ok := b.weeklyQuota(auth)
 	if !ok {
@@ -70,6 +71,9 @@ func (b *weeklyResetBoost) weeklyUsedAndReset(auth *Auth, now time.Time) (float6
 	if !resetAt.After(now) {
 		resetAt = resetAt.Add((now.Sub(resetAt)/weeklyQuotaPeriod + 1) * weeklyQuotaPeriod)
 		used = 0
+	}
+	if endsAt, hasEnd := SubscriptionEndsAt(auth); hasEnd && endsAt.Before(resetAt) {
+		resetAt = endsAt
 	}
 	return max(0, used), resetAt, true
 }
