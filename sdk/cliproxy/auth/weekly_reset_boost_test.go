@@ -747,3 +747,99 @@ func TestSessionAffinitySelector_WeeklyResetRankingAppliesToNewSessions(t *testi
 		t.Fatalf("session bound to cooling-down %s was not failed over", authA.ID)
 	}
 }
+
+func TestSubscriptionEndsAtParsing(t *testing.T) {
+	t.Parallel()
+
+	want := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name  string
+		value any
+		ok    bool
+	}{
+		{name: "rfc3339", value: want.Format(time.RFC3339), ok: true},
+		{name: "unix_seconds_float", value: float64(want.Unix()), ok: true},
+		{name: "unix_millis_float", value: float64(want.UnixMilli()), ok: true},
+		{name: "unix_seconds_int64", value: want.Unix(), ok: true},
+		{name: "unix_millis_int64", value: want.UnixMilli(), ok: true},
+		{name: "time_value", value: want, ok: true},
+		{name: "nil", value: nil, ok: false},
+		{name: "empty", value: "", ok: false},
+		{name: "zero_number", value: float64(0), ok: false},
+		{name: "invalid", value: "not-a-date", ok: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			auth := &Auth{ID: "a", Metadata: map[string]any{MetadataSubscriptionEndsAt: tc.value}}
+			got, ok := SubscriptionEndsAt(auth)
+			if ok != tc.ok {
+				t.Fatalf("SubscriptionEndsAt(%v) ok = %v, want %v", tc.value, ok, tc.ok)
+			}
+			if tc.ok && !got.Equal(want) {
+				t.Fatalf("SubscriptionEndsAt(%v) = %v, want %v", tc.value, got, want)
+			}
+		})
+	}
+}
+
+func TestWeeklyResetBoost_SubscriptionEndsAtCapsDeadline(t *testing.T) {
+	t.Parallel()
+
+	boost, clock := newWeeklyResetTestBoost()
+	now := clock.Now()
+
+	// Cancelled account has a weekly reset 6d away, but stops serving in 24h.
+	expiring := weeklyResetTestAuth("expiring", "claude", "1", claudeExemptQuota(now.Add(6*24*time.Hour), now))
+	expiring.Metadata = map[string]any{MetadataSubscriptionEndsAt: now.Add(24 * time.Hour).Format(time.RFC3339)}
+
+	// Active accounts: one resets in 3d (later than expiry), one resets in 12h (sooner than expiry).
+	later := weeklyResetTestAuth("later", "claude", "1", claudeExemptQuota(now.Add(3*24*time.Hour), now))
+	sooner := weeklyResetTestAuth("sooner", "claude", "1", claudeExemptQuota(now.Add(12*time.Hour), now))
+
+	// Expiring beats later (24h < 3d).
+	if got := rankWeights(boost, expiring, later); len(got) != 1 || got["expiring"] != 1 {
+		t.Fatalf("expiring vs later = %v, want expiring", got)
+	}
+	// Sooner still beats expiring (12h < 24h).
+	if got := rankWeights(boost, expiring, sooner, later); len(got) != 1 || got["sooner"] != 1 {
+		t.Fatalf("expiring vs sooner vs later = %v, want sooner", got)
+	}
+
+	// Weekly reset before expiry: uses weekly reset first, then expiry after the reset rolls over.
+	resetThenExpire := weeklyResetTestAuth("reset-then-expire", "claude", "1", claudeExemptQuota(now.Add(12*time.Hour), now))
+	resetThenExpire.Metadata = map[string]any{MetadataSubscriptionEndsAt: now.Add(36 * time.Hour).Format(time.RFC3339)}
+	if got := boost.rank(resetThenExpire, now); !got.deadline.Equal(now.Add(12 * time.Hour)) {
+		t.Fatalf("before reset deadline = %v, want %v", got.deadline, now.Add(12*time.Hour))
+	}
+	afterReset := now.Add(13 * time.Hour)
+	if got := boost.rank(resetThenExpire, afterReset); !got.deadline.Equal(now.Add(36 * time.Hour)) {
+		t.Fatalf("after reset deadline = %v, want %v", got.deadline, now.Add(36*time.Hour))
+	}
+
+	// Session-limited expiring account still subtracts capDelay from subscription_ends_at.
+	limitedExpiring := weeklyResetTestAuth("limited-expiring", "claude", "1", claudeQuota(now.Add(6*24*time.Hour), now, 0, 0))
+	limitedExpiring.Metadata = map[string]any{MetadataSubscriptionEndsAt: now.Add(24 * time.Hour).Format(time.RFC3339)}
+	boost.stats.set(limitedExpiring.ID, RoutingStats{SessionSharePercent: 25, DrainPercentPerHour: 10}, now)
+	limitedRank := boost.rank(limitedExpiring, now)
+	if !limitedRank.deadline.Before(now.Add(24 * time.Hour)) {
+		t.Fatalf("limited expiring deadline = %v, want earlier than %v due to capDelay", limitedRank.deadline, now.Add(24*time.Hour))
+	}
+
+	// Unknown weekly reset still gets ranked by subscription_ends_at.
+	unknownWeekly := weeklyResetTestAuth("unknown-weekly", "claude", "1", QuotaState{})
+	unknownWeekly.Metadata = map[string]any{MetadataSubscriptionEndsAt: now.Add(18 * time.Hour).Format(time.RFC3339)}
+	if got := boost.rank(unknownWeekly, now); !got.deadline.Equal(now.Add(18 * time.Hour)) {
+		t.Fatalf("unknown weekly deadline = %v, want %v", got.deadline, now.Add(18*time.Hour))
+	}
+
+	// Past subscription_ends_at (grace period before provider cutoff) does not roll forward
+	// and stays ahead of every future deadline.
+	pastEnd := now.Add(25 * time.Hour)
+	if got := boost.rank(expiring, pastEnd); !got.deadline.Equal(now.Add(24 * time.Hour)) {
+		t.Fatalf("past-end deadline = %v, want %v", got.deadline, now.Add(24*time.Hour))
+	}
+	clock.Advance(25 * time.Hour)
+	if got := rankWeights(boost, expiring, sooner, later); len(got) != 1 || got["expiring"] != 1 {
+		t.Fatalf("past-end expiring vs future resets = %v, want expiring", got)
+	}
+}

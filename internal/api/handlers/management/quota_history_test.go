@@ -11,6 +11,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 func registerTestQuotaHistoryCollector(t *testing.T, h *Handler, collector *quotaHistoryCollector) {
@@ -266,5 +267,75 @@ func TestBuildQuotaHistoryAccounts_PlanChanges(t *testing.T) {
 	}
 	if got, want := string(raw), `[[2000,"pro"],[4000,"max5"]]`; got != want {
 		t.Fatalf("plans = %s, want %s", got, want)
+	}
+}
+
+func TestAddQuotaHistoryRouting_IncludesSubscriptionEndsAt(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	endsAt := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	weeklyReset := now.Add(6 * 24 * time.Hour)
+
+	expiring := &coreauth.Auth{
+		ID:         "expiring",
+		Provider:   "claude",
+		Attributes: map[string]string{"path": "/tmp/expiring.json"},
+		Metadata: map[string]any{
+			coreauth.MetadataSubscriptionEndsAt: endsAt.Format(time.RFC3339),
+		},
+		Quota: coreauth.QuotaState{
+			ObservedAt: now,
+			Signals: map[string]string{
+				"Anthropic-Ratelimit-Unified-7d-Reset":       strconv.FormatInt(weeklyReset.Unix(), 10),
+				"Anthropic-Ratelimit-Unified-7d-Utilization": "0.2",
+			},
+		},
+	}
+	active := &coreauth.Auth{
+		ID:         "active",
+		Provider:   "claude",
+		Attributes: map[string]string{"path": "/tmp/active.json"},
+		Quota: coreauth.QuotaState{
+			ObservedAt: now,
+			Signals: map[string]string{
+				"Anthropic-Ratelimit-Unified-7d-Reset":       strconv.FormatInt(weeklyReset.Unix(), 10),
+				"Anthropic-Ratelimit-Unified-7d-Utilization": "0.2",
+			},
+		},
+	}
+
+	accounts := []quotaHistoryAccount{
+		{AuthID: expiring.ID, Provider: "claude"},
+		{AuthID: active.ID, Provider: "claude"},
+	}
+	addQuotaHistoryRouting(accounts, []*coreauth.Auth{expiring, active}, now)
+
+	if accounts[0].Routing == nil {
+		t.Fatal("expiring routing is nil")
+	}
+	if accounts[0].Routing.SubscriptionEndsAt != endsAt.UnixMilli() {
+		t.Fatalf("expiring subscription_ends_at = %d, want %d", accounts[0].Routing.SubscriptionEndsAt, endsAt.UnixMilli())
+	}
+	if accounts[0].Routing.Deadline != endsAt.UnixMilli() {
+		t.Fatalf("expiring deadline = %d, want %d", accounts[0].Routing.Deadline, endsAt.UnixMilli())
+	}
+	if accounts[1].Routing == nil {
+		t.Fatal("active routing is nil")
+	}
+	if accounts[1].Routing.SubscriptionEndsAt != 0 {
+		t.Fatalf("active subscription_ends_at = %d, want 0", accounts[1].Routing.SubscriptionEndsAt)
+	}
+	if accounts[1].Routing.Deadline != weeklyReset.UnixMilli() {
+		t.Fatalf("active deadline = %d, want %d", accounts[1].Routing.Deadline, weeklyReset.UnixMilli())
+	}
+
+	// GET /v8/management/credentials also surfaces subscription_ends_at on v8 entries.
+	h := NewHandlerWithoutConfigFilePath(nil, nil)
+	expiringEntry := h.buildAuthFileEntry(expiring, authFileQuotaContext{v8: true})
+	if got := expiringEntry[coreauth.MetadataSubscriptionEndsAt]; got != endsAt.Format(time.RFC3339) {
+		t.Fatalf("v8 credential entry subscription_ends_at = %#v, want %q", got, endsAt.Format(time.RFC3339))
+	}
+	activeEntry := h.buildAuthFileEntry(active, authFileQuotaContext{v8: true})
+	if _, exists := activeEntry[coreauth.MetadataSubscriptionEndsAt]; exists {
+		t.Fatalf("active v8 credential entry unexpectedly had subscription_ends_at = %#v", activeEntry[coreauth.MetadataSubscriptionEndsAt])
 	}
 }

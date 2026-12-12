@@ -851,6 +851,9 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		if !auth.NextRefreshAfter.IsZero() && auth.NextRefreshAfter.After(nowUTC) {
 			entry["next_refresh_after"] = auth.NextRefreshAfter.UTC().Format(time.RFC3339)
 		}
+		if endsAt, okEndsAt := coreauth.SubscriptionEndsAt(auth); okEndsAt {
+			entry[coreauth.MetadataSubscriptionEndsAt] = endsAt.UTC().Format(time.RFC3339)
+		}
 		entry["requires_sign_in"] = auth.RequiresSignIn
 		claudeAccountOnHoldDisabled := coreauth.HasClaudeAccountOnHoldDisabled(auth)
 		if statusMessage == "" && claudeAccountOnHoldDisabled {
