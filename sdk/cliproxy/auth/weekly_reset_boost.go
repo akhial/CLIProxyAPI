@@ -29,6 +29,13 @@ const (
 	maxCapDelay = 2 * weeklyQuotaPeriod
 	// maxWeeklyResetHints bounds the hint registries so removed credentials cannot leak entries.
 	maxWeeklyResetHints = 4096
+
+	// MetadataSubscriptionEndsAt is the auth metadata key holding the exclusive end
+	// instant (RFC 3339 or Unix seconds/ms) of a cancelled subscription's final
+	// billing period. When earlier than the weekly reset, the weekly-reset router
+	// caps the credential's deadline to this instant so remaining quota is spent
+	// before service ends.
+	MetadataSubscriptionEndsAt = "subscription_ends_at"
 )
 
 // NewWeeklyResetWeightedRoundRobinSelector returns a weighted round-robin selector that
@@ -161,22 +168,80 @@ type routingRank struct {
 	limited bool
 }
 
+// SubscriptionEndsAt returns the cancelled subscription end instant recorded in
+// auth.Metadata["subscription_ends_at"], if any. Accepts RFC 3339 strings and
+// positive Unix seconds or milliseconds.
+func SubscriptionEndsAt(auth *Auth) (time.Time, bool) {
+	if auth == nil || len(auth.Metadata) == 0 {
+		return time.Time{}, false
+	}
+	raw, ok := auth.Metadata[MetadataSubscriptionEndsAt]
+	if !ok || raw == nil {
+		return time.Time{}, false
+	}
+	switch value := raw.(type) {
+	case time.Time:
+		if value.IsZero() {
+			return time.Time{}, false
+		}
+		return value, true
+	case string:
+		return parseQuotaResetInstant(value)
+	case float64:
+		if math.IsNaN(value) || math.IsInf(value, 0) || value <= 0 {
+			return time.Time{}, false
+		}
+		if value < 1e11 {
+			return time.UnixMilli(int64(math.Round(value * 1000))), true
+		}
+		return time.UnixMilli(int64(math.Round(value))), true
+	case int64:
+		if value <= 0 {
+			return time.Time{}, false
+		}
+		if value < 1e11 {
+			return time.Unix(value, 0), true
+		}
+		return time.UnixMilli(value), true
+	case int:
+		if value <= 0 {
+			return time.Time{}, false
+		}
+		if int64(value) < 1e11 {
+			return time.Unix(int64(value), 0), true
+		}
+		return time.UnixMilli(int64(value)), true
+	case interface{ String() string }:
+		return parseQuotaResetInstant(value.String())
+	default:
+		return time.Time{}, false
+	}
+}
+
 // rank places auth at now.
 func (b *weeklyResetBoost) rank(auth *Auth, now time.Time) routingRank {
 	session, sessionKnown := b.sessionQuota(auth)
 	rank := routingRank{limited: !sessionKnown || session.Limited}
 	weekly, ok := b.weeklyQuota(auth)
-	if !ok {
+	endsAt, hasEnd := SubscriptionEndsAt(auth)
+	if !ok && !hasEnd {
 		return rank
 	}
-	resetAt, used := weekly.ResetAt, weekly.UsedPercent
-	if !resetAt.After(now) {
-		// The observed window has ended: the next one started with nothing used.
-		resetAt = resetAt.Add((now.Sub(resetAt)/weeklyQuotaPeriod + 1) * weeklyQuotaPeriod)
-		used = 0
+	var resetAt time.Time
+	used := 0.0
+	if ok {
+		resetAt, used = weekly.ResetAt, weekly.UsedPercent
+		if !resetAt.After(now) {
+			// The observed window has ended: the next one started with nothing used.
+			resetAt = resetAt.Add((now.Sub(resetAt)/weeklyQuotaPeriod + 1) * weeklyQuotaPeriod)
+			used = 0
+		}
+		if used < 0 {
+			used = 0
+		}
 	}
-	if used < 0 {
-		used = 0
+	if hasEnd && (resetAt.IsZero() || endsAt.Before(resetAt)) {
+		resetAt = endsAt
 	}
 	if rank.limited {
 		rank.deadline = resetAt.Add(-b.capDelay(auth, session, sessionKnown, used, now))
