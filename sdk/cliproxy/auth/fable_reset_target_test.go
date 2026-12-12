@@ -264,3 +264,12 @@ func TestFableTarget_RebindsFableSessionAcrossPriorities(t *testing.T) {
 		t.Fatalf("pick once the target is back = %s, want target", got)
 	}
 }
+
+func TestFableTarget_SubscriptionEndsAtCapsRemainingHorizon(t *testing.T) {
+	boost, clock := newFableTargetTestBoost()
+	expiring := fableTestAuth(boost, "expiring", clock.now.Add(6*24*time.Hour), 0.1, 10, true)
+	expiring.Metadata = map[string]any{MetadataSubscriptionEndsAt: clock.now.Add(24 * time.Hour).Format(time.RFC3339)}
+	active := fableTestAuth(boost, "active", clock.now.Add(4*24*time.Hour), 0.1, 10, true)
+
+	assertWeights(t, rankModelWeights(boost, "claude-fable-5", expiring, active), map[string]int64{"active": 1})
+}
