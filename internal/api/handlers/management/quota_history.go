@@ -53,6 +53,8 @@ type quotaHistoryRouting struct {
 	SessionShare float64 `json:"session_share,omitempty"`
 	// Drain is the weekly %/h the pool's daily traffic would spend if it all went here.
 	Drain float64 `json:"drain,omitempty"`
+	// SubscriptionEndsAt is the cancelled subscription end instant (Unix ms), when set.
+	SubscriptionEndsAt int64 `json:"subscription_ends_at,omitempty"`
 }
 
 // quotaHistoryResetGrants is a saved banked-reset record. Stale is true between a claim
@@ -177,6 +179,9 @@ func addQuotaHistoryRouting(accounts []quotaHistoryAccount, auths []*coreauth.Au
 		if stats, _, ok := coreauth.RoutingStatsFor(auth.ID); ok {
 			routing.SessionShare = math.Round(stats.SessionSharePercent*100) / 100
 			routing.Drain = math.Round(stats.DrainPercentPerHour*100) / 100
+		}
+		if endsAt, ok := coreauth.SubscriptionEndsAt(auth); ok {
+			routing.SubscriptionEndsAt = endsAt.UnixMilli()
 		}
 		accounts[index].Routing = routing
 	}
