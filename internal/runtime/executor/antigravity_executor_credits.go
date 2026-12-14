@@ -1539,6 +1539,10 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 			err.retryAfter = ceilingDelay
 		}
 	} else if statusCode == http.StatusNotFound {
+		// Transient Cloud Code 404s (e.g. "Requested entity was not found.")
+		// should not lock out a known model for 12 hours; explicit model-not-found
+		// payloads are still classified as model_not_found by conductor cooldowns.
+		err.requestScoped = true
 		if maxDelay := helps.MaxAntigravityNotFoundRetryDelayWithHeaders(headers, body, now); maxDelay != nil && *maxDelay > 0 {
 			err.retryAfter = maxDelay
 		}
@@ -1815,9 +1819,11 @@ func (e *AntigravityExecutor) applyAntigravityUpstreamError(
 		}
 	}
 	errStatus := newAntigravityStatusErrWithHeaders(statusCode, headers, body)
+	// The fork keeps transient 404s request-scoped, so they never start upstream's
+	// escalating backoff (30 s up to 12 h), which would also reach the client as Retry-After.
 	if statusCode == http.StatusNotFound &&
 		errStatus.retryAfter == nil &&
-		!errStatus.requestStop &&
+		!errStatus.requestStop && !errStatus.requestScoped &&
 		!policyCredTerm && !policyReqTerm &&
 		!antigravityCoolingDisabled(auth, cfg) &&
 		!e.matchesAnyRequestScopedErrorRule(ctx, auth, statusCode, body) &&
