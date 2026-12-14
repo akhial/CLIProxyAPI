@@ -1525,6 +1525,11 @@ func newAntigravityStatusErrWithHeaders(statusCode int, headers http.Header, bod
 		if helps.IsAntigravityBackendPermissionDenied(statusCode, body) {
 			err.requestStop = true
 		}
+	} else if statusCode == http.StatusNotFound {
+		// Transient Cloud Code 404s (e.g. "Requested entity was not found.")
+		// should not lock out a known model for 12 hours; explicit model-not-found
+		// payloads are still classified as model_not_found by conductor cooldowns.
+		err.requestScoped = true
 	}
 	if reason, credentialTerminal, requestTerminal := parseAntigravityPolicyErrorForStatus(statusCode, body); reason != "" {
 		if antigravity.IsTOSViolationReason(reason) && statusCode == http.StatusForbidden {
