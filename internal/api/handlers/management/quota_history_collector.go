@@ -48,8 +48,10 @@ const (
 	// token expiry.
 	quotaHistoryAntigravityTokenMargin = time.Minute
 	// quotaHistoryStateLookback bounds the history read on startup to restore
-	// per-credential schedules.
-	quotaHistoryStateLookback    = 48 * time.Hour
+	// per-credential schedules and active weekly/5h routing hints. Matches the
+	// 7-day weekly window so idle accounts across any provider keep their reset
+	// deadlines across restarts.
+	quotaHistoryStateLookback    = quotaHistoryStatsLookback
 	quotaHistoryMaxResponseBytes = 1 << 20
 	// quotaHistoryResetDrop is the least fall in used percent that counts as an early
 	// reset; header and poll values of one window differ by up to a point.

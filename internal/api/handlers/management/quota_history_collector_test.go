@@ -993,10 +993,10 @@ func TestQuotaHistoryCollector_AntigravityRetainedHistoryOlderThanLookbackSkipsB
 	collector, clock, doer := newTestQuotaHistoryCollector(t, 10*time.Minute, auth)
 	doer.set(quotaHistoryAntigravityQuotaURLs[0], fakeQuotaHistoryResponse{status: http.StatusOK, body: testAntigravityGeminiBody})
 
-	// Write a retained sample 3 days ago (older than 48h state lookback, within 35d retention).
-	threeDaysAgo := clock.Now().Add(-72 * time.Hour)
+	// Write a retained sample 10 days ago (older than 7d state lookback, within 35d retention).
+	tenDaysAgo := clock.Now().Add(-10 * 24 * time.Hour)
 	if errAppend := collector.store.Append(quotaHistorySample{
-		T:        threeDaysAgo.UnixMilli(),
+		T:        tenDaysAgo.UnixMilli(),
 		AuthID:   auth.ID,
 		Provider: "antigravity",
 		Src:      quotaHistorySourcePoll,
@@ -1521,5 +1521,38 @@ func TestApplyManualSample_RejectsStaleAndAdvancesSchedule(t *testing.T) {
 	}
 	if collector.states[authA.ID].lastActivityCount != authA.Success {
 		t.Fatalf("lastActivityCount = %d, want %d", collector.states[authA.ID].lastActivityCount, authA.Success)
+	}
+}
+
+func TestQuotaHistoryCollector_RestoresWeeklyAndSessionHintsOlderThan48Hours(t *testing.T) {
+	auth := testQuotaHistoryAntigravityAuth()
+	auth.ID = "antigravity-idle-restore-7d.json"
+	collector, clock, _ := newTestQuotaHistoryCollector(t, 10*time.Minute, auth)
+
+	fourDaysAgo := clock.Now().Add(-4 * 24 * time.Hour)
+	weeklyReset := clock.Now().Add(3 * 24 * time.Hour).Truncate(time.Second)
+	sessionReset := fourDaysAgo.Add(5 * time.Hour).Truncate(time.Second)
+	if errAppend := collector.store.Append(quotaHistorySample{
+		T:        fourDaysAgo.UnixMilli(),
+		AuthID:   auth.ID,
+		Provider: "antigravity",
+		Src:      quotaHistorySourcePoll,
+		Windows: []quotaHistoryWindow{
+			{ID: quotaHistoryWindowSevenDay, PeriodS: quotaHistoryWeekSeconds, Used: 15, ResetAt: weeklyReset.UnixMilli()},
+			{ID: quotaHistoryWindowFiveHour, PeriodS: quotaHistoryFiveHourSeconds, Used: 25, ResetAt: sessionReset.UnixMilli()},
+		},
+	}); errAppend != nil {
+		t.Fatalf("Append: %v", errAppend)
+	}
+
+	if restored := collector.restoreState(clock.Now()); restored != 1 {
+		t.Fatalf("restoreState() = %d, want 1", restored)
+	}
+	deadline, limited := coreauth.WeeklyResetRouting(auth, clock.Now())
+	if !limited {
+		t.Fatal("WeeklyResetRouting limited = false, want true from 4-day-old 5h window")
+	}
+	if !deadline.Equal(weeklyReset) {
+		t.Fatalf("WeeklyResetRouting deadline = %v, want %v", deadline, weeklyReset)
 	}
 }
