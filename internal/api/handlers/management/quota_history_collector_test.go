@@ -1453,3 +1453,73 @@ func TestRecordAntigravityAPICallQuota(t *testing.T) {
 		t.Fatalf("authA weekly hint after tick = (%+v, %v), want preserved 0%% at %v", hint, ok, newReset)
 	}
 }
+
+func TestApplyManualSample_RejectsStaleAndAdvancesSchedule(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	futureReset := now.Add(48 * time.Hour)
+
+	authA := testQuotaHistoryAntigravityAuth()
+	authA.ID, authA.FileName = "ag-manual-sched-a.json", "ag-manual-sched-a.json"
+	authA.Success = 5
+	authA.LastInferenceVerifiedAt = now.Add(-time.Minute)
+	authB := testQuotaHistoryAntigravityAuth()
+	authB.ID, authB.FileName = "ag-manual-sched-b.json", "ag-manual-sched-b.json"
+	setTestQuotaCooldown(authB, now.Add(5*time.Hour))
+
+	manager, _, collector, _, doer := newTestAntigravitySingleAccountSetup(t, now, futureReset, authA, authB)
+	collector.restoreState(now)
+
+	// Stale manual observation (older than lastSample with lower usage) must NOT trigger an early reset.
+	collector.states[authA.ID] = &quotaHistoryAuthState{
+		lastSample:      now,
+		windows:         []quotaHistoryWindow{{ID: quotaHistoryWindowSevenDay, Used: 50, ResetAt: futureReset.UnixMilli()}},
+		scheduledPollAt: now.Add(-time.Minute),
+	}
+	collector.states[authB.ID] = &quotaHistoryAuthState{
+		lastSample:        now,
+		baselineAttempted: true,
+	}
+	collector.pollRequestsMu.Lock()
+	collector.manualSamples = map[string]quotaHistoryManualSample{
+		authA.ID: {
+			at:      now.Add(-5 * time.Minute),
+			windows: []quotaHistoryWindow{{ID: quotaHistoryWindowSevenDay, Used: 20, ResetAt: futureReset.UnixMilli()}},
+		},
+	}
+	collector.pollRequestsMu.Unlock()
+
+	collector.applyManualSample(context.Background(), authA, "antigravity", collector.states[authA.ID], func() quotaHistoryManualSample {
+		s, _ := collector.takeManualSample(authA.ID)
+		return s
+	}())
+	if updatedB, _ := manager.GetByID(authB.ID); len(coreauth.CooldownSnapshotForAuth(updatedB, now)) == 0 {
+		t.Fatal("stale manual sample wrongly lifted authB cooldown")
+	}
+	if collector.states[authA.ID].windows[0].Used != 50 {
+		t.Fatalf("stale manual sample overwrote usage to %v, want 50", collector.states[authA.ID].windows[0].Used)
+	}
+
+	// Fresh manual sample on an active account with due scheduledPollAt + activity advances the schedule so tick does not repoll.
+	collector.states[authA.ID].lastSample = now.Add(-15 * time.Minute)
+	collector.states[authA.ID].scheduledPollAt = now.Add(-time.Minute)
+	collector.states[authA.ID].lastActivityCount = 1
+	collector.pollRequestsMu.Lock()
+	collector.manualSamples = map[string]quotaHistoryManualSample{
+		authA.ID: {
+			at:      now,
+			windows: []quotaHistoryWindow{{ID: quotaHistoryWindowSevenDay, Used: 55, ResetAt: futureReset.UnixMilli()}},
+		},
+	}
+	collector.pollRequestsMu.Unlock()
+
+	collector.tick(context.Background())
+	if doer.total() != 0 {
+		t.Fatalf("upstream requests after fresh manual sample = %d, want 0", doer.total())
+	}
+	if !collector.states[authA.ID].scheduledPollAt.After(now) {
+		t.Fatalf("scheduledPollAt = %v, want advanced past %v", collector.states[authA.ID].scheduledPollAt, now)
+	}
+	if collector.states[authA.ID].lastActivityCount != authA.Success {
+		t.Fatalf("lastActivityCount = %d, want %d", collector.states[authA.ID].lastActivityCount, authA.Success)
+	}
+}

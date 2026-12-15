@@ -1124,6 +1124,9 @@ func (c *quotaHistoryCollector) takeManualSample(authID string) (quotaHistoryMan
 }
 
 func (c *quotaHistoryCollector) applyManualSample(ctx context.Context, auth *coreauth.Auth, provider string, state *quotaHistoryAuthState, manual quotaHistoryManualSample) {
+	if !state.lastSample.IsZero() && !manual.at.After(state.lastSample) {
+		return
+	}
 	if quotaHistoryResetEarly(state.windows, manual.windows, manual.at) {
 		if c.resetCooldown != nil {
 			c.resetCooldown(ctx, auth)
@@ -1142,12 +1145,16 @@ func (c *quotaHistoryCollector) applyManualSample(ctx context.Context, auth *cor
 			publishQuotaHistoryRoutingHints(auth.ID, manual.at, manual.windows)
 		}
 	}
-	if !manual.at.Before(state.lastSample) {
-		state.lastSample = manual.at
-		state.windows = manual.windows
-	}
+	state.lastSample = manual.at
+	state.windows = manual.windows
+	state.lastPoll = manual.at
+	state.failures = 0
+	state.nextPollAt = time.Time{}
 	if provider == "antigravity" {
+		state.lastActivityCount = auth.Success
+		state.lastInferenceAt = auth.LastInferenceVerifiedAt
 		state.baselineAttempted = true
+		state.scheduledPollAt = manual.at.Add(c.antigravityPollInterval())
 	}
 }
 
