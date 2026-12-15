@@ -153,3 +153,36 @@ func TestQuotaHistoryCollector_AntigravityWarmupRespectsDelayAndBackoff(t *testi
 		t.Fatalf("state seven_day after retry = %+v, want %d", w, nextReset.UnixMilli())
 	}
 }
+
+func TestQuotaHistoryCollector_AntigravityWarmupSkipsExpiredSubscription(t *testing.T) {
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	expiredReset := now.Add(-2 * time.Hour)
+
+	auth := testQuotaHistoryAntigravityAuth()
+	auth.ID = "antigravity-expired-sub"
+	auth.Metadata[coreauth.MetadataSubscriptionEndsAt] = "2026-12-22T00:00:00Z"
+
+	collector, clock, _ := newTestQuotaHistoryCollector(t, 10*time.Minute, auth)
+	clock.now = now
+	collector.cfgSnapshot = func() *config.Config {
+		return &config.Config{
+			Antigravity: config.AntigravityConfig{WeeklyResetWarmup: true},
+		}
+	}
+	st := collector.state(auth.ID)
+	st.lastSample = expiredReset.Add(-time.Hour)
+	st.windows = []quotaHistoryWindow{
+		{ID: quotaHistoryWindowSevenDay, PeriodS: quotaHistoryWeekSeconds, Used: 100, ResetAt: expiredReset.UnixMilli()},
+	}
+
+	calls := 0
+	collector.warmupFunc = func(_ context.Context, _ *coreauth.Auth, _, _ string) (string, error) {
+		calls++
+		return "tok", nil
+	}
+
+	collector.tick(context.Background())
+	if calls != 0 {
+		t.Fatalf("warmup called %d times for expired subscription", calls)
+	}
+}
