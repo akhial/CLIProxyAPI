@@ -314,23 +314,26 @@ Older images stay local until pruned, so rolling back the image is instant.
     the active one's last pick, result, scope end (including cancelled streams), or
     quota poll, so a quota 429 is not retried on another account and concurrent
     requests share the account.
-  - The router moves on only when the active account is in a quota cooldown that ends
-    more than 30 minutes out, and it has been idle for 10 minutes. Until then requests
-    fail locally with its cooldown. A cooldown whose last error is
+  - The router moves on when the active account is in a quota cooldown that ends
+    more than 30 minutes out and has been idle for 10 minutes (until then requests
+    fail locally with its cooldown), or when the active account is usable and has
+    already been idle for 10 minutes while another eligible account has a strictly
+    higher weekly-reset priority (better tier, or effective deadline earlier by more
+    than `WeeklyResetTieBand`). A cooldown whose last error is
     `MODEL_CAPACITY_EXHAUSTED` never counts as quota. A switch is decided and made
     under the guard lock; every pick is checked against the active account under the
     same lock and renews its last use, and a pick made stale by a concurrent switch or
     halt is rejected (429 `antigravity_account_switch_wait`, or the halt's 503). A
     lazy catalog probe is counted under the same lock, keeps the account busy while it
     runs, and counts as a use when it ends if the account could serve the model. `HasAlternativeTargetForModel` only queries.
-  - The next account is the available one with the earliest weekly reset
-    (`WeeklyResetRouting`, from the quota history hints). Accounts whose last reading
+  - The next account is the available one with the earliest effective deadline
+    (`WeeklyResetRouting`, from the quota history hints, factoring in `subscription_ends_at`,
+    5-hour `capDelay`, and `WeeklyResetTieBand`). Accounts whose last reading
     shows an exhausted 5-hour or weekly window go after those with an unknown reset.
     Accounts with zero weight or a published catalog without the route model are
-    skipped; when no warm account qualifies, switches and startup fall back to
-    accounts with an unknown catalog (nothing published yet) in the same tier order
-    so lazy discovery probes only the newly active account. A usable unknown-catalog
-    account still beats a blocked warm one when there is no active account. An active
+    skipped; cold accounts with an unknown catalog (nothing published yet) compete
+    on the same tier and deadline order and tie-break behind warm accounts at equal
+    priority, so lazy discovery probes only the newly active account. An active
     account that is removed, disabled or set to weight 0 is replaced after the idle gap.
   - Lazy catalog discovery and the stream handler's alternative-target check skip the
     excluded accounts. The quota collector polls only the active account for new
@@ -377,7 +380,7 @@ Older images stay local until pruned, so rolling back the image is instant.
   - Weekly and 5-hour usage come from the unified `7d`/`5h` headers and the
     collector's samples (`SetWeeklyQuotaHint`, `SetSessionQuotaHint`), newest wins.
     An account counts as limited until one of them has seen it without the 5-hour
-    window. On startup, `StartQuotaHistory` republishes the hints of the last 48 h of
+    window. On startup, `StartQuotaHistory` republishes the hints of the last 7 d of
     samples and measures the stats before the server accepts connections.
   - `GET /v8/management/quota/history` returns each account's `routing` (deadline,
     session_limited, session_share, drain); the UI's Priority badge and forecast use it.

@@ -813,3 +813,121 @@ func TestAntigravitySingleAccount_AllExhaustedDoesNotHopAccounts(t *testing.T) {
 		t.Fatalf("active = %s, want %s (no hop between exhausted accounts)", active, first)
 	}
 }
+
+func TestAntigravitySingleAccount_IdleSwitchesBackToEarlierDeadlineAfter5hRecovery(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-idle-early", "sa-idle-late")
+	now := time.Now()
+	SetWeeklyQuotaHint("sa-idle-early", WeeklyQuota{ResetAt: now.Add(24 * time.Hour), UsedPercent: 30}, now)
+	SetWeeklyQuotaHint("sa-idle-late", WeeklyQuota{ResetAt: now.Add(5 * 24 * time.Hour), UsedPercent: 10}, now)
+
+	// Early account starts active, then hits a 5h cooldown and drains to late account.
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("first request: %v", err)
+	}
+	assertCalls(t, exec, "sa-idle-early")
+
+	putAuthInQuotaCooldown(manager, "sa-idle-early", 2*time.Hour)
+	idleSingleAccount(manager, 11*time.Minute)
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("request after 5h failover: %v", err)
+	}
+	assertCalls(t, exec, "sa-idle-late")
+
+	// Early account recovers from its 5h cooldown while late account is still active.
+	if _, _, err := manager.ResetQuota(context.Background(), "sa-idle-early"); err != nil {
+		t.Fatalf("ResetQuota: %v", err)
+	}
+
+	// Within the 10-minute idle gap, traffic stays on the active late account.
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("request while still active: %v", err)
+	}
+	assertCalls(t, exec, "sa-idle-late")
+
+	// Once idle for >=10 minutes, traffic switches cleanly back to the earlier-deadline account.
+	idleSingleAccount(manager, 11*time.Minute)
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("request after idle gap: %v", err)
+	}
+	assertCalls(t, exec, "sa-idle-early")
+}
+
+func TestAntigravitySingleAccount_IdleDoesNotFlapWithinTieBand(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-band-a", "sa-band-b")
+	now := time.Now()
+	SetWeeklyQuotaHint("sa-band-a", WeeklyQuota{ResetAt: now.Add(48 * time.Hour), UsedPercent: 20}, now)
+	SetWeeklyQuotaHint("sa-band-b", WeeklyQuota{ResetAt: now.Add(48*time.Hour + 30*time.Minute), UsedPercent: 20}, now)
+	SetSessionQuotaHint("sa-band-a", SessionQuota{Limited: true, UsedPercent: 0}, now)
+	SetSessionQuotaHint("sa-band-b", SessionQuota{Limited: true, UsedPercent: 0}, now)
+
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("first request: %v", err)
+	}
+	assertCalls(t, exec, "sa-band-a")
+
+	// B moves 30 minutes earlier than A (still within WeeklyResetTieBand): stay on A after idle.
+	SetWeeklyQuotaHint("sa-band-b", WeeklyQuota{ResetAt: now.Add(47*time.Hour + 30*time.Minute), UsedPercent: 20}, now.Add(time.Second))
+	idleSingleAccount(manager, 11*time.Minute)
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("request after idle within tie band: %v", err)
+	}
+	assertCalls(t, exec, "sa-band-a")
+}
+
+func TestAntigravitySingleAccount_ColdEarlierDeadlineBeatsWarmLaterDeadline(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-warm-late")
+	cfg := &internalconfig.Config{}
+	cfg.Antigravity.SingleAccount = true
+	cfg.Antigravity.RefreshMode = "lazy"
+	manager.SetConfig(cfg)
+
+	// Cold account (unknown catalog) expires sooner via subscription_ends_at.
+	registerAntigravityAuth(t, manager, "sa-cold-early")
+	now := time.Now()
+	SetWeeklyQuotaHint("sa-warm-late", WeeklyQuota{ResetAt: now.Add(6 * 24 * time.Hour), UsedPercent: 0}, now)
+	SetWeeklyQuotaHint("sa-cold-early", WeeklyQuota{ResetAt: now.Add(6 * 24 * time.Hour), UsedPercent: 0}, now)
+	if auth, ok := manager.GetByID("sa-cold-early"); ok {
+		auth.Metadata = map[string]any{MetadataSubscriptionEndsAt: now.Add(48 * time.Hour).Format(time.RFC3339)}
+		if _, err := manager.Update(context.Background(), auth); err != nil {
+			t.Fatalf("Update(subscription_ends_at): %v", err)
+		}
+	}
+
+	var probed []string
+	manager.SetLazyAntigravityCatalogResolver(func(ctx context.Context, model string) {
+		for _, id := range []string{"sa-warm-late", "sa-cold-early"} {
+			if !IsLazyAntigravityCatalogAuthExcluded(ctx, id) {
+				probed = append(probed, id)
+				if id == "sa-cold-early" {
+					registry.GetGlobalRegistry().RegisterClient(id, "antigravity", []*registry.ModelInfo{{ID: model}})
+				}
+			}
+		}
+	})
+
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("first request: %v", err)
+	}
+	assertCalls(t, exec, "sa-cold-early")
+	if !slices.Equal(probed, []string{"sa-cold-early"}) {
+		t.Fatalf("discovery probed = %v, want only [sa-cold-early]", probed)
+	}
+}
+
+func TestAntigravitySingleAccount_FactorsFiveHourCapDelayIntoPriority(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-cap-tight", "sa-cap-loose")
+	now := time.Now()
+	// sa-cap-tight resets 4 hours LATER than sa-cap-loose, but has 100% left under heavy drain
+	// (10%/h vs 25%/5h = 5%/h cap => ~7.5h capDelay), pulling its effective deadline earlier.
+	SetWeeklyQuotaHint("sa-cap-tight", WeeklyQuota{ResetAt: now.Add(52 * time.Hour), UsedPercent: 0}, now)
+	SetWeeklyQuotaHint("sa-cap-loose", WeeklyQuota{ResetAt: now.Add(48 * time.Hour), UsedPercent: 85}, now)
+	SetSessionQuotaHint("sa-cap-tight", SessionQuota{Limited: true, UsedPercent: 0, ResetAt: now.Add(5 * time.Hour)}, now)
+	SetSessionQuotaHint("sa-cap-loose", SessionQuota{Limited: true, UsedPercent: 0, ResetAt: now.Add(5 * time.Hour)}, now)
+	SetRoutingStats("sa-cap-tight", RoutingStats{SessionSharePercent: 25, DrainPercentPerHour: 10}, now)
+	SetRoutingStats("sa-cap-loose", RoutingStats{SessionSharePercent: 25, DrainPercentPerHour: 10}, now)
+
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("first request: %v", err)
+	}
+	assertCalls(t, exec, "sa-cap-tight")
+}
