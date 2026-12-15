@@ -54,7 +54,11 @@ func (m *Manager) ExecuteAntigravityWarmup(ctx context.Context, authID, routeMod
 	if canonicalSchedulingProvider(executorKeyFromAuth(auth)) != "antigravity" {
 		return "", fmt.Errorf("antigravity warmup: credential %s is not an antigravity credential", authID)
 	}
-	if hasQuotaCooldown(auth, time.Now()) {
+	now := time.Now()
+	if endsAt, okEnd := SubscriptionEndsAt(auth); okEnd && !now.Before(endsAt) {
+		return "", fmt.Errorf("antigravity warmup: credential %s subscription ended at %s", authID, endsAt.UTC().Format(time.RFC3339))
+	}
+	if hasQuotaCooldown(auth, now) {
 		return "", fmt.Errorf("antigravity warmup: credential %s is currently in quota cooldown", authID)
 	}
 

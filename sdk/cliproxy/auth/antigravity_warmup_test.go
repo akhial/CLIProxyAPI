@@ -152,3 +152,43 @@ func TestExecuteAntigravityWarmup_RefusesWhenHalted(t *testing.T) {
 		t.Fatalf("executor called %d times while halted", exec.calls)
 	}
 }
+
+func TestExecuteAntigravityWarmup_SkipsExpiredSubscription(t *testing.T) {
+	t.Parallel()
+	mgr := NewManager(nil, &RoundRobinSelector{}, nil)
+	exec := &warmupCaptureExecutor{}
+	mgr.RegisterExecutor(exec)
+	if _, err := mgr.Register(context.Background(), &Auth{
+		ID:       "agy-expired",
+		Provider: "antigravity",
+		Metadata: map[string]any{
+			"type":                     "antigravity",
+			MetadataSubscriptionEndsAt: time.Now().Add(-time.Hour).Format(time.RFC3339),
+		},
+	}); err != nil {
+		t.Fatalf("register expired: %v", err)
+	}
+	if _, err := mgr.ExecuteAntigravityWarmup(context.Background(), "agy-expired", "gemini-4-neon", "Hi Neon!"); err == nil {
+		t.Fatal("expected error for expired subscription")
+	}
+	if exec.calls != 0 {
+		t.Fatalf("executor called %d times for expired subscription", exec.calls)
+	}
+
+	if _, err := mgr.Register(context.Background(), &Auth{
+		ID:       "agy-cancelling",
+		Provider: "antigravity",
+		Metadata: map[string]any{
+			"type":                     "antigravity",
+			MetadataSubscriptionEndsAt: time.Now().Add(24 * time.Hour).Format(time.RFC3339),
+		},
+	}); err != nil {
+		t.Fatalf("register cancelling: %v", err)
+	}
+	if _, err := mgr.ExecuteAntigravityWarmup(context.Background(), "agy-cancelling", "gemini-4-neon", "Hi Neon!"); err != nil {
+		t.Fatalf("unexpected error for still-paid cancelled subscription: %v", err)
+	}
+	if exec.calls != 1 {
+		t.Fatalf("executor calls = %d, want 1", exec.calls)
+	}
+}
