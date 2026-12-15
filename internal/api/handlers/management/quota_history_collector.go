@@ -18,6 +18,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -111,6 +112,13 @@ type quotaHistoryAuthState struct {
 	baselineAttempted bool
 	// telemetryCheckedAt is the last Antigravity fetchUserInfo attempt.
 	telemetryCheckedAt time.Time
+	// Antigravity weekly-reset warmup tracking.
+	warmupHistoryChecked bool
+	warmupResetAt        int64
+	warmupRetryAt        time.Time
+	warmupFailures       int
+	warmupPollPending    bool
+	warmupPollAt         time.Time
 }
 
 type quotaHistoryManualSample struct {
@@ -135,6 +143,10 @@ type quotaHistoryCollector struct {
 	resetCooldown func(ctx context.Context, auth *coreauth.Auth)
 	// authManager returns the live auth manager for Antigravity single-account hooks.
 	authManager func() *coreauth.Manager
+	// cfgSnapshot returns a runtime snapshot of config for Antigravity warmup settings.
+	cfgSnapshot func() *config.Config
+	// warmupFunc overrides Antigravity warmup execution in tests.
+	warmupFunc func(ctx context.Context, auth *coreauth.Auth, model, message string) (string, error)
 
 	// pollRequests and manualSamples are written from request handlers and drained on tick.
 	pollRequestsMu sync.Mutex
@@ -168,6 +180,7 @@ func newQuotaHistoryCollector(h *Handler, store *quotaHistoryStore, pollInterval
 		do:            h.quotaHistoryDo,
 		resetCooldown: h.quotaHistoryResetCooldown,
 		authManager:   h.quotaHistoryAuthManager,
+		cfgSnapshot:   h.configSnapshot,
 		states:        make(map[string]*quotaHistoryAuthState),
 	}
 }
@@ -594,6 +607,9 @@ func (c *quotaHistoryCollector) collect(ctx context.Context, auth *coreauth.Auth
 	}
 	cachedToken := ""
 	if provider == "antigravity" {
+		if c.maybeWarmupAntigravity(ctx, auth, state, now) {
+			return
+		}
 		token, done, ok := c.prepareAntigravityPoll(ctx, auth, state, now, pollNow)
 		if !ok {
 			return
