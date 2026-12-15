@@ -9,6 +9,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -112,6 +113,11 @@ type quotaHistoryAuthState struct {
 	telemetryCheckedAt time.Time
 }
 
+type quotaHistoryManualSample struct {
+	at      time.Time
+	windows []quotaHistoryWindow
+}
+
 // quotaHistoryCollector records Claude and Codex OAuth quota samples from passive
 // response headers and, when those are stale, from active usage polls, and the
 // Antigravity Gemini pool from usage polls alone.
@@ -130,9 +136,10 @@ type quotaHistoryCollector struct {
 	// authManager returns the live auth manager for Antigravity single-account hooks.
 	authManager func() *coreauth.Manager
 
-	// pollRequests holds credentials to poll on the next tick, set from request handlers.
+	// pollRequests and manualSamples are written from request handlers and drained on tick.
 	pollRequestsMu sync.Mutex
 	pollRequests   map[string]bool
+	manualSamples  map[string]quotaHistoryManualSample
 
 	// The fields below are owned by the goroutine running tick.
 	states      map[string]*quotaHistoryAuthState
@@ -560,6 +567,9 @@ func (c *quotaHistoryCollector) collect(ctx context.Context, auth *coreauth.Auth
 	provider := quotaHistoryProvider(auth)
 	state := c.state(auth.ID)
 	pollNow := c.takePollRequest(auth.ID)
+	if manual, ok := c.takeManualSample(auth.ID); ok {
+		c.applyManualSample(ctx, auth, provider, state, manual)
+	}
 
 	if provider == "claude" && c.pollInterval > 0 &&
 		(state.planCheckedAt.IsZero() || now.Sub(state.planCheckedAt) >= quotaHistoryPlanRefresh) {
@@ -1051,6 +1061,101 @@ func (c *quotaHistoryCollector) takePollRequest(authID string) bool {
 	requested := c.pollRequests[authID]
 	delete(c.pollRequests, authID)
 	return requested
+}
+
+// isAntigravityQuotaSummaryRead reports whether an api-call request reads the
+// active Antigravity Gemini quota summary from daily-cloudcode-pa. Fallback
+// calls to legacy cloudcode-pa are ignored because that host reports a separate
+// legacy pool.
+func isAntigravityQuotaSummaryRead(method string, target *url.URL) bool {
+	if !strings.EqualFold(strings.TrimSpace(method), http.MethodPost) || target == nil {
+		return false
+	}
+	return strings.EqualFold(target.Hostname(), "daily-cloudcode-pa.googleapis.com") &&
+		strings.TrimSuffix(target.Path, "/") == "/v1internal:retrieveUserQuotaSummary"
+}
+
+// RecordAntigravityAPICallQuota persists the Gemini quota windows returned by a
+// manual APICall refresh straight into quota-history without issuing a second
+// upstream request or disturbing single-account isolation.
+func (h *Handler) RecordAntigravityAPICallQuota(auth *coreauth.Auth, body []byte) {
+	collector := quotaHistoryCollectorFor(h)
+	if collector == nil || !quotaHistoryEligible(auth) || quotaHistoryProvider(auth) != "antigravity" {
+		return
+	}
+	windows, hasGemini := parseAntigravityQuotaHistory(body)
+	if !hasGemini || len(windows) == 0 {
+		return
+	}
+	auth.EnsureIndex()
+	now := collector.nowFunc()
+	if mgr := collector.antigravityManager(); mgr != nil {
+		mgr.NoteAntigravityQuotaPollDone(auth.ID)
+	}
+	publishQuotaHistoryRoutingHints(auth.ID, now, windows)
+	sample := quotaHistorySample{
+		T:         now.UnixMilli(),
+		AuthID:    auth.ID,
+		AuthIndex: auth.Index,
+		FileName:  quotaHistoryFileName(auth),
+		Provider:  "antigravity",
+		Label:     strings.TrimSpace(auth.Label),
+		Email:     authEmail(auth),
+		Src:       quotaHistorySourcePoll,
+		Windows:   windows,
+	}
+	if errAppend := collector.store.Append(sample); errAppend != nil {
+		collector.logEntry(auth, "antigravity").WithError(errAppend).Warn("quota history: failed to record manual antigravity sample")
+	}
+	collector.pollRequestsMu.Lock()
+	if collector.manualSamples == nil {
+		collector.manualSamples = make(map[string]quotaHistoryManualSample)
+	}
+	collector.manualSamples[auth.ID] = quotaHistoryManualSample{at: now, windows: windows}
+	collector.pollRequestsMu.Unlock()
+}
+
+func (c *quotaHistoryCollector) takeManualSample(authID string) (quotaHistoryManualSample, bool) {
+	c.pollRequestsMu.Lock()
+	defer c.pollRequestsMu.Unlock()
+	sample, ok := c.manualSamples[authID]
+	delete(c.manualSamples, authID)
+	return sample, ok
+}
+
+func (c *quotaHistoryCollector) applyManualSample(ctx context.Context, auth *coreauth.Auth, provider string, state *quotaHistoryAuthState, manual quotaHistoryManualSample) {
+	if !state.lastSample.IsZero() && !manual.at.After(state.lastSample) {
+		return
+	}
+	if quotaHistoryResetEarly(state.windows, manual.windows, manual.at) {
+		if c.resetCooldown != nil {
+			c.resetCooldown(ctx, auth)
+		}
+		if provider == "antigravity" {
+			if mgr := c.antigravityManager(); mgr != nil {
+				for _, id := range mgr.ResetAntigravityQuotaPool(ctx) {
+					if id != auth.ID {
+						if other := c.states[id]; other != nil {
+							other.windows = nil
+						}
+					}
+				}
+			}
+			// ResetAntigravityQuotaPool clears every Antigravity routing hint; restore this account's fresh sample.
+			publishQuotaHistoryRoutingHints(auth.ID, manual.at, manual.windows)
+		}
+	}
+	state.lastSample = manual.at
+	state.windows = manual.windows
+	state.lastPoll = manual.at
+	state.failures = 0
+	state.nextPollAt = time.Time{}
+	if provider == "antigravity" {
+		state.lastActivityCount = auth.Success
+		state.lastInferenceAt = auth.LastInferenceVerifiedAt
+		state.baselineAttempted = true
+		state.scheduledPollAt = manual.at.Add(c.antigravityPollInterval())
+	}
 }
 
 // quotaHistoryResetCooldown lifts the cooldowns of a credential whose quota was reset early.

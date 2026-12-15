@@ -258,6 +258,10 @@ func (h *Handler) APICall(c *gin.Context) {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "failed to read response"})
 		return
 	}
+	if auth != nil && c.GetBool(ConfigV8ContextKey) && resp.StatusCode >= 200 && resp.StatusCode < 300 &&
+		isAntigravityQuotaSummaryRead(method, parsedURL) {
+		h.RecordAntigravityAPICallQuota(auth, respBody)
+	}
 
 	c.JSON(http.StatusOK, apiCallResponse{
 		StatusCode: resp.StatusCode,
