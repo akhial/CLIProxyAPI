@@ -367,6 +367,48 @@ type AntigravityConfig struct {
 	// when the active account's quota cooldown ends more than 30 minutes out, and a
 	// TOS violation or revoked grant stops all Antigravity traffic until restart.
 	SingleAccount bool `yaml:"single-account,omitempty" json:"single-account,omitempty"`
+
+	// WeeklyResetWarmup sends a lightweight Antigravity ACP chat message
+	// ("Hi Neon!" to gemini-4-neon by default) shortly after an idle Antigravity
+	// account's 7-day quota window expires so its next 7-day countdown starts
+	// without waiting for user traffic to rotate onto it.
+	WeeklyResetWarmup bool `yaml:"weekly-reset-warmup,omitempty" json:"weekly-reset-warmup,omitempty"`
+
+	// WeeklyResetWarmupDelay controls how long after a weekly reset expires
+	// before sending the warmup message. Defaults to "10m" when empty.
+	WeeklyResetWarmupDelay string `yaml:"weekly-reset-warmup-delay,omitempty" json:"weekly-reset-warmup-delay,omitempty"`
+
+	// WeeklyResetWarmupModel overrides the model used for weekly-reset warmup
+	// messages. Defaults to "gemini-4-neon".
+	WeeklyResetWarmupModel string `yaml:"weekly-reset-warmup-model,omitempty" json:"weekly-reset-warmup-model,omitempty"`
+}
+
+const (
+	defaultAntigravityWeeklyResetWarmupDelay = 10 * time.Minute
+	defaultAntigravityWeeklyResetWarmupModel = "gemini-4-neon"
+)
+
+// WeeklyResetWarmupDelayDuration returns the configured delay after a weekly
+// reset expires before sending a warmup message, defaulting to 10m.
+func (c AntigravityConfig) WeeklyResetWarmupDelayDuration() time.Duration {
+	raw := strings.TrimSpace(c.WeeklyResetWarmupDelay)
+	if raw == "" {
+		return defaultAntigravityWeeklyResetWarmupDelay
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		return defaultAntigravityWeeklyResetWarmupDelay
+	}
+	return d
+}
+
+// EffectiveWeeklyResetWarmupModel returns the configured warmup model,
+// defaulting to "gemini-4-neon".
+func (c AntigravityConfig) EffectiveWeeklyResetWarmupModel() string {
+	if m := strings.TrimSpace(c.WeeklyResetWarmupModel); m != "" {
+		return m
+	}
+	return defaultAntigravityWeeklyResetWarmupModel
 }
 
 // AntigravityConnectionPoolConfig controls upstream HTTP/1.1 connection pooling behavior for Antigravity.
