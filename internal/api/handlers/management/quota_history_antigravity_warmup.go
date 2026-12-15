@@ -94,6 +94,9 @@ func (c *quotaHistoryCollector) maybeWarmupAntigravity(ctx context.Context, auth
 	if !enabled || auth == nil || state == nil {
 		return false
 	}
+	if endsAt, okEnd := coreauth.SubscriptionEndsAt(auth); okEnd && !now.Before(endsAt) {
+		return false
+	}
 
 	// Follow-up quota poll after a recent warmup in case upstream quota
 	// propagation lagged a few seconds behind the warmup inference call.
