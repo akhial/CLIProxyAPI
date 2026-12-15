@@ -1355,3 +1355,171 @@ func TestQuotaHistoryCollector_AntigravityLearnsTelemetrySetting(t *testing.T) {
 		t.Fatalf("fetchUserInfo requests after 1h = %d, want 1", got)
 	}
 }
+
+func TestIsAntigravityQuotaSummaryRead(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		method string
+		rawURL string
+		want   bool
+	}{
+		{"daily quota summary", http.MethodPost, "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary", true},
+		{"daily quota summary with trailing slash", http.MethodPost, "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary/", true},
+		{"legacy cloudcode host rejected", http.MethodPost, "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary", false},
+		{"sandbox host rejected", http.MethodPost, "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary", false},
+		{"GET rejected", http.MethodGet, "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary", false},
+		{"other endpoint rejected", http.MethodPost, "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchUserInfo", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u, _ := url.Parse(tc.rawURL)
+			if got := isAntigravityQuotaSummaryRead(tc.method, u); got != tc.want {
+				t.Fatalf("isAntigravityQuotaSummaryRead(%q, %q) = %v, want %v", tc.method, tc.rawURL, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRecordAntigravityAPICallQuota(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	oldReset, newReset := now.Add(48*time.Hour), now.Add(7*24*time.Hour)
+
+	authA := testQuotaHistoryAntigravityAuth()
+	authA.ID, authA.FileName = "ag-manual-a.json", "ag-manual-a.json"
+	authB := testQuotaHistoryAntigravityAuth()
+	authB.ID, authB.FileName = "ag-manual-b.json", "ag-manual-b.json"
+	setTestQuotaCooldown(authB, now.Add(5*time.Hour))
+
+	manager, _, collector, _, doer := newTestAntigravitySingleAccountSetup(t, now, newReset, authA, authB)
+	h := &Handler{authManager: manager}
+	quotaHistoryCollectors.Lock()
+	quotaHistoryCollectors.byHandler[h] = collector
+	quotaHistoryCollectors.Unlock()
+	t.Cleanup(func() {
+		quotaHistoryCollectors.Lock()
+		delete(quotaHistoryCollectors.byHandler, h)
+		quotaHistoryCollectors.Unlock()
+	})
+
+	// StartQuotaHistory restores state on startup before serving requests.
+	collector.restoreState(now)
+
+	// Seed authA as having been exhausted earlier so the manual 100% read triggers early-reset propagation.
+	collector.states[authA.ID] = &quotaHistoryAuthState{
+		lastSample: now.Add(-15 * time.Minute),
+		windows:    []quotaHistoryWindow{{ID: quotaHistoryWindowSevenDay, Used: 100, ResetAt: oldReset.UnixMilli()}},
+	}
+	collector.states[authB.ID] = &quotaHistoryAuthState{
+		lastSample: now.Add(-15 * time.Minute),
+		windows:    []quotaHistoryWindow{{ID: quotaHistoryWindowSevenDay, Used: 100, ResetAt: oldReset.UnixMilli()}},
+	}
+	coreauth.SetWeeklyQuotaHint(authB.ID, coreauth.WeeklyQuota{ResetAt: oldReset, UsedPercent: 100}, now)
+
+	// Partial Claude/GPT-only summary must be ignored.
+	h.RecordAntigravityAPICallQuota(authA, []byte(`{"groups":[{"displayName":"Claude and GPT models","buckets":[{"bucketId":"claude-weekly","window":"weekly","remainingFraction":1.0}]}]}`))
+	if samples, errRead := collector.store.Read(now.Add(-time.Hour), now.Add(time.Hour)); errRead != nil || len(samples) != 0 {
+		t.Fatalf("partial summary recorded samples = %d (err=%v), want 0", len(samples), errRead)
+	}
+
+	// Real Gemini summary is persisted immediately with routing hints and zero extra upstream calls.
+	body := `{"groups":[{"displayName":"Gemini Models","buckets":[{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.75,"resetTime":"` + now.Add(3*time.Hour).Format(time.RFC3339) + `"},{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":1.0,"resetTime":"` + newReset.Format(time.RFC3339) + `"}]}]}`
+	h.RecordAntigravityAPICallQuota(authA, []byte(body))
+
+	samples, errRead := collector.store.Read(now.Add(-time.Hour), now.Add(time.Hour))
+	if errRead != nil {
+		t.Fatalf("store.Read: %v", errRead)
+	}
+	if len(samples) != 1 || samples[0].AuthID != authA.ID || samples[0].Src != quotaHistorySourcePoll || len(samples[0].Windows) != 2 {
+		t.Fatalf("recorded samples = %+v, want 1 sample with 2 windows for %s", samples, authA.ID)
+	}
+	if hint, _, ok := coreauth.WeeklyQuotaHint(authA.ID); !ok || hint.UsedPercent != 0 || !hint.ResetAt.Equal(newReset) {
+		t.Fatalf("authA weekly hint immediately after manual read = (%+v, %v), want 0%% at %v", hint, ok, newReset)
+	}
+	if doer.total() != 0 {
+		t.Fatalf("upstream requests = %d, want 0 (must record passively)", doer.total())
+	}
+
+	// Next tick reconciles collector state without polling and propagates the early reset while preserving authA's hint.
+	collector.tick(context.Background())
+	if doer.total() != 0 {
+		t.Fatalf("upstream requests after tick = %d, want 0", doer.total())
+	}
+	if !collector.states[authA.ID].baselineAttempted || !collector.states[authA.ID].lastSample.Equal(now) {
+		t.Fatalf("authA state after tick = %+v, want baselineAttempted=true and lastSample=%v", collector.states[authA.ID], now)
+	}
+	if updatedB, _ := manager.GetByID(authB.ID); len(coreauth.CooldownSnapshotForAuth(updatedB, now)) != 0 {
+		t.Fatalf("authB cooldowns = %+v, want cleared after early reset", coreauth.CooldownSnapshotForAuth(updatedB, now))
+	}
+	if hint, _, ok := coreauth.WeeklyQuotaHint(authA.ID); !ok || hint.UsedPercent != 0 || !hint.ResetAt.Equal(newReset) {
+		t.Fatalf("authA weekly hint after tick = (%+v, %v), want preserved 0%% at %v", hint, ok, newReset)
+	}
+}
+
+func TestApplyManualSample_RejectsStaleAndAdvancesSchedule(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	futureReset := now.Add(48 * time.Hour)
+
+	authA := testQuotaHistoryAntigravityAuth()
+	authA.ID, authA.FileName = "ag-manual-sched-a.json", "ag-manual-sched-a.json"
+	authA.Success = 5
+	authA.LastInferenceVerifiedAt = now.Add(-time.Minute)
+	authB := testQuotaHistoryAntigravityAuth()
+	authB.ID, authB.FileName = "ag-manual-sched-b.json", "ag-manual-sched-b.json"
+	setTestQuotaCooldown(authB, now.Add(5*time.Hour))
+
+	manager, _, collector, _, doer := newTestAntigravitySingleAccountSetup(t, now, futureReset, authA, authB)
+	collector.restoreState(now)
+
+	// Stale manual observation (older than lastSample with lower usage) must NOT trigger an early reset.
+	collector.states[authA.ID] = &quotaHistoryAuthState{
+		lastSample:      now,
+		windows:         []quotaHistoryWindow{{ID: quotaHistoryWindowSevenDay, Used: 50, ResetAt: futureReset.UnixMilli()}},
+		scheduledPollAt: now.Add(-time.Minute),
+	}
+	collector.states[authB.ID] = &quotaHistoryAuthState{
+		lastSample:        now,
+		baselineAttempted: true,
+	}
+	collector.pollRequestsMu.Lock()
+	collector.manualSamples = map[string]quotaHistoryManualSample{
+		authA.ID: {
+			at:      now.Add(-5 * time.Minute),
+			windows: []quotaHistoryWindow{{ID: quotaHistoryWindowSevenDay, Used: 20, ResetAt: futureReset.UnixMilli()}},
+		},
+	}
+	collector.pollRequestsMu.Unlock()
+
+	collector.applyManualSample(context.Background(), authA, "antigravity", collector.states[authA.ID], func() quotaHistoryManualSample {
+		s, _ := collector.takeManualSample(authA.ID)
+		return s
+	}())
+	if updatedB, _ := manager.GetByID(authB.ID); len(coreauth.CooldownSnapshotForAuth(updatedB, now)) == 0 {
+		t.Fatal("stale manual sample wrongly lifted authB cooldown")
+	}
+	if collector.states[authA.ID].windows[0].Used != 50 {
+		t.Fatalf("stale manual sample overwrote usage to %v, want 50", collector.states[authA.ID].windows[0].Used)
+	}
+
+	// Fresh manual sample on an active account with due scheduledPollAt + activity advances the schedule so tick does not repoll.
+	collector.states[authA.ID].lastSample = now.Add(-15 * time.Minute)
+	collector.states[authA.ID].scheduledPollAt = now.Add(-time.Minute)
+	collector.states[authA.ID].lastActivityCount = 1
+	collector.pollRequestsMu.Lock()
+	collector.manualSamples = map[string]quotaHistoryManualSample{
+		authA.ID: {
+			at:      now,
+			windows: []quotaHistoryWindow{{ID: quotaHistoryWindowSevenDay, Used: 55, ResetAt: futureReset.UnixMilli()}},
+		},
+	}
+	collector.pollRequestsMu.Unlock()
+
+	collector.tick(context.Background())
+	if doer.total() != 0 {
+		t.Fatalf("upstream requests after fresh manual sample = %d, want 0", doer.total())
+	}
+	if !collector.states[authA.ID].scheduledPollAt.After(now) {
+		t.Fatalf("scheduledPollAt = %v, want advanced past %v", collector.states[authA.ID].scheduledPollAt, now)
+	}
+	if collector.states[authA.ID].lastActivityCount != authA.Success {
+		t.Fatalf("lastActivityCount = %d, want %d", collector.states[authA.ID].lastActivityCount, authA.Success)
+	}
+}
