@@ -372,6 +372,11 @@ func (m *Manager) chooseAntigravityAccount(auths []*Auth, active string, recent 
 	if current != nil {
 		exhausted, until := m.antigravityAccountExhausted(current, model, now)
 		if !exhausted {
+			if !recent {
+				if better := m.betterIdleAntigravityAccount(auths, current, model, now); better != "" {
+					return better, nil
+				}
+			}
 			return current.ID, nil
 		}
 		next := m.pickNextAntigravityAccount(auths, current, model, now)
@@ -443,52 +448,165 @@ func hasLongQuotaCooldownFor(auth *Auth, checkModel string, now time.Time) (bool
 	return long, next
 }
 
-// pickNextAntigravityAccount returns the best eligible account other than current.
-// Warm accounts that already publish model always outrank cold accounts whose
-// catalog is unknown (no models published yet); accounts that published a catalog
-// without model are skipped. Within each group, priority is earliest known weekly
-// reset, unknown reset, exhausted hints, and (only when current is nil) blocked
-// accounts freeing up soonest so the caller reports a cooldown.
-func (m *Manager) pickNextAntigravityAccount(auths []*Auth, current *Auth, model string, now time.Time) string {
-	const (
-		tierKnownReset = iota
-		tierUnknownReset
-		tierExhaustedHint
-		tierBlocked
-	)
-	type candidate struct {
-		id       string
-		cold     bool
-		tier     int
-		deadline time.Time
-	}
-	better := func(a, b candidate) bool {
-		// A usable account, even one with an unknown catalog, beats a blocked one:
-		// a blocked candidate is only there to report its cooldown.
-		if aBlocked, bBlocked := a.tier == tierBlocked, b.tier == tierBlocked; aBlocked != bBlocked {
-			return bBlocked
-		}
-		if a.cold != b.cold {
-			return !a.cold
-		}
-		if a.tier != b.tier {
-			return a.tier < b.tier
-		}
-		if !a.deadline.Equal(b.deadline) {
-			if a.deadline.IsZero() != b.deadline.IsZero() {
-				return !a.deadline.IsZero()
-			}
-			return a.deadline.Before(b.deadline)
-		}
-		return a.id < b.id
-	}
+const (
+	antigravityTierKnownReset = iota
+	antigravityTierUnknownReset
+	antigravityTierExhaustedHint
+	antigravityTierBlocked
+)
 
+type antigravityCandidate struct {
+	id       string
+	cold     bool
+	tier     int
+	deadline time.Time
+	limited  bool
+}
+
+func antigravityUsableCandidate(auth *Auth, cold bool, now time.Time) antigravityCandidate {
+	deadline, limited := WeeklyResetRouting(auth, now)
+	tier := antigravityTierKnownReset
+	switch {
+	case antigravityQuotaHintExhausted(auth.ID, now):
+		tier = antigravityTierExhaustedHint
+	case deadline.IsZero():
+		tier = antigravityTierUnknownReset
+	}
+	return antigravityCandidate{id: auth.ID, cold: cold, tier: tier, deadline: deadline, limited: limited}
+}
+
+// selectBestAntigravityCandidate applies the same priority rule as weekly-reset
+// routing: earliest tier (known reset -> unknown reset -> exhausted hint -> blocked),
+// then earliest effective deadline with WeeklyResetTieBand giving 5h-limited
+// accounts priority within the tie band, then warm (published catalog) over cold,
+// then lexical ID.
+func selectBestAntigravityCandidate(candidates []antigravityCandidate) (antigravityCandidate, bool) {
+	if len(candidates) == 0 {
+		return antigravityCandidate{}, false
+	}
+	bestTier := candidates[0].tier
+	for _, cand := range candidates[1:] {
+		if cand.tier < bestTier {
+			bestTier = cand.tier
+		}
+	}
+	top := make([]antigravityCandidate, 0, len(candidates))
+	for _, cand := range candidates {
+		if cand.tier == bestTier {
+			top = append(top, cand)
+		}
+	}
+	if bestTier == antigravityTierKnownReset {
+		earliest := top[0].deadline
+		for _, cand := range top[1:] {
+			if cand.deadline.Before(earliest) {
+				earliest = cand.deadline
+			}
+		}
+		band := make([]antigravityCandidate, 0, len(top))
+		limitedInBand := false
+		for _, cand := range top {
+			if !cand.deadline.After(earliest.Add(WeeklyResetTieBand)) {
+				band = append(band, cand)
+				limitedInBand = limitedInBand || cand.limited
+			}
+		}
+		var best antigravityCandidate
+		haveBest := false
+		for _, cand := range band {
+			if limitedInBand && !cand.limited {
+				continue
+			}
+			if !haveBest ||
+				cand.deadline.Before(best.deadline) ||
+				(cand.deadline.Equal(best.deadline) && !cand.cold && best.cold) ||
+				(cand.deadline.Equal(best.deadline) && cand.cold == best.cold && cand.id < best.id) {
+				best, haveBest = cand, true
+			}
+		}
+		return best, haveBest
+	}
+	best := top[0]
+	for _, cand := range top[1:] {
+		if cand.deadline.IsZero() != best.deadline.IsZero() {
+			if !cand.deadline.IsZero() {
+				best = cand
+			}
+			continue
+		}
+		if !cand.deadline.Equal(best.deadline) {
+			if cand.deadline.Before(best.deadline) {
+				best = cand
+			}
+			continue
+		}
+		if cand.cold != best.cold {
+			if !cand.cold {
+				best = cand
+			}
+			continue
+		}
+		if cand.id < best.id {
+			best = cand
+		}
+	}
+	return best, true
+}
+
+// betterIdleAntigravityAccount returns a higher-priority eligible account when
+// Antigravity has already been idle for the full isolation gap and current is
+// usable (not waiting out a short cooldown). Switching requires a strictly better
+// tier or an effective deadline ahead of current by more than WeeklyResetTieBand
+// (or a 5h-limited account within the tie band when current is not limited), so
+// accounts with nearly equal deadlines do not flap.
+func (m *Manager) betterIdleAntigravityAccount(auths []*Auth, current *Auth, model string, now time.Time) string {
+	if blocked, _, _ := isAuthBlockedForModelWithOptions(nil, current, m.antigravitySingleAccountModel(current, model), now, false); blocked {
+		return ""
+	}
+	cur := antigravityUsableCandidate(current, false, now)
+	alt, ok := m.pickNextAntigravityCandidate(auths, current, model, now)
+	if !ok || alt.tier == antigravityTierBlocked {
+		return ""
+	}
+	if alt.tier != cur.tier {
+		if alt.tier < cur.tier {
+			return alt.id
+		}
+		return ""
+	}
+	if alt.tier != antigravityTierKnownReset {
+		return ""
+	}
+	if alt.deadline.Add(WeeklyResetTieBand).Before(cur.deadline) {
+		return alt.id
+	}
+	if !alt.deadline.After(cur.deadline.Add(WeeklyResetTieBand)) && alt.limited && !cur.limited {
+		return alt.id
+	}
+	return ""
+}
+
+// pickNextAntigravityAccount returns the best eligible account other than current.
+// Accounts that published a catalog without model are skipped; cold accounts with an
+// unknown catalog remain eligible and tie-break behind warm accounts at equal priority.
+// Priority follows WeeklyResetRouting: known weekly reset (earliest effective deadline,
+// 5h-limited first within WeeklyResetTieBand), unknown reset, exhausted hints, and
+// (only when current is nil) blocked accounts freeing up soonest so the caller reports
+// a cooldown.
+func (m *Manager) pickNextAntigravityAccount(auths []*Auth, current *Auth, model string, now time.Time) string {
+	best, ok := m.pickNextAntigravityCandidate(auths, current, model, now)
+	if !ok {
+		return ""
+	}
+	return best.id
+}
+
+func (m *Manager) pickNextAntigravityCandidate(auths []*Auth, current *Auth, model string, now time.Time) (antigravityCandidate, bool) {
 	registryRef := registry.GetGlobalRegistry()
 	excludeZeroWeight := selectorExcludesZeroWeight(m.Selector())
 	hasModel := strings.TrimSpace(model) != ""
 
-	var best candidate
-	haveBest := false
+	candidates := make([]antigravityCandidate, 0, len(auths))
 	for _, auth := range auths {
 		if auth == current || isAuthDisabled(auth) || (excludeZeroWeight && authWeight(auth) <= 0) {
 			continue
@@ -506,28 +624,16 @@ func (m *Manager) pickNextAntigravityAccount(auths []*Auth, current *Auth, model
 			// with its own quota; switching to it would hop between exhausted accounts.
 			blocked, next = m.antigravityAccountExhausted(auth, model, now)
 		}
-		var cand candidate
 		if blocked {
 			if current != nil {
 				continue
 			}
-			cand = candidate{id: auth.ID, cold: cold, tier: tierBlocked, deadline: next}
-		} else {
-			deadline, _ := WeeklyResetRouting(auth, now)
-			tier := tierKnownReset
-			switch {
-			case antigravityQuotaHintExhausted(auth.ID, now):
-				tier = tierExhaustedHint
-			case deadline.IsZero():
-				tier = tierUnknownReset
-			}
-			cand = candidate{id: auth.ID, cold: cold, tier: tier, deadline: deadline}
+			candidates = append(candidates, antigravityCandidate{id: auth.ID, cold: cold, tier: antigravityTierBlocked, deadline: next})
+			continue
 		}
-		if !haveBest || better(cand, best) {
-			best, haveBest = cand, true
-		}
+		candidates = append(candidates, antigravityUsableCandidate(auth, cold, now))
 	}
-	return best.id
+	return selectBestAntigravityCandidate(candidates)
 }
 
 func (m *Manager) antigravityAuths() []*Auth {
