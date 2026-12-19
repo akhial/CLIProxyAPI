@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -230,6 +231,24 @@ func parseQuotaHistoryRange(fromRaw, toRaw string, now time.Time) (int64, int64,
 	return from, to, nil
 }
 
+// quotaHistoryAccountKey returns the grouping key for samples belonging to the
+// same account. Hashed Codex filenames embed the plan suffix
+// ("codex-<8hex>-<email>-<plan>.json"), so plan upgrades change AuthID/FileName;
+// folding them by (accountHash, email) preserves continuous history across plan
+// changes without ever merging distinct workspaces that share an email.
+func quotaHistoryAccountKey(sample quotaHistorySample) string {
+	if strings.EqualFold(strings.TrimSpace(sample.Provider), "codex") {
+		fileName := strings.TrimSpace(sample.FileName)
+		if fileName == "" {
+			fileName = strings.TrimSpace(sample.AuthID)
+		}
+		if hash, email, ok := codex.ParseHashedCredentialIdentity(fileName, sample.Email); ok {
+			return "codex:" + hash + ":" + email
+		}
+	}
+	return sample.AuthID
+}
+
 // buildQuotaHistoryAccounts groups samples by credential and window. Points are
 // sorted by time with one point per timestamp (the last recorded wins), and
 // account metadata comes from the most recent sample.
@@ -251,16 +270,17 @@ func buildQuotaHistoryAccounts(samples []quotaHistorySample) []quotaHistoryAccou
 		newestBySource  map[string]*sourceSample
 		sourcesByWindow map[string]map[string]bool
 	}
-	byAuthID := make(map[string]*accountSeries)
+	byKey := make(map[string]*accountSeries)
 	for _, sample := range samples {
-		series := byAuthID[sample.AuthID]
+		key := quotaHistoryAccountKey(sample)
+		series := byKey[key]
 		if series == nil {
 			series = &accountSeries{
 				windows:         make(map[string]*quotaHistoryWindowSeries),
 				newestBySource:  make(map[string]*sourceSample),
 				sourcesByWindow: make(map[string]map[string]bool),
 			}
-			byAuthID[sample.AuthID] = series
+			byKey[key] = series
 		}
 		// Lines of one source at the same instant are one sample.
 		newest := series.newestBySource[sample.Src]
@@ -311,8 +331,8 @@ func buildQuotaHistoryAccounts(samples []quotaHistorySample) []quotaHistoryAccou
 		}
 	}
 
-	accounts := make([]quotaHistoryAccount, 0, len(byAuthID))
-	for _, series := range byAuthID {
+	accounts := make([]quotaHistoryAccount, 0, len(byKey))
+	for _, series := range byKey {
 		account := series.account
 		account.Windows = make([]quotaHistoryWindowSeries, 0, len(series.windows))
 		for id, windowSeries := range series.windows {

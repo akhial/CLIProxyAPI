@@ -531,3 +531,108 @@ func TestPatchAuthFileFields_DeletesPluginFields(t *testing.T) {
 		t.Errorf("token = %v, want tok-123", saved["token"])
 	}
 }
+
+func TestSaveTokenRecord_MigratesSupersededCodexCredentialOnPlanUpgrade(t *testing.T) {
+	authDir := t.TempDir()
+	email := "alice@example.com"
+	accountID := "00000000-1111-2222-3333-444444444444"
+	otherAccountID := "11111111-2222-3333-4444-555555555555"
+	hash := codex.AccountIDHash(accountID)
+	otherHash := codex.AccountIDHash(otherAccountID)
+
+	oldFileName := codex.CredentialFileName(email, "pro", hash, true)
+	otherFileName := codex.CredentialFileName(email, "team", otherHash, true)
+	targetFileName := codex.CredentialFileName(email, "promax", hash, true)
+
+	oldPath := filepath.Join(authDir, oldFileName)
+	otherPath := filepath.Join(authDir, otherFileName)
+	targetPath := filepath.Join(authDir, targetFileName)
+
+	writeJSON := func(path string, payload map[string]any) {
+		t.Helper()
+		raw, errMarshal := json.Marshal(payload)
+		if errMarshal != nil {
+			t.Fatalf("marshal %s: %v", path, errMarshal)
+		}
+		if errWrite := os.WriteFile(path, raw, 0o600); errWrite != nil {
+			t.Fatalf("write %s: %v", path, errWrite)
+		}
+	}
+
+	writeJSON(oldPath, map[string]any{
+		"type":          "codex",
+		"email":         email,
+		"account_id":    accountID,
+		"plan_type":     "pro",
+		"access_token":  "old-token",
+		"refresh_token": "old-refresh",
+		"note":          "main pro account",
+		"proxy_url":     "http://127.0.0.1:8080",
+		"weight":        float64(4),
+	})
+	writeJSON(otherPath, map[string]any{
+		"type":          "codex",
+		"email":         email,
+		"account_id":    otherAccountID,
+		"plan_type":     "team",
+		"access_token":  "team-token",
+		"refresh_token": "team-refresh",
+	})
+
+	tokenStorage := &codex.CodexTokenStorage{
+		Type:         "codex",
+		Email:        email,
+		AccountID:    accountID,
+		PlanType:     "promax",
+		AccessToken:  "new-token",
+		RefreshToken: "new-refresh",
+		Expire:       "2027-01-19T07:00:49Z",
+	}
+	record := &coreauth.Auth{
+		ID:       targetFileName,
+		Provider: "codex",
+		FileName: targetFileName,
+		Storage:  tokenStorage,
+		Metadata: map[string]any{
+			"email":      email,
+			"account_id": accountID,
+			"plan_type":  "promax",
+		},
+	}
+
+	h := NewHandler(&config.Config{AuthDir: authDir}, "", nil)
+	savedPath, errSave := h.saveTokenRecord(context.Background(), record)
+	if errSave != nil {
+		t.Fatalf("saveTokenRecord error: %v", errSave)
+	}
+	if savedPath != targetPath {
+		t.Fatalf("savedPath = %s, want %s", savedPath, targetPath)
+	}
+	if _, errStat := os.Stat(oldPath); !os.IsNotExist(errStat) {
+		t.Fatalf("superseded pro credential still exists or stat failed: %v", errStat)
+	}
+	if _, errStat := os.Stat(otherPath); errStat != nil {
+		t.Fatalf("distinct workspace credential was removed or unreadable: %v", errStat)
+	}
+
+	savedRaw, errRead := os.ReadFile(targetPath)
+	if errRead != nil {
+		t.Fatalf("read upgraded credential: %v", errRead)
+	}
+	var saved map[string]any
+	if errUnmarshal := json.Unmarshal(savedRaw, &saved); errUnmarshal != nil {
+		t.Fatalf("unmarshal upgraded credential: %v", errUnmarshal)
+	}
+	for key, want := range map[string]any{
+		"access_token":  "new-token",
+		"refresh_token": "new-refresh",
+		"plan_type":     "promax",
+		"note":          "main pro account",
+		"proxy_url":     "http://127.0.0.1:8080",
+		"weight":        float64(4),
+	} {
+		if got := saved[key]; got != want {
+			t.Errorf("%s = %#v, want %#v", key, got, want)
+		}
+	}
+}

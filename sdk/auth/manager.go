@@ -148,6 +148,13 @@ func (m *Manager) Login(ctx context.Context, provider string, cfg *config.Config
 	if errLegacyXAI != nil {
 		return record, "", errLegacyXAI
 	}
+	legacyCodexCredentials, errLegacyCodex := FindMatchingLegacyCodexCredentials(ctx, m.store, record)
+	if errLegacyCodex != nil {
+		return record, "", errLegacyCodex
+	}
+	for _, legacyCodex := range legacyCodexCredentials {
+		coreauth.MergeExistingAuthMetadata(record, legacyCodex.Metadata)
+	}
 	adoptXAICredential := legacyXAICredential != nil && record != nil &&
 		strings.EqualFold(strings.TrimSpace(record.Provider), "xai") &&
 		metadataStringValue(record.Metadata, "email") == "" &&
@@ -204,6 +211,18 @@ func (m *Manager) Login(ctx context.Context, provider string, cfg *config.Config
 		}
 		if errDelete := m.store.Delete(ctx, legacyID); errDelete != nil {
 			return record, savedPath, fmt.Errorf("cliproxy auth: canonical xAI credential saved but legacy credential cleanup failed: %w", errDelete)
+		}
+	}
+	for _, legacyCodex := range legacyCodexCredentials {
+		if strings.TrimSpace(savedPath) == "" {
+			return record, "", fmt.Errorf("cliproxy auth: canonical Codex credential was not persisted; legacy credential retained")
+		}
+		legacyID := strings.TrimSpace(legacyCodex.ID)
+		if legacyID == "" {
+			legacyID = strings.TrimSpace(legacyCodex.FileName)
+		}
+		if errDelete := m.store.Delete(ctx, legacyID); errDelete != nil {
+			return record, savedPath, fmt.Errorf("cliproxy auth: canonical Codex credential saved but legacy credential cleanup failed: %w", errDelete)
 		}
 	}
 	return record, savedPath, nil

@@ -552,6 +552,7 @@ func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (s
 	var errSave error
 	var legacyClaudeCredential *coreauth.Auth
 	var legacyXAICredential *coreauth.Auth
+	var legacyCodexCredentials []*coreauth.Auth
 	var adoptXAICredential bool
 
 	store := h.tokenStoreWithBaseDir()
@@ -617,6 +618,14 @@ func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (s
 			if errLegacyXAI != nil {
 				return "", errLegacyXAI
 			}
+			var errLegacyCodex error
+			legacyCodexCredentials, errLegacyCodex = sdkAuth.FindMatchingLegacyCodexCredentials(ctx, store, record)
+			if errLegacyCodex != nil {
+				return "", errLegacyCodex
+			}
+			for _, legacyCodex := range legacyCodexCredentials {
+				coreauth.MergeExistingAuthMetadata(record, legacyCodex.Metadata)
+			}
 		}
 		adoptXAICredential = legacyXAICredential != nil &&
 			strings.EqualFold(strings.TrimSpace(record.Provider), "xai") &&
@@ -678,6 +687,18 @@ func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (s
 		}
 		if errDelete := store.Delete(ctx, legacyID); errDelete != nil {
 			return savedPath, fmt.Errorf("canonical xAI credential saved but legacy credential cleanup failed: %w", errDelete)
+		}
+	}
+	for _, legacyCodex := range legacyCodexCredentials {
+		if strings.TrimSpace(savedPath) == "" {
+			return "", fmt.Errorf("canonical Codex credential was not persisted; legacy credential retained")
+		}
+		legacyID := strings.TrimSpace(legacyCodex.ID)
+		if legacyID == "" {
+			legacyID = strings.TrimSpace(legacyCodex.FileName)
+		}
+		if errDelete := store.Delete(ctx, legacyID); errDelete != nil {
+			return savedPath, fmt.Errorf("canonical Codex credential saved but legacy credential cleanup failed: %w", errDelete)
 		}
 	}
 	if h.postAuthPersistHook != nil {
