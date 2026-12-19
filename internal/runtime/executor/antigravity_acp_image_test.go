@@ -86,7 +86,7 @@ func sampleACPImageGeneratorPayload() []byte {
 			{"name": "send_message", "description": "Send a message to another agent.", "parametersJsonSchema": {"type": "object", "properties": {"Message": {"type": "string"}}}}
 		]}]
 	}`)
-	prompt := "<Instructions>\nYou generate and edit images for the main agent with generate_image.\n- Write a detailed prompt.\n</Instructions>\n" +
+	prompt := "<Instructions>\nYou generate and edit images for the main agent with generate_image (powered by Nano Banana).\n- Write a detailed prompt.\n</Instructions>\n" +
 		"<user_information>\nThe USER's OS version is linux.\nApp Data Directory: /fixture/app\nConversation ID: " + acpImageGeneratorConv + "\nArtifact Directory Path: /fixture/app/brain/" + acpImageGeneratorConv + "\n</user_information>\n" +
 		"<subagent_reminder>\nYou are running as a subagent, invoked by a caller agent (name: \"parent\", id: \"" + acpImageParentConv + "\"). You MUST use send_message.\n</subagent_reminder>"
 	_ = doc.Set("systemInstruction.parts.0.text", prompt)
