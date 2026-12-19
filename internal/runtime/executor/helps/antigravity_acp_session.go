@@ -307,7 +307,8 @@ func randomACPSessionID() string {
 func resolveACPUserAgent(doc *ojson.Doc, opts executor.Options, caller, authID string) string {
 	if opts.Headers != nil {
 		if incoming := strings.TrimSpace(opts.Headers.Get("User-Agent")); incoming != "" {
-			if strings.HasPrefix(strings.ToLower(incoming), "antigravity/") {
+			lower := strings.ToLower(incoming)
+			if strings.HasPrefix(lower, "antigravity/") && !strings.Contains(lower, "auth_method=gateway") {
 				return incoming
 			}
 		}

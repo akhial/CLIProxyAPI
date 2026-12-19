@@ -27,6 +27,12 @@ Backend stack:
 4. `feat(openai): provider-scoped Codex model catalog`: `GET /v1/models?provider=codex`
    (Codex client format) lists only Codex-registered models under their native
    names. Codex clients set `model_catalog_url` to that URL.
+5. `feat(antigravity): provider-scoped Gemini catalog and ACP gateway thinking fix`:
+   `GET /antigravity/v1beta/models` lists only Antigravity's concrete suffixed
+   non-tiered Gemini thinking variants so `agy` 1.6.1+ configured with
+   `AGY_LLM_GATEWAY_URL` discovers live catalog models (such as `gemini-helium`)
+   cleanly, and preserves each suffixed variant's true `thinkingLevel` when `agy`
+   falls back to a static numeric `thinkingBudget`.
 
 UI stack:
 1. `style(shell): prox brand and neutral black dark theme`: almost all in `src/styles/fork.scss`.
@@ -193,13 +199,15 @@ Backend:
 | `internal/config/config_types.go`, `config.example.yaml` | Docs for the new strategy only. |
 | `sdk/api/handlers/openai/openai_handlers.go` | In `OpenAIModels`, the Codex-client branch passes the response through `filterCodexClientModelsByProvider` when `?provider=` is set. |
 | `sdk/api/handlers/openai/codex_client_models.go`, `…_test.go` | `filterCodexClientModelsByProvider` and `TestOpenAIModelsProviderCatalog`. |
+| `internal/api/server_routes.go` | Calls `s.registerAntigravityRoutes(geminiHandlers)` right after `/v1beta` (implemented in `server_antigravity_models.go` and `sdk/api/handlers/gemini/antigravity_models.go`). |
+| `internal/runtime/executor/helps/antigravity_thinking.go` | `AntigravityRequestModel.ForceApplyLevel` so `ApplyAntigravityRequestThinkingDoc` applies an ACP suffixed-variant thinking level even when `MaxOutputTokens` is unset. |
 | `sdk/api/handlers/handlers_execution.go`, `handlers_stream.go` | `filterAntigravityACPProviders` runs right before each `AuthManager.Execute`/`ExecuteCount`/`ExecuteStream` call, after upstream's early diversions (route plugin executor and, since v8.1.6, the Home local-executor `grant` block), so only the AuthManager path drops Antigravity for non-ACP requests. |
 | `sdk/cliproxy/auth/conductor_execution.go` | `VerifyInference` asks the executor's `RejectVerifyInference` before resolving the route model. |
 | `sdk/cliproxy/auth/selector.go`, `scheduler.go`, `conductor_lifecycle.go`, `internal/api/handlers/management/auth_files.go` (#17) | Expiry checks in `isAuthBlockedForModelWithOptions`, `SessionBindingForRequest` (the session-rebind check since v8.1.24), `isCredentialBlocked`, `demoteExpiredTokensLocked` (since v8.1.30 upstream scans only once `nextTokenExpiry` passes; the fork's skip re-tracks only a future expiry, so expired lazy tokens don't force a scan on every pick), `isOrphanedAuthUnavailable`, and `isPersistentAuthFailure` skip a credential for which `antigravityAllowsExpiredOnDemandRefresh` / `AntigravityAllowsExpiredOnDemandRefresh` (in the fork's `antigravity_ondemand_refresh.go`) holds: lazy refresh mode only. |
 | `sdk/cliproxy/auth/conductor_cooldown.go`, `conductor.go` (#17) | `storeAntigravityLazyRefresh(cfg)` right after `m.runtimeConfig.Store` in `setConfigSnapshotLocked`, and `(nil)` in `NewManager`. It reads lazy mode from upstream's `RefreshPolicyForConfig` (since v8.1.24). |
 | `sdk/cliproxy/auth/conductor_execution.go`, `conductor_refresh.go`, `conductor_cooldown.go`, `conductor_selection.go`, `conductor_inflight.go`, `conductor.go` (single account) | `pickNextMixedWithLazyDiscovery` calls `pickNextMixedGuarded` in place of both `pickNextMixed` calls and returns early on `isRequestStopError(errPick)`. `EnsureLazyAntigravityCatalog` invokes the resolver through `runAntigravityDiscovery`. `recordRefreshFailure` calls `haltAntigravitySingleAccountOnRefreshError` first. `markResult` calls `observeAntigravitySingleAccountResult(result)` right after the `antigravityTargetRejected` check. `HasAlternativeTargetForModel` checks `antigravityQueryExclusions` (read-only) and skips the excluded accounts. `inFlightScope.end` calls `observeAntigravityInFlightEnd` before decrementing in-flight counts (wired in `beginInFlight`). `Manager.antigravityGuard` field. The logic lives in the fork's `antigravity_single_account.go`. `internal/config/config_types.go`: `AntigravityConfig.SingleAccount`. The quota collector (fork file) gates Antigravity polls via `AntigravityQuotaPollAllowed` / `NoteAntigravityQuotaPollDone`, rechecks a rate-limited active account via `AntigravityQuotaRecheckDue` + `RefreshAntigravityForQuotaRecheck`, and propagates early Antigravity quota resets pool-wide via `ResetAntigravityQuotaPool`. |
 | `sdk/cliproxy/service_models.go` (#17) | In lazy refresh mode, a cold-start Antigravity credential with an expired token and no stored hints registers the static Gemini catalog. |
-| `sdk/auth/antigravity_models.go`, `sdk/cliproxy/auth/antigravity_model_enums.go`, `sdk/cliproxy/antigravity_models.go`, `internal/runtime/executor/antigravity_executor_request.go`, `antigravity_executor_execute.go` (ACP image generation) | `AntigravityTieredModelConfig.ImageGeneration` carries the catalog's `imageGenerationModelIds` through parsing, persistence, snapshots and both converters. `antigravityModelsAndCandidatesForHintsWithConfig` calls `appendAntigravityACPFallbackModels` right after the OAuth aliases. `prepareAntigravityRequest` passes each credential's model through `helps.SelectAntigravityACPCatalogModel`. `Execute` keeps ACP image requests (`helps.IsAntigravityACPImageRequest`) off `executeClaudeNonStream` and skips their thinking. In `buildRequestForModelDocRouted`, `acpMeta.IsImage` strips the output limit like a title and keeps the agent key order (`isAntigravityOrderedRequestType` includes `image_gen`); `geminiToAntigravityDocForAuthWithACP` treats it as an image model and does not promote ACP requests to `custom_agent`. |
+| `sdk/auth/antigravity_models.go`, `sdk/cliproxy/auth/antigravity_model_enums.go`, `sdk/cliproxy/antigravity_models.go`, `internal/runtime/executor/antigravity_executor_request.go`, `antigravity_executor_execute.go` (ACP image generation & gateway catalog) | `AntigravityTieredModelConfig.ImageGeneration` carries the catalog's `imageGenerationModelIds` through parsing, persistence, snapshots and both converters. `antigravityModelsAndCandidatesForHintsWithConfig` calls `appendAntigravityACPFallbackModels` right after the OAuth aliases. `prepareAntigravityRequest` passes each credential's model (with `req.Model`, `baseModel`, and `source`) through `helps.SelectAntigravityACPCatalogModel`, which also keeps gateway-mode suffixed Gemini variants (such as `gemini-helium-xhigh`) at their true catalog `thinkingLevel` instead of downgrading via `thinkingBudget` fallback. `Execute` keeps ACP image requests (`helps.IsAntigravityACPImageRequest`) off `executeClaudeNonStream` and skips their thinking. In `buildRequestForModelDocRouted`, `acpMeta.IsImage` strips the output limit like a title and keeps the agent key order (`isAntigravityOrderedRequestType` includes `image_gen`); `geminiToAntigravityDocForAuthWithACP` treats it as an image model and does not promote ACP requests to `custom_agent`. |
 | `internal/runtime/executor/antigravity_executor_auth.go` (#17) | `antigravityNeedsAccessTokenRefresh` also refreshes a token a 401 rejected (`auth.RejectedAccessToken`), ahead of upstream's `AntigravityRequestTokenReady`. |
 | `internal/misc/antigravity_version.go`, `antigravity_version_test.go`, `sdk/auth/antigravity_models.go` (#21) | Service User-Agents use the agy CLI form (`antigravityServiceUserAgent`, darwin/arm64 by default) instead of upstream's Hub one, so upstream's Hub User-Agent tests are dropped for `TestAntigravityServiceUserAgentsUseCLIForm`; keep upstream's `antigravityFallbackVersion` bumps. Antigravity transports offer ALPN `http/1.1` (`misc.AntigravityNextProtos`) through `configureAntigravityHTTP11Transport`; since v8.1.24 the OAuth refresh client is upstream's `sdkauth.AntigravityOAuthClient`, which uses it. |
 | `internal/runtime/executor/antigravity_executor_credits.go` | `newAntigravityStatusErrWithHeaders` marks `http.StatusNotFound` as `requestScoped = true` so transient Cloud Code 404s do not trigger a 12-hour model cooldown (explicit `model_not_found` errors still cool down via `isExplicitModelNotFoundError`). |
@@ -443,6 +451,19 @@ Older images stay local until pruned, so rolling back the image is instant.
   …). ACP turns use it as is; `TestAntigravityACPBareGeminiFamilyResolves` pins it
   (xhigh still goes out as numeric `100`). Upstream's own tests for it send non-ACP
   requests and are dropped.
+- `GET /antigravity/v1beta/models` (mounted alongside `POST`/`GET
+  /antigravity/v1beta/models/*action`) serves only Antigravity-registered concrete
+  suffixed non-tiered Gemini thinking variants, dropping stale single-variant static
+  fallbacks whenever at least one multi-variant probed family is present. Clients
+  running `agy` 1.6.1+ in `gemini-api-key` mode set `AGY_LLM_GATEWAY_URL=<proxy>/antigravity`
+  and `AGY_LLM_GATEWAY_API_KEY=<key>` so `agy` discovers live models (such as
+  `gemini-helium`) and groups variants into `thought_level` options while keeping
+  inference on `GOOGLE_GEMINI_BASE_URL`. Because `agy` 1.6.1 sends a numeric
+  `thinkingBudget` fallback (`1024`/`4096`) without `thinkingLevel` for suffixed
+  catalog models unknown to its built-in table, `SelectAntigravityACPCatalogModel`
+  preserves the requested variant and applies its catalog `thinkingLevel` (numeric
+  `100` for `xhigh`); `resolveACPUserAgent` also refuses to forward an incoming
+  `auth_method=gateway` User-Agent upstream.
 - `oauth.providers.antigravity.gzip-request-min-bytes` (upstream, since v8.1.13; unset
   or `-1` = off) gzips `generateContent`/`streamGenerateContent` bodies of at least that
   many bytes when that saves more than 1/16, and replays uncompressed on a 415. `0`

@@ -8,6 +8,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitycatalog"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -277,26 +278,102 @@ func acpDeclaresTool(doc *ojson.Doc, name string) bool {
 // SelectAntigravityACPCatalogModel replaces a model API-key agy asked for in
 // place of an account catalog entry with the catalog model native agy uses,
 // at that model's catalog thinking level (none for image generation).
-func SelectAntigravityACPCatalogModel(ctx context.Context, cfg *config.Config, account *auth.Auth, model AntigravityRequestModel, opts executor.Options, isImage bool) AntigravityRequestModel {
-	requested := model.ID
+//
+// In gateway mode, agy 1.6.1 also sends unknown suffixed catalog variants such
+// as gemini-helium-{low,medium,high,xhigh} with a numeric thinkingBudget
+// fallback instead of thinkingLevel; keep the requested variant and apply its
+// catalog thinking level so ConvertBudgetToLevel cannot downgrade it.
+func SelectAntigravityACPCatalogModel(ctx context.Context, cfg *config.Config, account *auth.Auth, model AntigravityRequestModel, reqModel, baseModel string, source []byte, opts executor.Options, isImage bool) AntigravityRequestModel {
+	requested := strings.TrimSpace(baseModel)
+	if requested == "" {
+		requested = model.ID
+	}
+	requestedHasSuffix := thinking.ParseSuffix(reqModel).HasSuffix
 	if raw, ok := opts.Metadata[executor.RequestedModelMetadataKey].(string); ok && strings.TrimSpace(raw) != "" {
-		requested = thinking.ParseSuffix(raw).ModelName
+		parsed := thinking.ParseSuffix(raw)
+		requested = parsed.ModelName
+		requestedHasSuffix = requestedHasSuffix || parsed.HasSuffix
 	}
-	target := AntigravityACPCatalogModel(requested, model.TieredModelIDs)
-	if target == "" || strings.EqualFold(target, model.ID) {
-		return model
-	}
-	selection := auth.SelectAntigravityModel(ctx, account, target, "", cfg)
-	out := AntigravityRequestModel{AntigravityModelSelection: selection}
-	if isImage {
+	if target := AntigravityACPCatalogModel(requested, model.TieredModelIDs); target != "" && !strings.EqualFold(target, model.ID) {
+		selection := auth.SelectAntigravityModel(ctx, account, target, "", cfg)
+		out := AntigravityRequestModel{AntigravityModelSelection: selection}
+		if isImage {
+			return out
+		}
+		out.Level = thinking.ThinkingLevel(selection.ModelThinkingLevel)
+		if out.MaxOutputTokens <= 0 {
+			// Catalog models outside a thinking group carry their limit in the registry.
+			if info := registry.LookupModelInfo(selection.ID, "antigravity"); info != nil {
+				out.MaxOutputTokens = info.MaxCompletionTokens
+			}
+		}
 		return out
 	}
-	out.Level = thinking.ThinkingLevel(selection.ModelThinkingLevel)
+
+	if isImage || requestedHasSuffix {
+		return model
+	}
+	_, variant, ok := antigravitycatalog.BareGeminiFamilyID(requested)
+	if !ok || variant == "" || variant == "tiered" {
+		return model
+	}
+	if !acpSourceUsesThinkingBudgetFallback(source) {
+		return model
+	}
+
+	targetModel := strings.TrimSpace(baseModel)
+	if targetModel == "" {
+		targetModel = requested
+	}
+	selection := auth.SelectAntigravityModel(ctx, account, targetModel, variant, cfg)
+	level := antigravitycatalog.NormalizeThinkingLevelString(selection.ModelThinkingLevel)
+	if level == "" {
+		level = variant
+	}
+	out := AntigravityRequestModel{
+		AntigravityModelSelection: selection,
+		Level:                     thinking.ThinkingLevel(level),
+		ForceApplyLevel:           true,
+	}
 	if out.MaxOutputTokens <= 0 {
-		// Catalog models outside a thinking group carry their limit in the registry.
-		if info := registry.LookupModelInfo(selection.ID, "antigravity"); info != nil {
+		if info := registry.LookupModelInfo(selection.ID, "antigravity"); info != nil && info.MaxCompletionTokens > 0 {
 			out.MaxOutputTokens = info.MaxCompletionTokens
 		}
 	}
 	return out
+}
+
+// acpSourceUsesThinkingBudgetFallback reports whether a Gemini/Antigravity ACP
+// request carries a positive numeric thinkingBudget without an explicit
+// thinkingLevel, matching agy 1.6.1's fallback for unknown gateway models.
+func acpSourceUsesThinkingBudgetFallback(source []byte) bool {
+	if len(source) == 0 || !ojson.ValidBytes(source) {
+		return false
+	}
+	root := ojson.ParseBytes(source)
+	if req := root.Get("request"); req.IsObject() {
+		root = req
+	}
+	prefixes := []string{
+		"generationConfig.thinkingConfig",
+		"generationConfig.thinking_config",
+		"generation_config.thinking_config",
+		"generation_config.thinkingConfig",
+	}
+	hasBudget := false
+	for _, prefix := range prefixes {
+		for _, levelKey := range []string{"thinkingLevel", "thinking_level"} {
+			v := root.Get(prefix + "." + levelKey)
+			if v.Type == ojson.Number || (v.Type == ojson.String && strings.TrimSpace(v.Str) != "") {
+				return false
+			}
+		}
+		for _, budgetKey := range []string{"thinkingBudget", "thinking_budget"} {
+			v := root.Get(prefix + "." + budgetKey)
+			if v.Type == ojson.Number && v.Int() > 0 {
+				hasBudget = true
+			}
+		}
+	}
+	return hasBudget
 }
