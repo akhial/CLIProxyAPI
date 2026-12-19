@@ -107,13 +107,8 @@ func (c *acpSessionCorrelator) takeSearch(key string) string {
 	return id
 }
 
-func isACPFlashLiteModel(opts executor.Options, baseModel string) bool {
-	model := strings.TrimPrefix(PayloadRequestedModel(opts, baseModel), "models/")
-	return strings.HasPrefix(model, "gemini-") && (strings.HasSuffix(model, "-flash-lite") || strings.HasSuffix(model, "-flash-lite-preview"))
-}
-
 // IsAntigravityACPSearchRequest identifies agy's standalone tool call after ACP validation.
-func IsAntigravityACPSearchRequest(baseModel string, source []byte, opts executor.Options) bool {
-	return isACPFlashLiteModel(opts, baseModel) && strings.TrimSpace(opts.Headers.Get(acpConversationHeader)) == "" &&
+func IsAntigravityACPSearchRequest(source []byte, opts executor.Options) bool {
+	return strings.TrimSpace(opts.Headers.Get(acpConversationHeader)) == "" &&
 		acpSearchKey(ojson.ParseBytes(source), acpCallerKey(opts.Metadata)) != ""
 }

@@ -401,9 +401,8 @@ func ValidateAntigravityACPRequest(baseModel string, req executor.Request, opts 
 	if agyConversationIDResult(parsed) != "" || isAntigravityACPTitleResult(parsed) {
 		return nil
 	}
-	// Gateway mode uses the catalog Flash Lite ID, API-key mode its fallback.
-	if key := acpSearchKey(parsed, acpCallerKey(opts.Metadata)); key != "" &&
-		isACPFlashLiteModel(opts, baseModel) && defaultACPSessionCorrelator.hasSearch(key) {
+	// Gateway mode can name a different Gemini model for this tool call.
+	if key := acpSearchKey(parsed, acpCallerKey(opts.Metadata)); key != "" && defaultACPSessionCorrelator.hasSearch(key) {
 		return nil
 	}
 	// generate_image carries no conversation; accept it right after the
