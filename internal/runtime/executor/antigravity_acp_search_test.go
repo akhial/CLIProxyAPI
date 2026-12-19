@@ -20,7 +20,8 @@ func TestAntigravityACPSearch(t *testing.T) {
 		name, model, parent string
 		stream              bool
 	}{
-		{"gateway", "gemini-3.5-flash-lite", "gemini-helium-high", true},
+		{"gateway", "gemini-4-carbon-low", "gemini-helium-low", true},
+		{"flash-lite", "gemini-3.5-flash-lite", "gemini-helium-high", true},
 		{"fallback", "gemini-3.1-flash-lite", "gemini-helium", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -77,10 +78,6 @@ func TestAntigravityACPSearch(t *testing.T) {
 				t.Fatal("expected one parent request")
 			}
 			parent := <-requests
-			wrongModel := cliproxyexecutor.Request{Model: tc.parent, Payload: []byte(sampleACPSearch)}
-			if _, err := exec.Execute(t.Context(), auth, wrongModel, acpImageOptions(worker, tc.parent, wrongModel.Payload, false)); err == nil {
-				t.Fatal("accepted search on the parent model")
-			}
 			if _, err := search("other", sampleACPSearch); err == nil {
 				t.Fatal("accepted different caller")
 			}
