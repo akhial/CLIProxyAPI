@@ -32,15 +32,27 @@ const (
 	quotaHistoryRecentSessions = 48 * time.Hour
 )
 
-// quotaHistoryPlanUnits is a plan's weekly quota in Pro weeks: Pro 1, Max 5, Ultra 10.
+// quotaHistoryPlanUnits is a plan's weekly quota in baseline weeks:
+// Claude: Pro 1, Max 5, Ultra 10.
+// Codex: Plus/Team 1, Pro 100 (prolite) 5, Pro 200 (pro) 10, Pro 500 (promax) 25.
 // Unknown plans count as 1.
 func quotaHistoryPlanUnits(provider, plan string) float64 {
-	if provider == "claude" {
+	switch provider {
+	case "claude":
 		switch plan {
 		case "max5", "max":
 			return 5
 		case "max20":
 			return 10
+		}
+	case "codex":
+		switch plan {
+		case "prolite", "pro-lite", "pro_lite":
+			return 5
+		case "pro":
+			return 10
+		case "promax", "pro-max", "pro_max":
+			return 25
 		}
 	}
 	return 1
@@ -54,6 +66,7 @@ func computeQuotaHistoryRoutingStats(samples []quotaHistorySample, now time.Time
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].T < sorted[j].T })
 
 	type account struct {
+		authID         string
 		provider, plan string
 		samples        []quotaHistorySample
 	}
@@ -63,12 +76,14 @@ func computeQuotaHistoryRoutingStats(samples []quotaHistorySample, now time.Time
 		if sample.AuthID == "" || sample.T > now.UnixMilli() {
 			continue
 		}
-		entry := accounts[sample.AuthID]
+		key := quotaHistoryAccountKey(sample)
+		entry := accounts[key]
 		if entry == nil {
 			entry = &account{}
-			accounts[sample.AuthID] = entry
-			order = append(order, sample.AuthID)
+			accounts[key] = entry
+			order = append(order, key)
 		}
+		entry.authID = sample.AuthID
 		entry.provider = sample.Provider
 		if sample.Plan != "" {
 			entry.plan = sample.Plan
@@ -76,12 +91,12 @@ func computeQuotaHistoryRoutingStats(samples []quotaHistorySample, now time.Time
 		entry.samples = append(entry.samples, sample)
 	}
 
-	// The pool's traffic per provider, in Pro weeks per hour.
+	// The pool's traffic per provider, in baseline weeks per hour.
 	burn := make(map[string]float64)
 	drainFrom := now.Add(-quotaHistoryDrainWindow)
 	earliest := now
-	for _, id := range order {
-		entry := accounts[id]
+	for _, key := range order {
+		entry := accounts[key]
 		if first := time.UnixMilli(entry.samples[0].T); first.Before(earliest) {
 			earliest = first
 		}
@@ -95,26 +110,26 @@ func computeQuotaHistoryRoutingStats(samples []quotaHistorySample, now time.Time
 
 	shares := make(map[string]float64)
 	sharesByPlan := make(map[[2]string][]float64)
-	for _, id := range order {
-		entry := accounts[id]
+	for _, key := range order {
+		entry := accounts[key]
 		if share, ok := quotaHistorySessionShare(entry.samples, now); ok {
-			shares[id] = share
-			key := [2]string{entry.provider, entry.plan}
-			sharesByPlan[key] = append(sharesByPlan[key], share)
+			shares[key] = share
+			planKey := [2]string{entry.provider, entry.plan}
+			sharesByPlan[planKey] = append(sharesByPlan[planKey], share)
 		}
 	}
 
 	stats := make(map[string]coreauth.RoutingStats, len(order))
-	for _, id := range order {
-		entry := accounts[id]
-		share, ok := shares[id]
+	for _, key := range order {
+		entry := accounts[key]
+		share, ok := shares[key]
 		if !ok {
 			// A credential without a measured window borrows its plan's.
 			if others := sharesByPlan[[2]string{entry.provider, entry.plan}]; len(others) > 0 {
 				share = quotaHistoryMedian(others)
 			}
 		}
-		stats[id] = coreauth.RoutingStats{
+		stats[entry.authID] = coreauth.RoutingStats{
 			SessionSharePercent: share,
 			DrainPercentPerHour: burn[entry.provider] / span.Hours() * 100 / quotaHistoryPlanUnits(entry.provider, entry.plan),
 		}

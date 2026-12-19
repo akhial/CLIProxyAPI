@@ -182,6 +182,47 @@ func TestIsClaudeResetClaim(t *testing.T) {
 	}
 }
 
+func TestIsCodexUsageReadAndResetClaim(t *testing.T) {
+	for raw, want := range map[string]bool{
+		"https://chatgpt.com/backend-api/wham/usage":       true,
+		"https://CHATGPT.COM/backend-api/wham/usage/":      true,
+		"https://chatgpt.com/backend-api/wham/usage?x=1":   true,
+		"https://example.com/backend-api/wham/usage":       false,
+		"https://chatgpt.com/backend-api/wham/usage/extra": false,
+	} {
+		parsed, errParse := url.Parse(raw)
+		if errParse != nil {
+			t.Fatal(errParse)
+		}
+		if got := isCodexUsageRead(http.MethodGet, parsed); got != want {
+			t.Errorf("GET %s = %v, want %v", raw, got, want)
+		}
+	}
+	usageURL, _ := url.Parse("https://chatgpt.com/backend-api/wham/usage")
+	if isCodexUsageRead(http.MethodPost, usageURL) {
+		t.Error("POST counted as a Codex usage read")
+	}
+
+	for raw, want := range map[string]bool{
+		"https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume":  true,
+		"https://CHATGPT.COM/backend-api/wham/rate-limit-reset-credits/consume/": true,
+		"https://chatgpt.com/backend-api/wham/rate-limit-reset-credits":          false,
+		"https://example.com/backend-api/wham/rate-limit-reset-credits/consume":  false,
+	} {
+		parsed, errParse := url.Parse(raw)
+		if errParse != nil {
+			t.Fatal(errParse)
+		}
+		if got := isCodexResetClaim(http.MethodPost, parsed); got != want {
+			t.Errorf("POST %s = %v, want %v", raw, got, want)
+		}
+	}
+	resetURL, _ := url.Parse("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume")
+	if isCodexResetClaim(http.MethodGet, resetURL) {
+		t.Error("GET counted as a Codex reset claim")
+	}
+}
+
 func TestAddQuotaHistoryResetGrants(t *testing.T) {
 	store := newQuotaHistoryResetStore(t.TempDir())
 	if errPut := store.Put("a", claudeResetGrants{CheckedAt: 1, Eligible: true, Grants: []claudeResetGrant{{ID: "g"}}}, 0); errPut != nil {
