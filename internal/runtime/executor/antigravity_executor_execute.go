@@ -267,8 +267,11 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	doc := ojson.NewDoc(translated)
 	incomingContToken := helps.ExtractAntigravityRequestContinuationTokenDoc(doc)
 	isContinuationReq := incomingContToken != ""
-	// Native image_gen calls carry no thinking config.
-	if !isContinuationReq && !isACPImage {
+	if prepared.acpSearch && len(opts.OriginalRequest) == 0 {
+		opts.OriginalRequest = originalPayload
+	}
+	// Native image and search calls carry no thinking config.
+	if !isContinuationReq && !isACPImage && !prepared.acpSearch {
 		if errThinking := helps.ApplyAntigravityRequestThinkingDoc(doc, req, opts, selection); errThinking != nil {
 			return resp, errThinking
 		}
@@ -814,6 +817,7 @@ unaryLegLoop:
 	if helps.ApplyPatchTranslationError(param) != nil || len(converted) == 0 {
 		return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
 	}
+	helps.RecordAntigravityACPSearchCalls(opts, translated, converted)
 	if errPayload, okErr := helps.TranslatedClaudeErrorPayload(responseFormat, converted); okErr {
 		err = newGeminiTranslatedClaudeErrorStatusErr(errPayload)
 		antiDetail := helps.ParseAntigravityUsage(bodyBytes)
@@ -1644,6 +1648,7 @@ claudeLegLoop:
 	if helps.ApplyPatchTranslationError(param) != nil || len(converted) == 0 {
 		return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
 	}
+	helps.RecordAntigravityACPSearchCalls(opts, translated, converted)
 	if errPayload, okErr := helps.TranslatedClaudeErrorPayload(responseFormat, converted); okErr {
 		err = newGeminiTranslatedClaudeErrorStatusErr(errPayload)
 		antiDetail := helps.ParseAntigravityUsage(resp.Payload)
