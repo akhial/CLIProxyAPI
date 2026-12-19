@@ -168,7 +168,7 @@ func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, aut
 	}
 	useCredits := !countTokens && antigravityShouldBypassShortCooldown(ctx, e.cfg)
 	isACPImage := helps.IsAntigravityACPImageRequest(req, opts)
-	prepared.acpSearch = helps.IsAntigravityACPSearchRequest(baseModel, source, opts)
+	prepared.acpSearch = helps.IsAntigravityACPSearchRequest(source, opts)
 	if prepared.acpSearch && (stream || countTokens) {
 		return prepared, cliproxyauth.NewRequestScopedError("antigravity: ACP search requires generateContent", http.StatusBadRequest)
 	}
@@ -187,8 +187,12 @@ func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, aut
 		// than a numeric thinkingBudget fallback for suffixed gateway models.
 		model = helps.SelectAntigravityACPCatalogModel(translateCtx, e.cfg, credential, model, req.Model, baseModel, source, opts, isACPImage)
 		if prepared.acpSearch {
+			// Like title calls, gateway searches can arrive on a placeholder
+			// (e.g. gemini-4-carbon-low). Check the actual Flash Lite target.
+			target := helps.AntigravityACPTitleModel(model.TieredModelIDs)
+			model = helps.AntigravityRequestModel{AntigravityModelSelection: cliproxyauth.SelectAntigravityModel(translateCtx, credential, target, "", e.cfg)}
 			supported := model.WebSearch || (!model.WebSearchExplicit && registry.AntigravityStaticModelOrVariantSupportsWebSearch(model.ID))
-			if info, ok := cliproxyauth.ResolvedModelInfo(req); ok && info != nil && info.NativeCapabilities != nil && info.NativeCapabilities.WebSearch != nil && !*info.NativeCapabilities.WebSearch {
+			if info, ok := cliproxyauth.ResolvedModelInfo(req); model.ID == baseModel && ok && info != nil && info.NativeCapabilities != nil && info.NativeCapabilities.WebSearch != nil && !*info.NativeCapabilities.WebSearch {
 				supported = false
 			}
 			if !supported {
