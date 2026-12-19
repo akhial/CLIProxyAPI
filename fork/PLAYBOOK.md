@@ -69,7 +69,9 @@ Its `README.md` records the running version and the latest backup.
   scratch worktree). Backend Antigravity ones go in the
   `test(antigravity): drop upstream tests …` commit above #15–#19 and in
   `fork/dropped-upstream-tests.tsv` (a fork commit lower down would conflict with
-  #15–#19 on every rebase); on a rebase conflict in one of them, keep it deleted. Others
+  #15–#19 on every rebase); on a rebase conflict in one of them, keep it deleted. When
+  only one subtest sends a non-ACP request, drop just that subtest (listed as
+  `Test/subtest`). Others
   go in the fork commit that owns the behaviour, said in its commit message. A test
   whose premise is only a changed default may instead set that default explicitly
   (`TestAntigravityPoolOwnership` turns pooling off). Never delete, skip or weaken a
@@ -193,7 +195,7 @@ Backend:
 | `sdk/api/handlers/openai/codex_client_models.go`, `…_test.go` | `filterCodexClientModelsByProvider` and `TestOpenAIModelsProviderCatalog`. |
 | `sdk/api/handlers/handlers_execution.go`, `handlers_stream.go` | `filterAntigravityACPProviders` runs right before each `AuthManager.Execute`/`ExecuteCount`/`ExecuteStream` call, after upstream's early diversions (route plugin executor and, since v8.1.6, the Home local-executor `grant` block), so only the AuthManager path drops Antigravity for non-ACP requests. |
 | `sdk/cliproxy/auth/conductor_execution.go` | `VerifyInference` asks the executor's `RejectVerifyInference` before resolving the route model. |
-| `sdk/cliproxy/auth/selector.go`, `scheduler.go`, `conductor_lifecycle.go`, `internal/api/handlers/management/auth_files.go` (#17) | Expiry checks in `isAuthBlockedForModelWithOptions`, `SessionBindingForRequest` (the session-rebind check since v8.1.24), `isCredentialBlocked`, `demoteExpiredTokensLocked`, `isOrphanedAuthUnavailable`, and `isPersistentAuthFailure` skip a credential for which `antigravityAllowsExpiredOnDemandRefresh` / `AntigravityAllowsExpiredOnDemandRefresh` (in the fork's `antigravity_ondemand_refresh.go`) holds: lazy refresh mode only. |
+| `sdk/cliproxy/auth/selector.go`, `scheduler.go`, `conductor_lifecycle.go`, `internal/api/handlers/management/auth_files.go` (#17) | Expiry checks in `isAuthBlockedForModelWithOptions`, `SessionBindingForRequest` (the session-rebind check since v8.1.24), `isCredentialBlocked`, `demoteExpiredTokensLocked` (since v8.1.30 upstream scans only once `nextTokenExpiry` passes; the fork's skip re-tracks only a future expiry, so expired lazy tokens don't force a scan on every pick), `isOrphanedAuthUnavailable`, and `isPersistentAuthFailure` skip a credential for which `antigravityAllowsExpiredOnDemandRefresh` / `AntigravityAllowsExpiredOnDemandRefresh` (in the fork's `antigravity_ondemand_refresh.go`) holds: lazy refresh mode only. |
 | `sdk/cliproxy/auth/conductor_cooldown.go`, `conductor.go` (#17) | `storeAntigravityLazyRefresh(cfg)` right after `m.runtimeConfig.Store` in `setConfigSnapshotLocked`, and `(nil)` in `NewManager`. It reads lazy mode from upstream's `RefreshPolicyForConfig` (since v8.1.24). |
 | `sdk/cliproxy/auth/conductor_execution.go`, `conductor_refresh.go`, `conductor_cooldown.go`, `conductor_selection.go`, `conductor_inflight.go`, `conductor.go` (single account) | `pickNextMixedWithLazyDiscovery` calls `pickNextMixedGuarded` in place of both `pickNextMixed` calls and returns early on `isRequestStopError(errPick)`. `EnsureLazyAntigravityCatalog` invokes the resolver through `runAntigravityDiscovery`. `recordRefreshFailure` calls `haltAntigravitySingleAccountOnRefreshError` first. `markResult` calls `observeAntigravitySingleAccountResult(result)` right after the `antigravityTargetRejected` check. `HasAlternativeTargetForModel` checks `antigravityQueryExclusions` (read-only) and skips the excluded accounts. `inFlightScope.end` calls `observeAntigravityInFlightEnd` before decrementing in-flight counts (wired in `beginInFlight`). `Manager.antigravityGuard` field. The logic lives in the fork's `antigravity_single_account.go`. `internal/config/config_types.go`: `AntigravityConfig.SingleAccount`. The quota collector (fork file) gates Antigravity polls via `AntigravityQuotaPollAllowed` / `NoteAntigravityQuotaPollDone`, rechecks a rate-limited active account via `AntigravityQuotaRecheckDue` + `RefreshAntigravityForQuotaRecheck`, and propagates early Antigravity quota resets pool-wide via `ResetAntigravityQuotaPool`. |
 | `sdk/cliproxy/service_models.go` (#17) | In lazy refresh mode, a cold-start Antigravity credential with an expired token and no stored hints registers the static Gemini catalog. |
@@ -201,6 +203,7 @@ Backend:
 | `internal/runtime/executor/antigravity_executor_auth.go` (#17) | `antigravityNeedsAccessTokenRefresh` also refreshes a token a 401 rejected (`auth.RejectedAccessToken`), ahead of upstream's `AntigravityRequestTokenReady`. |
 | `internal/misc/antigravity_version.go`, `antigravity_version_test.go`, `sdk/auth/antigravity_models.go` (#21) | Service User-Agents use the agy CLI form (`antigravityServiceUserAgent`, darwin/arm64 by default) instead of upstream's Hub one, so upstream's Hub User-Agent tests are dropped for `TestAntigravityServiceUserAgentsUseCLIForm`; keep upstream's `antigravityFallbackVersion` bumps. Antigravity transports offer ALPN `http/1.1` (`misc.AntigravityNextProtos`) through `configureAntigravityHTTP11Transport`; since v8.1.24 the OAuth refresh client is upstream's `sdkauth.AntigravityOAuthClient`, which uses it. |
 | `internal/runtime/executor/antigravity_executor_credits.go` | `newAntigravityStatusErrWithHeaders` marks `http.StatusNotFound` as `requestScoped = true` so transient Cloud Code 404s do not trigger a 12-hour model cooldown (explicit `model_not_found` errors still cool down via `isExplicitModelNotFoundError`). |
+| `internal/api/handlers/management/auth_files_fields.go`, `sdk/auth/manager.go`, `sdk/auth/codex_device.go`, `internal/auth/codex/filename.go` (#29) | `saveTokenRecord` and `Manager.Login` look up superseded Codex credentials with `FindMatchingLegacyCodexCredentials` (fork's `sdk/auth/codex_legacy.go`) next to upstream's legacy Claude/xAI lookups, merge their metadata into the new record, and delete them once it is saved. `buildAuthRecord` keeps `account_id` in the metadata. `filename.go` adds `AccountIDHash`, `IsRecognizedCredentialFileName` and `ParseHashedCredentialIdentity`. In `api_tools.go`, `APICall` also requests a quota-history poll after a Codex usage read or reset claim. |
 
 UI:
 
@@ -434,6 +437,16 @@ Older images stay local until pruned, so rolling back the image is instant.
   conversation, so it is accepted only within 15 minutes of the same client key's
   image-generator turn, and is sent as native `image_gen` named after that
   subagent's trajectory and tool step (`helps/antigravity_acp_image.go`).
+- Since v8.1.26 upstream publishes bare Gemini family IDs (`gemini-helium`,
+  `gemini-4-neon`) next to each account's suffixed variants and resolves a request
+  to the variant its `thinkingLevel` names (no level: high, then medium, xhigh, low,
+  …). ACP turns use it as is; `TestAntigravityACPBareGeminiFamilyResolves` pins it
+  (xhigh still goes out as numeric `100`). Upstream's own tests for it send non-ACP
+  requests and are dropped.
+- `oauth.providers.antigravity.gzip-request-min-bytes` (upstream, since v8.1.13; unset
+  or `-1` = off) gzips `generateContent`/`streamGenerateContent` bodies of at least that
+  many bytes when that saves more than 1/16, and replays uncompressed on a 415. `0`
+  works on ACP turns with the fork's agy User-Agent.
 - To compare the fork's Antigravity traffic with native `agy`, run
   `fork/capture/capture.sh` on baghdad (passive: tcpdump plus an eBPF probe that
   logs TLS keys from the agy and proxy processes, so nothing sits in the path),
@@ -448,6 +461,10 @@ Older images stay local until pruned, so rolling back the image is instant.
   `TestServerResponsesWebsocketReauthorizesEachTurn` also flakes on unmodified
   upstream (about half of runs): its temp-dir cleanup races a request log that is
   still being written (`directory not empty`); the package retry covers it.
+- Under heavy host load (another build running), upstream's timing tests can time out:
+  `internal/watcher` (config-reload debounce; the fork doesn't touch the package) and
+  `internal/api/handlers/management` (OAuth session and plugin config-reload waits).
+  If one fails twice, rerun `verify.sh` when the host is idle.
 
 ## Scripts
 
