@@ -139,6 +139,7 @@ type antigravityPreparedRequest struct {
 	originalTranslated []byte
 	translated         []byte
 	cooldownRejected   bool
+	acpSearch          bool
 }
 
 // RejectVerifyInference short-circuits Manager.VerifyInference before credential
@@ -167,6 +168,10 @@ func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, aut
 	}
 	useCredits := !countTokens && antigravityShouldBypassShortCooldown(ctx, e.cfg)
 	isACPImage := helps.IsAntigravityACPImageRequest(req, opts)
+	prepared.acpSearch = helps.IsAntigravityACPSearchRequest(baseModel, source, opts)
+	if prepared.acpSearch && (stream || countTokens) {
+		return prepared, cliproxyauth.NewRequestScopedError("antigravity: ACP search requires generateContent", http.StatusBadRequest)
+	}
 	rejectCooldown := func(model string, err error) error {
 		prepared.cooldownRejected = true
 		if model != baseModel {
@@ -181,6 +186,15 @@ func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, aut
 		// agy asked for a built-in fallback, and sends thinkingLevel rather
 		// than a numeric thinkingBudget fallback for suffixed gateway models.
 		model = helps.SelectAntigravityACPCatalogModel(translateCtx, e.cfg, credential, model, req.Model, baseModel, source, opts, isACPImage)
+		if prepared.acpSearch {
+			supported := model.WebSearch || (!model.WebSearchExplicit && registry.AntigravityStaticModelOrVariantSupportsWebSearch(model.ID))
+			if info, ok := cliproxyauth.ResolvedModelInfo(req); ok && info != nil && info.NativeCapabilities != nil && info.NativeCapabilities.WebSearch != nil && !*info.NativeCapabilities.WebSearch {
+				supported = false
+			}
+			if !supported {
+				return cliproxyauth.NewRequestScopedError("antigravity: selected model does not support web search", http.StatusBadRequest)
+			}
+		}
 		if model.ID != baseModel {
 			if errCooldown := cliproxyauth.CheckAntigravityTargetModel(ctx, credential, model.ID, time.Now(), useCredits); errCooldown != nil {
 				return rejectCooldown(model.ID, errCooldown)
@@ -817,7 +831,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		// Normalize numeric-string and lowercase thinkingLevel values to valid
 		// ProtoJSON BEFORE FinalizePayloadDoc on all v1internal routes.
 		normalizeAntigravityV1InternalThinkingLevelDoc(doc)
-		if acpMeta.Matched && !acpMeta.IsTitle && !acpMeta.IsImage {
+		if acpMeta.Matched && !acpMeta.IsTitle && !acpMeta.IsImage && !acpMeta.IsSearch {
 			helps.NormalizeAntigravityACPThinkingLevelDoc(doc)
 		}
 	}
@@ -838,8 +852,8 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 	// contents, and systemInstruction; avoid re-synthesizing them.
 	if !isContinuationReq {
 		switch {
-		case acpMeta.IsTitle || acpMeta.IsImage:
-			// Native agy title (checkpoint) and image_gen requests carry no output limit.
+		case acpMeta.IsTitle || acpMeta.IsImage || acpMeta.IsSearch:
+			// ACP checkpoint, image and search calls carry no output limit.
 			stripAntigravityMaxOutputTokensDoc(doc)
 		case acpMeta.Matched && !isClaudeModel && selection.MaxOutputTokens > 0:
 			// Native agy turns always request the model's catalog output limit,
@@ -2146,7 +2160,9 @@ func geminiToAntigravityDocForAuthWithACP(doc *ojson.Doc, selection cliproxyauth
 			}
 		}
 	case reqType == "web_search":
-		if incomingSessionID != "" {
+		if acpMeta.IsSearch {
+			_ = doc.Set("requestId", generateNonAgentAntigravityRequestID("web_search", incomingSessionID, strict))
+		} else if incomingSessionID != "" {
 			if authID != "" {
 				_ = doc.Set("request.sessionId", scopeIncomingAntigravitySessionID(authID, incomingSessionID, derivedSessionID))
 			} else {

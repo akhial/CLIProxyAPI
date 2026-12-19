@@ -49,6 +49,7 @@ type AntigravityACPRequestMeta struct {
 	IsTitle bool
 	// IsImage marks API-key agy's generate_image call, sent as native image_gen.
 	IsImage   bool
+	IsSearch  bool
 	SessionID string
 	UserAgent string
 }
@@ -68,6 +69,7 @@ type acpSessionCorrelator struct {
 	nowFunc      func() time.Time
 	convSessions map[string]string
 	convOrder    []string
+	searches     map[string][]acpPendingSession
 	pendingTitle map[string][]acpPendingSession
 	recentMain   map[string][]acpPendingSession
 	callSeq      map[string]uint64
@@ -88,6 +90,7 @@ func newACPSessionCorrelator() *acpSessionCorrelator {
 	return &acpSessionCorrelator{
 		nowFunc:      time.Now,
 		convSessions: make(map[string]string),
+		searches:     make(map[string][]acpPendingSession),
 		pendingTitle: make(map[string][]acpPendingSession),
 		recentMain:   make(map[string][]acpPendingSession),
 		callSeq:      make(map[string]uint64),
@@ -352,7 +355,7 @@ func AntigravityACPCountTokens(doc *ojson.Doc, opts executor.Options) (bool, str
 
 // ValidateAntigravityACPRequest enforces that Antigravity serves only official
 // Antigravity ACP native Gemini requests (main conversation turns, ACP title
-// checkpoints, or requests carrying explicit X-ACP-Conversation-ID headers).
+// checkpoints, correlated tool calls, or explicit X-ACP-Conversation-ID headers).
 func ValidateAntigravityACPRequest(baseModel string, req executor.Request, opts executor.Options) error {
 	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(baseModel)), "gemini-") {
 		return auth.NewRequestScopedError("antigravity accepts only official Antigravity ACP Gemini requests", http.StatusBadRequest)
@@ -396,6 +399,11 @@ func ValidateAntigravityACPRequest(baseModel string, req executor.Request, opts 
 	}
 	parsed := ojson.ParseBytes(source)
 	if agyConversationIDResult(parsed) != "" || isAntigravityACPTitleResult(parsed) {
+		return nil
+	}
+	// Gateway mode uses the catalog Flash Lite ID, API-key mode its fallback.
+	if key := acpSearchKey(parsed, acpCallerKey(opts.Metadata)); key != "" &&
+		isACPFlashLiteModel(opts, baseModel) && defaultACPSessionCorrelator.hasSearch(key) {
 		return nil
 	}
 	// generate_image carries no conversation; accept it right after the
@@ -463,6 +471,16 @@ func ApplyAntigravityACPRequestDoc(doc *ojson.Doc, opts executor.Options, accoun
 					SessionID: sessionID,
 					UserAgent: resolveACPUserAgent(doc, opts, caller, acpAuthID(account)),
 				}, nil
+			}
+			if key := acpSearchKey(ojson.ParseBytes(opts.OriginalRequest), caller); key != "" {
+				session := defaultACPSessionCorrelator.takeSearch(key)
+				if session == "" {
+					return AntigravityACPRequestMeta{}, auth.NewRequestScopedError("antigravity: missing or expired ACP search call", http.StatusBadRequest)
+				}
+				_ = doc.Set("requestType", "web_search")
+				_ = doc.Set("request.sessionId", session)
+				_ = doc.SetRaw("request.generationConfig", `{"candidateCount":1}`)
+				return AntigravityACPRequestMeta{Matched: true, IsSearch: true, SessionID: session, UserAgent: resolveACPUserAgent(doc, opts, caller, acpAuthID(account))}, nil
 			}
 			if isACPImageSource(opts, doc) {
 				return applyACPImageRequestDoc(doc, opts, account, caller), nil
