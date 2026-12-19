@@ -884,6 +884,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					if len(chunks[i]) == 0 {
 						continue
 					}
+					helps.RecordAntigravityACPSearchCalls(opts, translated, chunks[i])
 					if !emitChunk(cliproxyexecutor.StreamChunk{
 						Payload:             chunks[i],
 						PairedTerminalError: translatedClaudeErr != nil && helps.IsTranslatedClaudeStreamErrorChunk(responseFormat, chunks[i]),
