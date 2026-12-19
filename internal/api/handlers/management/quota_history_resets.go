@@ -254,6 +254,22 @@ func isClaudeUsageRead(method string, target *url.URL) bool {
 	return strings.EqualFold(target.Hostname(), "api.anthropic.com") && strings.TrimRight(target.Path, "/") == "/api/oauth/usage"
 }
 
+// isCodexResetClaim reports whether an api-call request redeems a Codex manual reset credit.
+func isCodexResetClaim(method string, target *url.URL) bool {
+	if target == nil || !strings.EqualFold(method, http.MethodPost) {
+		return false
+	}
+	return strings.EqualFold(target.Hostname(), "chatgpt.com") && strings.TrimRight(target.Path, "/") == "/backend-api/wham/rate-limit-reset-credits/consume"
+}
+
+// isCodexUsageRead reports whether an api-call request reads a Codex account's usage.
+func isCodexUsageRead(method string, target *url.URL) bool {
+	if target == nil || !strings.EqualFold(method, http.MethodGet) {
+		return false
+	}
+	return strings.EqualFold(target.Hostname(), "chatgpt.com") && strings.TrimRight(target.Path, "/") == "/backend-api/wham/usage"
+}
+
 // quotaHistoryResetStore keeps the banked resets of each Claude account in one JSON
 // file next to the quota history. A credential is read when it has no record or after
 // Invalidate, which a reset claim through the management API triggers.
