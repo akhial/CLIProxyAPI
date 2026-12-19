@@ -19,7 +19,8 @@ import (
 // thinking level used for the selection on this attempt.
 type AntigravityRequestModel struct {
 	cliproxyauth.AntigravityModelSelection
-	Level thinking.ThinkingLevel
+	Level           thinking.ThinkingLevel
+	ForceApplyLevel bool
 }
 
 // SelectAntigravityRequestModel reads caller intent before translation or static
@@ -228,7 +229,7 @@ func ApplyAntigravityRequestThinkingDoc(doc *ojson.Doc, req cliproxyexecutor.Req
 	level := strings.TrimSpace(string(model.Level))
 	effectiveLevel := ""
 	switch {
-	case model.MaxOutputTokens > 0 && level != "":
+	case (model.MaxOutputTokens > 0 || model.ForceApplyLevel) && level != "":
 		effectiveLevel = level
 	case model.BareGeminiResolved && level != "":
 		if _, variant, ok := antigravitycatalog.BareGeminiFamilyID(model.ID); ok && variant != "" {

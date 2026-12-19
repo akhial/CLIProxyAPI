@@ -178,8 +178,9 @@ func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, aut
 		translateCtx := cache.WithSignatureCacheScope(ctx, antigravitySignatureCacheScope(credential))
 		model := helps.SelectAntigravityRequestModel(translateCtx, e.cfg, credential, req.Model, baseModel, from.String(), source, countTokens)
 		// Native agy (OAuth) sends the account catalog's model where API-key
-		// agy asked for a built-in fallback.
-		model = helps.SelectAntigravityACPCatalogModel(translateCtx, e.cfg, credential, model, opts, isACPImage)
+		// agy asked for a built-in fallback, and sends thinkingLevel rather
+		// than a numeric thinkingBudget fallback for suffixed gateway models.
+		model = helps.SelectAntigravityACPCatalogModel(translateCtx, e.cfg, credential, model, req.Model, baseModel, source, opts, isACPImage)
 		if model.ID != baseModel {
 			if errCooldown := cliproxyauth.CheckAntigravityTargetModel(ctx, credential, model.ID, time.Now(), useCredits); errCooldown != nil {
 				return rejectCooldown(model.ID, errCooldown)
