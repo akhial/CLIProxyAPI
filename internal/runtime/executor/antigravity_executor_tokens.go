@@ -122,6 +122,9 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 
 	helps.StripAntigravityAICodeOnlyFieldsDoc(doc)
 	normalizeAntigravityV1InternalThinkingLevelDoc(doc)
+	if isACP {
+		helps.NormalizeAntigravityACPThinkingLevelDoc(doc)
+	}
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizerWithSourceModels(e.cfg, e.Identifier(), selection.ID, to.String(), "request", prepared.originalTranslated, req, opts, baseModel))
 	helps.FinalizePayloadDoc(ctx, doc)
 	if errLabels := validateAntigravityRequestLabels(doc); errLabels != nil {
