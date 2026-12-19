@@ -633,6 +633,34 @@ func normalizeACPTitleRequest(doc *ojson.Doc) {
 	_ = doc.SetRaw("request.generationConfig.thinkingConfig", `{"includeThoughts":true,"thinkingLevel":"LOW"}`)
 }
 
+// antigravityACPXHighThinkingLevelCode is the proto enum number native agy
+// sends on v1internal for xhigh models (matches fetchAvailableModels thinkingLevel=100).
+const antigravityACPXHighThinkingLevelCode = 100
+
+// NormalizeAntigravityACPThinkingLevelDoc converts string XHIGH / EXTRA_HIGH
+// thinkingLevel values to native agy's numeric proto enum (100) on v1internal
+// ACP requests, leaving LOW/MEDIUM/HIGH/MINIMAL strings intact.
+func NormalizeAntigravityACPThinkingLevelDoc(doc *ojson.Doc) {
+	if doc == nil {
+		return
+	}
+	for _, container := range []string{"request.generationConfig", "request.generation_config"} {
+		for _, tcKey := range []string{"thinkingConfig", "thinking_config"} {
+			for _, levelKey := range []string{"thinkingLevel", "thinking_level"} {
+				path := container + "." + tcKey + "." + levelKey
+				val := doc.Get(path)
+				if val.Type != ojson.String {
+					continue
+				}
+				switch strings.ToUpper(strings.TrimSpace(val.Str)) {
+				case "XHIGH", "EXTRA_HIGH", "THINKING_LEVEL_XHIGH", "THINKING_LEVEL_EXTRA_HIGH":
+					_ = doc.Set(path, antigravityACPXHighThinkingLevelCode)
+				}
+			}
+		}
+	}
+}
+
 func acpAuthID(account *auth.Auth) string {
 	if account == nil {
 		return ""
