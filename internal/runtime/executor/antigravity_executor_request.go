@@ -816,6 +816,9 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		// Normalize numeric-string and lowercase thinkingLevel values to valid
 		// ProtoJSON BEFORE FinalizePayloadDoc on all v1internal routes.
 		normalizeAntigravityV1InternalThinkingLevelDoc(doc)
+		if acpMeta.Matched && !acpMeta.IsTitle && !acpMeta.IsImage {
+			helps.NormalizeAntigravityACPThinkingLevelDoc(doc)
+		}
 	}
 	if !isContinuationReq {
 		isContinuationReq = helps.HasAntigravityContinuationTokenDoc(doc)

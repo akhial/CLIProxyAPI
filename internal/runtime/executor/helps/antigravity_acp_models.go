@@ -14,6 +14,7 @@ var antigravityACPFallbackModels = []struct {
 	id    string
 	slots func(*auth.AntigravityTieredModelConfig) []string
 }{
+	{"gemini-3.1-flash-lite", func(c *auth.AntigravityTieredModelConfig) []string { return c.FlashLite }},
 	{"gemini-3.1-flash-lite-preview", func(c *auth.AntigravityTieredModelConfig) []string { return c.FlashLite }},
 	{"gemini-3.8-flash", func(c *auth.AntigravityTieredModelConfig) []string { return c.Flash }},
 	{"gemini-3.1-flash-image", func(c *auth.AntigravityTieredModelConfig) []string { return c.ImageGeneration }},

@@ -428,12 +428,12 @@ Older images stay local until pruned, so rolling back the image is instant.
   and asks for `gemini-3.1-flash-image`; native agy uses the account catalog's
   `tieredModelIds.flash[0]` and `imageGenerationModelIds[0]` (Nano Banana 3,
   `gemini-nano-banana-3`). The fork registers those API-key IDs (and the flash-lite
-  `gemini-3.1-flash-lite-preview`) on each account whose catalog has the entry, and
-  the executor sends the catalog model (`helps/antigravity_acp_models.go`). The
-  `generate_image` call carries no conversation, so it is accepted only within 15
-  minutes of the same client key's image-generator turn, and is sent as native
-  `image_gen` named after that subagent's trajectory and tool step
-  (`helps/antigravity_acp_image.go`).
+  fallbacks `gemini-3.1-flash-lite` and `gemini-3.1-flash-lite-preview`) on each
+  account whose catalog has the entry, and the executor sends the catalog model
+  (`helps/antigravity_acp_models.go`). The `generate_image` call carries no
+  conversation, so it is accepted only within 15 minutes of the same client key's
+  image-generator turn, and is sent as native `image_gen` named after that
+  subagent's trajectory and tool step (`helps/antigravity_acp_image.go`).
 - To compare the fork's Antigravity traffic with native `agy`, run
   `fork/capture/capture.sh` on baghdad (passive: tcpdump plus an eBPF probe that
   logs TLS keys from the agy and proxy processes, so nothing sits in the path),

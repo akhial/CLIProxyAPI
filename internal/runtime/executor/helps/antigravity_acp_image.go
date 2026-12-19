@@ -17,8 +17,10 @@ import (
 
 const (
 	// acpImageGeneratorType is the built-in agy subagent that runs generate_image.
+	// Prefix stops before the sentence ending so both 1.5.26 ("...generate_image.")
+	// and 1.6.1 ("...generate_image (powered by Nano Banana).") match.
 	acpImageGeneratorType         = "image-generator"
-	acpImageGeneratorPromptPrefix = "<Instructions>\nYou generate and edit images for the main agent with generate_image."
+	acpImageGeneratorPromptPrefix = "<Instructions>\nYou generate and edit images for the main agent with generate_image"
 	// acpImageTurnTTL bounds how long after an image-generator turn its
 	// generate_image call is accepted and attributed to it.
 	acpImageTurnTTL = 15 * time.Minute
