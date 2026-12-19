@@ -237,9 +237,10 @@ func (h *Handler) APICall(c *gin.Context) {
 		h.InvalidateClaudeResetGrants(auth.ID)
 		h.RequestQuotaHistoryPoll(auth.ID)
 	}
-	// A live usage read (the UI's refresh) is soon recorded too, so the stored history
-	// and plan the page shows on reload catch up with what it just read.
-	if auth != nil && c.GetBool(ConfigV8ContextKey) && isClaudeUsageRead(method, parsedURL) {
+	// A live usage read or Codex reset claim (the UI's refresh/reset) is soon recorded too,
+	// so the stored history and plan the page shows on reload catch up with what it just read.
+	if auth != nil && c.GetBool(ConfigV8ContextKey) &&
+		(isClaudeUsageRead(method, parsedURL) || isCodexUsageRead(method, parsedURL) || isCodexResetClaim(method, parsedURL)) {
 		h.RequestQuotaHistoryPoll(auth.ID)
 	}
 	if errDo != nil {

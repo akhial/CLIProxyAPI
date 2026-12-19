@@ -285,6 +285,9 @@ func (a *CodexAuthenticator) buildAuthRecord(authSvc *codex.CodexAuth, authBundl
 		"email":     tokenStorage.Email,
 		"plan_type": planType,
 	}
+	if accountID := strings.TrimSpace(tokenStorage.AccountID); accountID != "" {
+		metadata["account_id"] = accountID
+	}
 
 	return &coreauth.Auth{
 		ID:       fileName,
