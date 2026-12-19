@@ -270,6 +270,71 @@ func TestBuildQuotaHistoryAccounts_PlanChanges(t *testing.T) {
 	}
 }
 
+func TestBuildQuotaHistoryAccounts_MergesCodexPlanUpgradeFilenames(t *testing.T) {
+	email := "alice@example.com"
+	proFile := "codex-d16fe322-alice@example.com-pro.json"
+	promaxFile := "codex-d16fe322-alice@example.com-promax.json"
+	otherWorkspaceFile := "codex-deadbeef-alice@example.com-team.json"
+
+	samples := []quotaHistorySample{
+		{
+			T: 1000, AuthID: proFile, AuthIndex: "idx-pro", FileName: proFile,
+			Provider: "codex", Label: email, Email: email, Plan: "pro", Src: "poll",
+			Windows: []quotaHistoryWindow{{ID: "seven_day", PeriodS: 604800, Used: 80, ResetAt: 50000}},
+		},
+		{
+			T: 2000, AuthID: proFile, AuthIndex: "idx-pro", FileName: proFile,
+			Provider: "codex", Label: email, Email: email, Plan: "pro", Src: "poll",
+			Windows: []quotaHistoryWindow{{ID: "seven_day", PeriodS: 604800, Used: 100, ResetAt: 50000}},
+		},
+		{
+			T: 3000, AuthID: promaxFile, AuthIndex: "idx-promax", FileName: promaxFile,
+			Provider: "codex", Label: email, Email: email, Plan: "promax", Src: "poll",
+			Windows: []quotaHistoryWindow{{ID: "seven_day", PeriodS: 604800, Used: 0, ResetAt: 90000}},
+		},
+		// Distinct ChatGPT workspace sharing the same email must remain a separate account.
+		{
+			T: 2500, AuthID: otherWorkspaceFile, AuthIndex: "idx-team", FileName: otherWorkspaceFile,
+			Provider: "codex", Label: email, Email: email, Plan: "team", Src: "poll",
+			Windows: []quotaHistoryWindow{{ID: "seven_day", PeriodS: 604800, Used: 15, ResetAt: 60000}},
+		},
+	}
+
+	accounts := buildQuotaHistoryAccounts(samples)
+	if len(accounts) != 2 {
+		t.Fatalf("got %d accounts, want 2: %+v", len(accounts), accounts)
+	}
+
+	var upgraded, team *quotaHistoryAccount
+	for i := range accounts {
+		switch accounts[i].AuthID {
+		case promaxFile:
+			upgraded = &accounts[i]
+		case otherWorkspaceFile:
+			team = &accounts[i]
+		}
+	}
+	if upgraded == nil || team == nil {
+		t.Fatalf("accounts = %+v, want %s and %s", accounts, promaxFile, otherWorkspaceFile)
+	}
+	if upgraded.AuthIndex != "idx-promax" || upgraded.FileName != promaxFile || upgraded.Plan != "promax" {
+		t.Fatalf("upgraded metadata = %+v, want newest promax fields", upgraded)
+	}
+	rawPlans, errMarshal := json.Marshal(upgraded.Plans)
+	if errMarshal != nil {
+		t.Fatal(errMarshal)
+	}
+	if got, want := string(rawPlans), `[[1000,"pro"],[3000,"promax"]]`; got != want {
+		t.Fatalf("upgraded plans = %s, want %s", got, want)
+	}
+	if len(upgraded.Windows) != 1 || len(upgraded.Windows[0].Points) != 3 {
+		t.Fatalf("upgraded windows = %+v, want 1 window with 3 continuous points", upgraded.Windows)
+	}
+	if len(team.Windows) != 1 || len(team.Windows[0].Points) != 1 {
+		t.Fatalf("team windows = %+v, want 1 separate point", team.Windows)
+	}
+}
+
 func TestAddQuotaHistoryRouting_IncludesSubscriptionEndsAt(t *testing.T) {
 	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
 	endsAt := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)

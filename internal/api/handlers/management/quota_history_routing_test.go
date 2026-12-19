@@ -131,3 +131,51 @@ func TestQuotaHistoryConsumed_WeighsEachSampleByItsPlan(t *testing.T) {
 		t.Fatalf("consumed = %v, want 40 + 50 Pro points", got)
 	}
 }
+
+func TestComputeQuotaHistoryRoutingStats_CodexPlanUpgrade(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	at := func(hoursAgo float64) int64 {
+		return now.Add(-time.Duration(hoursAgo * float64(time.Hour))).UnixMilli()
+	}
+	email := "alice@example.com"
+	proFile := "codex-d16fe322-alice@example.com-pro.json"
+	promaxFile := "codex-d16fe322-alice@example.com-promax.json"
+	oldReset := now.Add(48 * time.Hour).UnixMilli()
+	newReset := now.Add(7 * 24 * time.Hour).UnixMilli()
+
+	samples := []quotaHistorySample{
+		// Burned 50% of a Pro 200 week (50 * 10 = 500 baseline points) over the past 24h,
+		// then upgraded to Pro 500 (25 baseline units) and burned 10% (10 * 25 = 250 baseline points).
+		{
+			T: at(30), AuthID: proFile, FileName: proFile, Provider: "codex", Email: email, Plan: "pro",
+			Windows: []quotaHistoryWindow{{ID: quotaHistoryWindowSevenDay, Used: 50, ResetAt: oldReset}},
+		},
+		{
+			T: at(10), AuthID: proFile, FileName: proFile, Provider: "codex", Email: email, Plan: "pro",
+			Windows: []quotaHistoryWindow{{ID: quotaHistoryWindowSevenDay, Used: 100, ResetAt: oldReset}},
+		},
+		{
+			T: at(4), AuthID: promaxFile, FileName: promaxFile, Provider: "codex", Email: email, Plan: "promax",
+			Windows: []quotaHistoryWindow{{ID: quotaHistoryWindowSevenDay, Used: 0, ResetAt: newReset}},
+		},
+		{
+			T: at(1), AuthID: promaxFile, FileName: promaxFile, Provider: "codex", Email: email, Plan: "promax",
+			Windows: []quotaHistoryWindow{{ID: quotaHistoryWindowSevenDay, Used: 10, ResetAt: newReset}},
+		},
+	}
+
+	stats := computeQuotaHistoryRoutingStats(samples, now)
+	if _, hasOld := stats[proFile]; hasOld {
+		t.Fatalf("unexpected stats keyed under superseded file %s: %+v", proFile, stats)
+	}
+	got, ok := stats[promaxFile]
+	if !ok {
+		t.Fatalf("missing stats for upgraded file %s: %+v", promaxFile, stats)
+	}
+	// Total 24h burn = (50*10 + 10*25) / 100 = 7.5 baseline weeks over 24h.
+	// On promax (25 units): 7.5 / 24 * 100 / 25 = 1.25 %/h (30% of a promax week per day).
+	wantDrain := 7.5 / 24.0 * 100.0 / 25.0
+	if math.Abs(got.DrainPercentPerHour-wantDrain) > 1e-6 {
+		t.Fatalf("promax drain = %v, want %v", got.DrainPercentPerHour, wantDrain)
+	}
+}
