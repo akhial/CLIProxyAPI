@@ -9,12 +9,12 @@ import (
 
 const (
 	// AntigravityCLIVersion and AntigravityCLIChangelist match the official
-	// Antigravity CLI/ACP binary (1.5.30); the changelist is its build stamp.
-	AntigravityCLIVersion    = "1.5.30"
-	AntigravityCLIChangelist = "1042669935"
+	// Antigravity CLI/ACP binary (1.6.1); the changelist is its build stamp.
+	AntigravityCLIVersion    = "1.6.1"
+	AntigravityCLIChangelist = "1048171266"
 	// AntigravityDefaultHostPath is the ACP host agy reports when the request
 	// names none (X-ACP-Host): the T3 Code build seen in native agy traffic.
-	AntigravityDefaultHostPath = "t3-code/0.1.16-nightly.20261208.5901"
+	AntigravityDefaultHostPath = "t3-code/0.1.17-nightly.20261218.6431"
 )
 
 // AntigravityNextProtos returns the ALPN protocols native Antigravity offers

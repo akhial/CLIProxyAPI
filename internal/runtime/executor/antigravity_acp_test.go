@@ -1175,3 +1175,85 @@ func TestAntigravityACPStepCounterSurvivesCompaction(t *testing.T) {
 		}
 	}
 }
+
+// Native agy 1.6.1 (both CLI and ACP over OAuth) sends xhigh models such as
+// gemini-helium-xhigh and gemini-4-neon-xhigh with numeric thinkingLevel 100
+// while keeping low/medium/high as strings. User payload rules still run last.
+func TestAntigravityACPXHighThinkingLevelUsesNativeEnum(t *testing.T) {
+	convID := "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+	makeBody := func(level string) []byte {
+		doc := ojson.NewDoc(sampleACPMainPayload("linux", convID, "Reply with ok."))
+		_ = doc.SetRaw("generationConfig.thinkingConfig", `{"includeThoughts":true,"thinkingLevel":`+strconv.Quote(level)+`}`)
+		return doc.Bytes()
+	}
+
+	xhighSelection := cliproxyauth.AntigravityModelSelection{ID: "gemini-helium-xhigh", Enum: "MODEL_PLACEHOLDER_M559", MaxOutputTokens: 262144}
+	for _, rawLevel := range []string{"XHIGH", "EXTRA_HIGH"} {
+		payload := buildACPWirePayload(t, xhighSelection, "worker-xhigh-"+rawLevel, makeBody(rawLevel))
+		got := ojson.GetBytes(payload, "request.generationConfig.thinkingConfig.thinkingLevel")
+		if got.Type != ojson.Number || got.Int() != 100 {
+			t.Fatalf("%s thinkingLevel = %s (type %v), want integer 100", rawLevel, got.Raw, got.Type)
+		}
+	}
+
+	highSelection := cliproxyauth.AntigravityModelSelection{ID: "gemini-helium-high", Enum: "MODEL_PLACEHOLDER_M556", MaxOutputTokens: 262144}
+	highPayload := buildACPWirePayload(t, highSelection, "worker-high", makeBody("HIGH"))
+	if got := ojson.GetBytes(highPayload, "request.generationConfig.thinkingConfig.thinkingLevel"); got.Type != ojson.String || got.Str != "HIGH" {
+		t.Fatalf("HIGH thinkingLevel = %s (type %v), want string HIGH", got.Raw, got.Type)
+	}
+
+	// CountTokens follows the same ACP thinkingLevel normalization.
+	var mu sync.Mutex
+	var captured []capturedUpstreamRequest
+	srv := newFakeAntigravityStreamServer(t, &captured, &mu)
+	defer srv.Close()
+
+	exec := NewAntigravityExecutor(&config.Config{})
+	auth := testAntigravityACPAuth(srv.URL)
+	xhighBody := makeBody("XHIGH")
+	if _, errCount := exec.CountTokens(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "gemini-helium-xhigh",
+		Payload: xhighBody,
+	}, cliproxyexecutor.Options{
+		SourceFormat:    sdktranslator.FormatGemini,
+		OriginalRequest: xhighBody,
+		Metadata:        map[string]any{cliproxyexecutor.CallerScopeMetadataKey: session.CallerScope("worker-count-xhigh")},
+	}); errCount != nil {
+		t.Fatalf("CountTokens error: %v", errCount)
+	}
+	if got := ojson.GetBytes(captured[0].Body, "request.generationConfig.thinkingConfig.thinkingLevel"); got.Type != ojson.Number || got.Int() != 100 {
+		t.Fatalf("CountTokens xhigh thinkingLevel = %s (type %v), want integer 100", got.Raw, got.Type)
+	}
+
+	// Payload configuration must remain the final semantic barrier after ACP xhigh normalization.
+	cfgOverride := &config.Config{
+		Payload: config.PayloadConfig{
+			Override: []config.PayloadRule{
+				{
+					Models: []config.PayloadModelRule{{Name: "gemini-helium-xhigh", Protocol: "antigravity"}},
+					Params: map[string]any{
+						"generationConfig.thinkingConfig.thinkingLevel": "HIGH",
+					},
+				},
+			},
+		},
+	}
+	captured = nil
+	execOverride := NewAntigravityExecutor(cfgOverride)
+	stream, errStream := execOverride.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "gemini-helium-xhigh",
+		Payload: xhighBody,
+	}, cliproxyexecutor.Options{
+		Stream:          true,
+		SourceFormat:    sdktranslator.FormatGemini,
+		OriginalRequest: xhighBody,
+		Metadata:        map[string]any{cliproxyexecutor.CallerScopeMetadataKey: session.CallerScope("worker-override-xhigh")},
+	})
+	if errStream != nil {
+		t.Fatalf("ExecuteStream with override error: %v", errStream)
+	}
+	drainStream(t, stream)
+	if got := ojson.GetBytes(captured[0].Body, "request.generationConfig.thinkingConfig.thinkingLevel"); got.Type != ojson.String || got.Str != "HIGH" {
+		t.Fatalf("payload override did not win after ACP xhigh normalization: got %s (type %v), want string HIGH", got.Raw, got.Type)
+	}
+}
