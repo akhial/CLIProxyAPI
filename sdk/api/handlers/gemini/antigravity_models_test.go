@@ -139,3 +139,38 @@ func TestFilterAntigravityCatalogModelsColdStartKeepsSingletons(t *testing.T) {
 		t.Fatalf("cold-start models = %v, want %v", gotNames, wantNames)
 	}
 }
+
+func TestAntigravityDiscoveryCombinesRestoredAccounts(t *testing.T) {
+	reg := registry.GetGlobalRegistry()
+	const family = "gemini-4-neon"
+	for id, levels := range map[string][]string{
+		"discovery-a": {"low", "high"},
+		"discovery-b": {"medium", "high", "xhigh"},
+	} {
+		reg.RegisterClient(id, "antigravity", []*registry.ModelInfo{
+			{ID: family, Name: family, DisplayName: family, AntigravityDiscoveryLevels: levels},
+		})
+		t.Cleanup(func() { reg.UnregisterClient(id) })
+	}
+	handler := NewGeminiAPIHandler(&handlers.BaseAPIHandler{})
+	var names []string
+	for _, model := range handler.AntigravityCatalogModels() {
+		names = append(names, model["name"].(string))
+	}
+	want := []string{"models/gemini-4-neon-low", "models/gemini-4-neon-medium", "models/gemini-4-neon-high", "models/gemini-4-neon-xhigh"}
+	if !reflect.DeepEqual(names, want) {
+		t.Fatalf("combined catalog = %v, want %v", names, want)
+	}
+
+	router := gin.New()
+	router.GET("/antigravity/v1beta/models/*action", handler.AntigravityGetHandler)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/antigravity/v1beta/models/gemini-4-neon-xhigh", nil))
+	var model struct{ Name, DisplayName string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &model); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code != http.StatusOK || model.Name != want[3] || model.DisplayName != "Gemini 4 Neon (XHigh)" {
+		t.Fatalf("restored variant lookup returned %d %s", rec.Code, rec.Body)
+	}
+}

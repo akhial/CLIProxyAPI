@@ -3439,6 +3439,11 @@ func synthesizeAntigravityBareGeminiFamilyModels(models []*ModelInfo, hints anti
 			} else {
 				created.Thinking.Levels = orderedLevels
 			}
+			if len(hints.catalogModels) == 0 {
+				// The saved catalog has variant IDs but no descriptors. Keep the
+				// eligible levels available to agy until live discovery runs.
+				created.AntigravityDiscoveryLevels = orderedLevels
+			}
 		}
 		models = append(models, created)
 	}

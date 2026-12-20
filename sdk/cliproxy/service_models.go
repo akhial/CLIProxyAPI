@@ -149,6 +149,7 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 			// refresh on demand, and trigger live discovery.
 			if cfg != nil && cfg.Antigravity.RefreshMode == "lazy" && !a.HasValidAccessToken(antigravityNowFunc()) && antigravityAuthCanRefreshOnDemand(a) {
 				models = filterAntigravityModels(registry.GetAntigravityModels(), hints)
+				setAntigravityACPStaticLevels(models, excluded)
 			}
 		} else {
 			models = registry.GetAntigravityModels()

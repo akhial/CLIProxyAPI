@@ -1,9 +1,19 @@
 package cliproxy
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/gemini"
 	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
 // API-key agy's fallback models route to an account when its catalog has the
@@ -40,5 +50,110 @@ func TestAppendAntigravityACPFallbackModels(t *testing.T) {
 	}
 	if got := appendAntigravityACPFallbackModels(models[:2], &sdkauth.AntigravityTieredModelConfig{Flash: []string{"gemini-3.8-flash-tiered"}}); len(got) != 2 {
 		t.Fatalf("alias added for a catalog model the account does not list: %d models", len(got))
+	}
+}
+
+func TestAntigravityACPLazyRestartDiscovery(t *testing.T) {
+	resetAntigravityCapabilityCache()
+	t.Cleanup(resetAntigravityCapabilityCache)
+	var probes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		probes.Add(1)
+		_, _ = w.Write([]byte(`{"models":{"gemini-4-neon-low":{},"gemini-4-neon-high":{}}}`))
+	}))
+	t.Cleanup(server.Close)
+
+	cfg := &config.Config{}
+	cfg.Antigravity.RefreshMode = "lazy"
+	cfg.Antigravity.AICodeEndpointMode = "v1internal"
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.SetConfig(cfg)
+	svc := &Service{cfg: cfg, coreManager: manager}
+	manager.SetLazyAntigravityCatalogResolver(svc.ensureLazyAntigravityCatalog)
+	handler := gemini.NewGeminiAPIHandler(&handlers.BaseAPIHandler{AuthManager: manager})
+	levels := func(family string) []string {
+		var got []string
+		for _, model := range handler.AntigravityCatalogModels() {
+			if level, ok := strings.CutPrefix(model["name"].(string), "models/"+family+"-"); ok {
+				got = append(got, level)
+			}
+		}
+		return got
+	}
+	register := func(a *coreauth.Auth) {
+		t.Helper()
+		registered, err := manager.Register(t.Context(), a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(a.ID) })
+		svc.registerModelsForAuth(t.Context(), registered)
+		svc.WaitAntigravityProbes()
+	}
+
+	// An idle account contributes only static fallback entries on restart.
+	now := antigravityNowFunc()
+	idle := antigravityTestAuth(t.Name()+"-idle", server.URL)
+	idle.Metadata["expired"] = now.Add(-time.Hour).Format(time.RFC3339)
+	idle.Metadata["refresh_token"] = "fixture-idle"
+	idle.Attributes["excluded_models"] = "gemini-4-hydrogen-medium"
+	register(idle)
+	if got := levels("gemini-4-neon"); !slices.Equal(got, []string{"low", "medium", "high", "xhigh"}) {
+		t.Errorf("static Neon discovery = %v", got)
+	}
+	if got := levels("gemini-4-hydrogen"); !slices.Equal(got, []string{"low", "high", "xhigh"}) {
+		t.Errorf("static Hydrogen discovery with exclusion = %v", got)
+	}
+	if GlobalModelRegistry().ClientSupportsModel(idle.ID, "gemini-4-neon-low") {
+		t.Error("discovery registered an unverified inference route")
+	}
+
+	// The active account's persisted IDs survive restart without live descriptors.
+	active := antigravityTestAuth(t.Name()+"-active", server.URL)
+	active.Metadata["refresh_token"] = "fixture-active"
+	active.Attributes["excluded_models"] = "gemini-helium-medium"
+	active.Metadata[antigravityPersistedHintsMetaKey] = buildPersistedAntigravityCapabilityHintsValue(
+		coreauth.AntigravityProjectID(active), effectiveAntigravityV1InternalEndpoint(active), antigravityModelCapabilityHints{
+			ModelIDs: map[string]struct{}{
+				"gemini-4-neon-low": {}, "gemini-4-neon-medium": {}, "gemini-4-neon-high": {}, "gemini-4-neon-xhigh": {},
+				"gemini-helium-low": {}, "gemini-helium-medium": {}, "gemini-helium-high": {},
+			},
+			routeFingerprint: antigravityCapabilityRouteFingerprintWithAICode(active, "", resolveAntigravityModelUserAgent(active, cfg), cfg.Antigravity.AICodeEndpointMode),
+			grantFingerprint: coreauth.AntigravityAuthGrantFingerprint(active),
+			updatedAt:        now.Add(-time.Minute), expiresAt: now.Add(time.Hour),
+		})
+	register(active)
+	if got := levels("gemini-4-neon"); !slices.Equal(got, []string{"low", "medium", "high", "xhigh"}) {
+		t.Errorf("restored Neon discovery = %v", got)
+	}
+	if got := levels("gemini-helium"); !slices.Equal(got, []string{"low", "high"}) {
+		t.Errorf("restored Helium discovery = %v", got)
+	}
+	if got := levels("gemini-4-hydrogen"); len(got) != 0 {
+		t.Errorf("idle account leaked Hydrogen into restored catalog: %v", got)
+	}
+	for _, model := range handler.AntigravityCatalogModels() {
+		switch model["name"] {
+		case "models/gemini-4-neon-low":
+			if model["displayName"] != "Gemini 4 Neon (Low)" {
+				t.Errorf("agy cannot group a raw model ID as a display name: %v", model)
+			}
+		case "models/gemini-helium-high":
+			if model["displayName"] != "Gemini Helium (High)" {
+				t.Errorf("restored Helium label = %v", model["displayName"])
+			}
+		}
+	}
+	if probes.Load() != 0 {
+		t.Fatalf("discovery made %d upstream requests", probes.Load())
+	}
+
+	manager.EnsureLazyAntigravityCatalog(t.Context(), "gemini-4-neon")
+	svc.WaitAntigravityProbes()
+	if probes.Load() != 1 {
+		t.Errorf("first model request made %d catalog probes, want 1", probes.Load())
+	}
+	if got := levels("gemini-4-neon"); !slices.Equal(got, []string{"low", "high"}) {
+		t.Errorf("live Neon discovery = %v", got)
 	}
 }

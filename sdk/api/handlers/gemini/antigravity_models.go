@@ -2,27 +2,26 @@ package gemini
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravitycatalog"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/language"
 )
 
 // AntigravityCatalogModels returns the Antigravity-scoped Gemini model catalog
 // formatted for agy's AGY_LLM_GATEWAY_URL discovery endpoint
 // (GET /antigravity/v1beta/models).
 //
-// Only concrete suffixed non-tiered Gemini thinking variants registered under
-// provider "antigravity" are returned. Excluding bare family IDs lets agy group
-// variants cleanly (for example gemini-helium-{low,medium,high,xhigh} into a
-// single Gemini Helium picker entry with its thought_level options). When at
-// least one multi-variant family is present (probed live catalog), stale
-// single-variant static fallback families from unprobed lazy accounts are
-// omitted.
+// agy groups suffixed Gemini variants into one family with thought_level
+// options. A lone variant instead changes the selectable model ID. Restore
+// the variants during lazy startup without probing accounts or adding routes.
 func (h *GeminiAPIHandler) AntigravityCatalogModels() []map[string]any {
 	modelRegistry := registry.GetGlobalRegistry()
 	return FilterAntigravityCatalogModels(modelRegistry.GetAvailableModelsByProvider("antigravity"))
@@ -70,18 +69,21 @@ func (h *GeminiAPIHandler) AntigravityGetHandler(c *gin.Context) {
 	})
 }
 
-// FilterAntigravityCatalogModels filters provider-scoped ModelInfo entries down
-// to deterministically ordered concrete suffixed non-tiered Gemini thinking
-// variants formatted as Gemini API model objects.
+// FilterAntigravityCatalogModels returns non-tiered Gemini thinking variants
+// in family and effort order. Only the gateway sees reconstructed variants.
 func FilterAntigravityCatalogModels(models []*registry.ModelInfo) []map[string]any {
-	type variantEntry struct {
-		info    *registry.ModelInfo
-		variant string
-		id      string
+	byFamily := make(map[string]map[string]*registry.ModelInfo)
+	restored := make(map[string]*registry.ModelInfo)
+	static := make(map[string]*registry.ModelInfo)
+	add := func(family, level string, info *registry.ModelInfo) {
+		if byFamily[family] == nil {
+			byFamily[family] = make(map[string]*registry.ModelInfo)
+		}
+		if byFamily[family][level] == nil {
+			byFamily[family][level] = info
+		}
 	}
 
-	byFamily := make(map[string][]variantEntry)
-	seenID := make(map[string]struct{}, len(models))
 	for _, info := range models {
 		if info == nil {
 			continue
@@ -90,75 +92,79 @@ func FilterAntigravityCatalogModels(models []*registry.ModelInfo) []map[string]a
 		if id == "" {
 			id = strings.TrimPrefix(strings.TrimSpace(info.Name), "models/")
 		}
-		if id == "" {
-			continue
+		family, level, ok := antigravitycatalog.BareGeminiFamilyID(id)
+		if len(info.AntigravityDiscoveryLevels) > 0 && info.OAuthAlias == "" {
+			if antigravitycatalog.IsBareGeminiFamilyID(id) {
+				restored[strings.ToLower(id)] = info
+			} else if ok && level != "tiered" {
+				static[family] = info
+			}
+		} else if ok && level != "tiered" {
+			add(family, level, info)
 		}
-		lowerID := strings.ToLower(id)
-		if _, dup := seenID[lowerID]; dup {
-			continue
+	}
+
+	// Fill missing descriptors from the saved catalog. Static defaults are
+	// only for a cold start with no account catalog at all.
+	if len(restored) == 0 && len(byFamily) == 0 {
+		restored = static
+	}
+	for family, info := range restored {
+		for _, level := range info.AntigravityDiscoveryLevels {
+			if byFamily[family][level] == nil {
+				add(family, level, antigravityDiscoveryVariant(info, family, level))
+			}
 		}
-		family, variant, ok := antigravitycatalog.BareGeminiFamilyID(id)
-		if !ok || variant == "" || variant == "tiered" {
-			continue
-		}
-		seenID[lowerID] = struct{}{}
-		byFamily[family] = append(byFamily[family], variantEntry{
-			info:    info,
-			variant: variant,
-			id:      id,
-		})
 	}
 
 	hasMultiVariantFamily := false
-	for _, entries := range byFamily {
-		if len(entries) >= 2 {
+	for _, variants := range byFamily {
+		if len(variants) >= 2 {
 			hasMultiVariantFamily = true
 			break
 		}
 	}
 
-	families := make([]string, 0, len(byFamily))
-	for family, entries := range byFamily {
-		if hasMultiVariantFamily && len(entries) < 2 {
+	levels := antigravitycatalog.CanonicalThinkingLevelOrder()
+	out := make([]map[string]any, 0, len(models))
+	for _, family := range slices.Sorted(maps.Keys(byFamily)) {
+		variants := byFamily[family]
+		if hasMultiVariantFamily && len(variants) < 2 {
 			continue
 		}
-		families = append(families, family)
-	}
-	sort.Strings(families)
-
-	levelOrder := antigravitycatalog.CanonicalThinkingLevelOrder()
-	levelRank := make(map[string]int, len(levelOrder))
-	for i, level := range levelOrder {
-		levelRank[level] = i
-	}
-	rankOf := func(variant string) int {
-		if rank, ok := levelRank[variant]; ok {
-			return rank
-		}
-		return len(levelOrder)
-	}
-
-	out := make([]map[string]any, 0, len(models))
-	for _, family := range families {
-		entries := byFamily[family]
-		sort.Slice(entries, func(i, j int) bool {
-			ri, rj := rankOf(entries[i].variant), rankOf(entries[j].variant)
-			if ri != rj {
-				return ri < rj
+		for _, level := range levels {
+			if info := variants[level]; info != nil {
+				out = append(out, formatAntigravityGeminiModel(info))
 			}
-			return entries[i].id < entries[j].id
-		})
-		for _, entry := range entries {
-			out = append(out, formatAntigravityGeminiModel(entry.info, entry.id))
 		}
 	}
 	return out
 }
 
-func formatAntigravityGeminiModel(info *registry.ModelInfo, id string) map[string]any {
+// agy needs a display label to group variants. Restored descriptors may
+// contain only the raw family ID, and static descriptions name one level.
+func antigravityDiscoveryVariant(info *registry.ModelInfo, family, level string) *registry.ModelInfo {
+	title := cases.Title(language.English)
+	label := strings.TrimSpace(info.DisplayName)
+	if label == "" || strings.EqualFold(label, family) {
+		label = title.String(strings.ReplaceAll(family, "-", " "))
+	}
+	displayLevel := title.String(level)
+	if level == "xhigh" {
+		displayLevel = "XHigh"
+	}
+	clone := *info
+	clone.ID = family + "-" + level
+	clone.Name = clone.ID
+	clone.DisplayName = label + " (" + displayLevel + ")"
+	clone.Description = clone.DisplayName
+	return &clone
+}
+
+func formatAntigravityGeminiModel(info *registry.ModelInfo) map[string]any {
 	name := strings.TrimSpace(info.Name)
 	if name == "" {
-		name = id
+		name = strings.TrimSpace(info.ID)
 	}
 	if !strings.HasPrefix(name, "models/") {
 		name = "models/" + name
