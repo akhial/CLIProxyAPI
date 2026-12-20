@@ -106,6 +106,10 @@ type ModelInfo struct {
 	// This is optional and currently used for Gemini thinking budget normalization.
 	Thinking *ThinkingSupport `json:"thinking,omitempty"`
 
+	// AntigravityDiscoveryLevels supplies gateway picker options on cold start.
+	// These levels do not register additional inference routes.
+	AntigravityDiscoveryLevels []string `json:"-"`
+
 	// Config holds model-specific runtime overrides loaded from models.json.
 	Config *ModelConfig `json:"config,omitempty"`
 
@@ -978,6 +982,7 @@ func CloneModelInfo(model *ModelInfo) *ModelInfo {
 		return nil
 	}
 	copyModel := *model
+	copyModel.AntigravityDiscoveryLevels = slices.Clone(model.AntigravityDiscoveryLevels)
 	if model.NativeCapabilities != nil {
 		copyCapabilities := *model.NativeCapabilities
 		if model.NativeCapabilities.WebSearch != nil {
@@ -2124,6 +2129,7 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 		count             int
 		info              *ModelInfo
 		supportsWebSearch bool
+		discoveryLevels   []string
 	}
 
 	providerModels := make(map[string]*providerModel)
@@ -2150,8 +2156,14 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 			entry.count++
 			if clientInfos != nil {
 				if info := clientInfos[modelID]; info != nil {
-					if entry.info == nil {
+					// Prefer concrete metadata over another account's cold-start fallback.
+					if entry.info == nil || (len(entry.info.AntigravityDiscoveryLevels) > 0 && len(info.AntigravityDiscoveryLevels) == 0) {
 						entry.info = info
+					}
+					for _, level := range info.AntigravityDiscoveryLevels {
+						if !slices.Contains(entry.discoveryLevels, level) {
+							entry.discoveryLevels = append(entry.discoveryLevels, level)
+						}
 					}
 					if info.SupportsWebSearch {
 						entry.supportsWebSearch = true
@@ -2234,6 +2246,9 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 				}
 			}
 			if cloned != nil {
+				if len(cloned.AntigravityDiscoveryLevels) > 0 {
+					cloned.AntigravityDiscoveryLevels = entry.discoveryLevels
+				}
 				if entry.supportsWebSearch {
 					cloned.SupportsWebSearch = true
 				}
