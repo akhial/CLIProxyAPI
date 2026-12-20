@@ -121,7 +121,7 @@ func getOrCreateGroupCache(groupKey string) *groupCache {
 		return val.(*groupCache)
 	}
 	sc := &groupCache{entries: make(map[string]SignatureEntry)}
-	actual, _ := signatureCache.LoadOrStore(groupKey, sc)
+	actual, _ := signatureCache.LoadOrStore(strings.Clone(groupKey), sc)
 	return actual.(*groupCache)
 }
 
@@ -200,6 +200,7 @@ func CacheSignatureBestEffort(ctx context.Context, modelName, text, signature st
 
 	groupKey := signatureCacheGroupKey(modelName, scope)
 	textHash := hashText(text)
+	clonedSignature := strings.Clone(signature)
 	for {
 		sc := getOrCreateGroupCache(groupKey)
 		sc.mu.Lock()
@@ -208,7 +209,7 @@ func CacheSignatureBestEffort(ctx context.Context, modelName, text, signature st
 			continue
 		}
 		sc.entries[textHash] = SignatureEntry{
-			Signature: signature,
+			Signature: clonedSignature,
 			Timestamp: time.Now(),
 		}
 		sc.mu.Unlock()

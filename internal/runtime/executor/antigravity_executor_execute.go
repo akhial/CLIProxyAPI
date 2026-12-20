@@ -214,7 +214,8 @@ func (a *antigravityCitationMetadataAccumulator) merge(cv ojson.Result) {
 // Execute performs a non-streaming request to the Antigravity API.
 func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	if errACP := helps.ValidateAntigravityACPRequest(baseModel, req, opts); errACP != nil {
+	acpInfo, errACP := helps.InspectAntigravityACPRequest(baseModel, req, opts)
+	if errACP != nil {
 		return resp, errACP
 	}
 	if helps.IsOpenAIImageRequest(opts) {
@@ -223,6 +224,10 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	if helps.HasResponsesCompactionItem(req.Payload) || helps.HasResponsesCompactionItem(opts.OriginalRequest) {
 		if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
 			return resp, compactionExpandError(errExpand)
+		}
+		acpInfo, errACP = helps.InspectAntigravityACPRequest(baseModel, req, opts)
+		if errACP != nil {
+			return resp, errACP
 		}
 	}
 	if opts.Alt == "responses/compact" || helps.HasResponsesCompactionTrigger(req.Payload) || helps.HasResponsesCompactionTrigger(opts.OriginalRequest) {
@@ -235,9 +240,9 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	lowerModel := strings.ToLower(baseModel)
 	isClaude := helps.IsAntigravityAnthropicModel(baseModel)
 	// Native agy sends generate_image as one non-streaming image_gen call.
-	isACPImage := helps.IsAntigravityACPImageRequest(req, opts)
+	isACPImage := acpInfo.IsImage
 	if isClaude || strings.Contains(lowerModel, "gemini-3-pro") || (strings.Contains(lowerModel, "gemini-3.1-flash-image") && !isACPImage) {
-		return e.executeClaudeNonStream(ctx, auth, req, opts)
+		return e.executeClaudeNonStream(ctx, auth, req, opts, acpInfo)
 	}
 
 	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
@@ -246,7 +251,7 @@ func (e *AntigravityExecutor) Execute(ctx context.Context, auth *cliproxyauth.Au
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	to := sdktranslator.FromString("antigravity")
 
-	prepared, errPrepare := e.prepareAntigravityRequest(ctx, auth, req, opts, baseModel, false, false)
+	prepared, errPrepare := e.prepareAntigravityRequest(ctx, auth, req, opts, baseModel, false, false, acpInfo)
 	if !prepared.cooldownRejected {
 		defer reporter.TrackFailure(ctx, &err)
 	}
@@ -977,7 +982,7 @@ func (e *AntigravityExecutor) executeCompaction(ctx context.Context, auth *clipr
 }
 
 // executeClaudeNonStream performs a claude non-streaming request to the Antigravity API.
-func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
+func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, acpInfo helps.AntigravityACPRequestInfo) (resp cliproxyexecutor.Response, err error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
 	if antigravityInTOSPause(e.cfg, auth) {
 		return resp, newAntigravityTOSPauseStatusErr()
@@ -989,7 +994,7 @@ func (e *AntigravityExecutor) executeClaudeNonStream(ctx context.Context, auth *
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	to := sdktranslator.FromString("antigravity")
 
-	prepared, errPrepare := e.prepareAntigravityRequest(ctx, auth, req, opts, baseModel, true, false)
+	prepared, errPrepare := e.prepareAntigravityRequest(ctx, auth, req, opts, baseModel, true, false, acpInfo)
 	if !prepared.cooldownRejected {
 		defer reporter.TrackFailure(ctx, &err)
 	}

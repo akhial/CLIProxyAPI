@@ -24,7 +24,8 @@ import (
 // ExecuteStream performs a streaming request to the Antigravity API.
 func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	if errACP := helps.ValidateAntigravityACPRequest(baseModel, req, opts); errACP != nil {
+	acpInfo, errACP := helps.InspectAntigravityACPRequest(baseModel, req, opts)
+	if errACP != nil {
 		return nil, errACP
 	}
 	if opts.Alt == "responses/compact" {
@@ -36,6 +37,10 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	if helps.HasResponsesCompactionItem(req.Payload) || helps.HasResponsesCompactionItem(opts.OriginalRequest) {
 		if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
 			return nil, compactionExpandError(errExpand)
+		}
+		acpInfo, errACP = helps.InspectAntigravityACPRequest(baseModel, req, opts)
+		if errACP != nil {
+			return nil, errACP
 		}
 	}
 	if helps.HasResponsesCompactionTrigger(req.Payload) || helps.HasResponsesCompactionTrigger(opts.OriginalRequest) {
@@ -53,7 +58,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	to := sdktranslator.FromString("antigravity")
 
-	prepared, errPrepare := e.prepareAntigravityRequest(ctx, auth, req, opts, baseModel, true, false)
+	prepared, errPrepare := e.prepareAntigravityRequest(ctx, auth, req, opts, baseModel, true, false, acpInfo)
 	if !prepared.cooldownRejected {
 		defer reporter.TrackFailure(ctx, &err)
 	}
