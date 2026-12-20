@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -67,6 +68,7 @@ func RecordAntigravityACPSearchCalls(opts executor.Options, request, response []
 	if session == "" || doc.Get("requestType").String() != "agent" || !acpDeclaresTool(doc, "search_web") {
 		return
 	}
+	session = strings.Clone(session)
 	for _, part := range ojson.GetBytesNoCopy(response, "candidates.0.content.parts").Array() {
 		call := part.Get("functionCall")
 		if call.Get("name").Str != "search_web" {
@@ -91,13 +93,17 @@ func RecordAntigravityACPSearchCalls(opts executor.Options, request, response []
 func (c *acpSessionCorrelator) hasSearch(key string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	now := c.now()
-	for _, entry := range c.searches[key] {
-		if !entry.expiresAt.Before(now) {
-			return true
-		}
+	queue, ok := c.searches[key]
+	if !ok {
+		return false
 	}
-	return false
+	pruned := prunePendingQueue(queue, c.now())
+	if len(pruned) == 0 {
+		delete(c.searches, key)
+		return false
+	}
+	c.searches[key] = pruned
+	return true
 }
 
 func (c *acpSessionCorrelator) takeSearch(key string) string {
@@ -110,5 +116,5 @@ func (c *acpSessionCorrelator) takeSearch(key string) string {
 // IsAntigravityACPSearchRequest identifies agy's standalone tool call after ACP validation.
 func IsAntigravityACPSearchRequest(source []byte, opts executor.Options) bool {
 	return strings.TrimSpace(opts.Headers.Get(acpConversationHeader)) == "" &&
-		acpSearchKey(ojson.ParseBytes(source), acpCallerKey(opts.Metadata)) != ""
+		acpSearchKey(util.ParseGJSONBytesNoCopy(source), acpCallerKey(opts.Metadata)) != ""
 }

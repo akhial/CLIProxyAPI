@@ -7,7 +7,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
+	"github.com/MoeForge/moego/ojson"
 	homekv "github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	internalsignature "github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
 	log "github.com/sirupsen/logrus"
@@ -686,5 +688,81 @@ func TestGetModelGroup_NamespacedParityWithSignatureProvider(t *testing.T) {
 				t.Errorf("SignatureProviderFromModelName(%q) = %q, want %q", tc.model, gotProvider, tc.wantProvider)
 			}
 		})
+	}
+}
+
+func stringAliasesSlice(s string, buf []byte) bool {
+	if len(s) == 0 || len(buf) == 0 {
+		return false
+	}
+	strPtr := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+	bufStart := uintptr(unsafe.Pointer(unsafe.SliceData(buf)))
+	bufEnd := bufStart + uintptr(len(buf))
+	return strPtr >= bufStart && strPtr < bufEnd
+}
+
+func TestCacheSignatureDetachesZeroCopyStrings(t *testing.T) {
+	ClearSignatureCache("")
+	t.Cleanup(func() { ClearSignatureCache("") })
+
+	wantSig := "sig_zero_copy_detachment_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	wantModel := "custom-zero-copy-signature-model"
+	payload := []byte(`{"model":"` + wantModel + `","candidates":[{"content":{"parts":[{"thoughtSignature":"` + wantSig + `"}]}}],"padding":"` + strings.Repeat("p", 4096) + `"}`)
+
+	zeroCopySig := ojson.GetBytesNoCopy(payload, "candidates.0.content.parts.0.thoughtSignature").String()
+	zeroCopyModel := ojson.GetBytesNoCopy(payload, "model").String()
+	if !stringAliasesSlice(zeroCopySig, payload) {
+		t.Fatal("test setup: expected zero-copy signature to alias payload buffer")
+	}
+	if !stringAliasesSlice(zeroCopyModel, payload) {
+		t.Fatal("test setup: expected zero-copy model to alias payload buffer")
+	}
+
+	CacheSignature(zeroCopyModel, "thinking-unscoped", zeroCopySig)
+	scopedCtx := WithSignatureCacheScope(context.Background(), "cred-scope-zero-copy")
+	if !CacheSignatureBestEffort(scopedCtx, testModelName, "thinking-scoped", zeroCopySig) {
+		t.Fatal("CacheSignatureBestEffort() = false, want true")
+	}
+
+	// Corrupt the original buffer in place to prove cached strings and keys are detached.
+	for i := range payload {
+		payload[i] = 'X'
+	}
+
+	gotUnscoped := GetCachedSignature(wantModel, "thinking-unscoped")
+	if gotUnscoped != wantSig {
+		t.Fatalf("GetCachedSignature() = %q, want %q", gotUnscoped, wantSig)
+	}
+	if stringAliasesSlice(gotUnscoped, payload) {
+		t.Fatal("cached unscoped signature aliases original payload buffer")
+	}
+
+	gotScoped, errScoped := GetCachedSignatureRequired(scopedCtx, testModelName, "thinking-scoped")
+	if errScoped != nil {
+		t.Fatalf("GetCachedSignatureRequired() error = %v", errScoped)
+	}
+	if gotScoped != wantSig {
+		t.Fatalf("GetCachedSignatureRequired() = %q, want %q", gotScoped, wantSig)
+	}
+	if stringAliasesSlice(gotScoped, payload) {
+		t.Fatal("cached scoped signature aliases original payload buffer")
+	}
+
+	foundModelKey := false
+	signatureCache.Range(func(key, _ any) bool {
+		k, ok := key.(string)
+		if !ok {
+			return true
+		}
+		if stringAliasesSlice(k, payload) {
+			t.Fatalf("signatureCache key %q aliases original payload buffer", k)
+		}
+		if k == wantModel {
+			foundModelKey = true
+		}
+		return true
+	})
+	if !foundModelKey {
+		t.Fatalf("expected signatureCache to contain detached key %q", wantModel)
 	}
 }

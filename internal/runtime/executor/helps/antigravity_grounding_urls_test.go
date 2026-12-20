@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -800,4 +801,140 @@ func TestResolveAntigravityGroundingURLsHeadFallbackSetsUserAgentAndUsesCache(t 
 			t.Fatalf("HEAD request %d User-Agent = %q, want %q", i, ua, wantUA)
 		}
 	}
+}
+
+func stringAliasesBytes(s string, buf []byte) bool {
+	if len(s) == 0 || len(buf) == 0 {
+		return false
+	}
+	strPtr := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+	bufStart := uintptr(unsafe.Pointer(unsafe.SliceData(buf)))
+	bufEnd := bufStart + uintptr(len(buf))
+	return strPtr >= bufStart && strPtr < bufEnd
+}
+
+func TestResolveAntigravityGroundingURLsCacheDetachesZeroCopyStrings(t *testing.T) {
+	const (
+		redirectHead    = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/zero-copy-head-pin"
+		resolvedHead    = "https://resolved.example/zero-copy-head"
+		redirectRewrite = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/zero-copy-rewrite-pin"
+		resolvedRewrite = "https://resolved.example/zero-copy-rewrite"
+		accessToken     = "ya29.zero-copy-grounding-token"
+	)
+
+	t.Run("head_redirect_cache_key_and_value_detached", func(t *testing.T) {
+		cacheKey := antigravityGroundingURLCacheKey{
+			baseURL:     antigravityGroundingHeadCacheKey,
+			originalURI: redirectHead,
+		}
+		antigravityGroundingURLCache.Delete(cacheKey)
+		t.Cleanup(func() {
+			antigravityGroundingURLCache.Delete(cacheKey)
+		})
+
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", groundingURLRoundTripper(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": []string{resolvedHead}},
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		}))
+
+		payload := []byte(`{"response":{"candidates":[{"groundingMetadata":{"groundingChunks":[{"web":{"uri":"` + redirectHead + `"}}]}}],"padding":"` + strings.Repeat("a", 4096) + `"}}`)
+		zeroCopyURI := ojson.NewDoc(payload).Get("response.candidates.0.groundingMetadata.groundingChunks.0.web.uri").String()
+		if !stringAliasesBytes(zeroCopyURI, payload) {
+			t.Fatal("test setup: expected ojson.NewDoc web.uri to alias payload buffer")
+		}
+
+		out := ResolveAntigravityGroundingURLs(ctx, nil, nil, payload)
+		if got := ojson.GetBytes(out, "response.candidates.0.groundingMetadata.groundingChunks.0.web.uri").String(); got != resolvedHead {
+			t.Fatalf("resolved uri = %q, want %q", got, resolvedHead)
+		}
+
+		for i := range payload {
+			payload[i] = 'X'
+		}
+
+		gotCached, ok := antigravityGroundingURLCache.Get(cacheKey)
+		if !ok || gotCached != resolvedHead {
+			t.Fatalf("cache lookup after payload mutation = (%q, %v), want (%q, true)", gotCached, ok, resolvedHead)
+		}
+
+		antigravityGroundingURLCache.mu.Lock()
+		elem, exists := antigravityGroundingURLCache.items[cacheKey]
+		var storedKey antigravityGroundingURLCacheKey
+		var storedVal string
+		if exists {
+			entry := elem.Value.(*boundedLRUEntry[antigravityGroundingURLCacheKey, string])
+			storedKey = entry.key
+			storedVal = entry.value
+		}
+		antigravityGroundingURLCache.mu.Unlock()
+		if !exists {
+			t.Fatal("expected cache entry to remain addressable after payload mutation")
+		}
+		if stringAliasesBytes(storedKey.originalURI, payload) || stringAliasesBytes(storedVal, payload) {
+			t.Fatal("grounding URL cache entry aliases original payload buffer")
+		}
+	})
+
+	t.Run("rewrite_uri_cache_key_baseURL_and_value_detached", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"redirectUri":"`+resolvedRewrite+`","padding":"`+strings.Repeat("b", 4096)+`"}`)
+		}))
+		defer srv.Close()
+
+		wantBaseURL := srv.URL
+		baseURLBuf := []byte(`{"base":"` + wantBaseURL + `","padding":"` + strings.Repeat("c", 4096) + `"}`)
+		zeroCopyBaseURL := ojson.GetBytesNoCopy(baseURLBuf, "base").String()
+		if !stringAliasesBytes(zeroCopyBaseURL, baseURLBuf) {
+			t.Fatal("test setup: expected zero-copy baseURL to alias baseURLBuf")
+		}
+
+		cacheKey := antigravityGroundingURLCacheKey{
+			baseURL:     wantBaseURL,
+			originalURI: redirectRewrite,
+		}
+		antigravityGroundingURLCache.Delete(cacheKey)
+		t.Cleanup(func() {
+			antigravityGroundingURLCache.Delete(cacheKey)
+		})
+
+		payload := []byte(`{"candidates":[{"groundingMetadata":{"groundingChunks":[{"web":{"uri":"` + redirectRewrite + `"}}]}}],"padding":"` + strings.Repeat("d", 4096) + `"}`)
+		auth := &cliproxyauth.Auth{ID: "grounding-zero-copy-rewrite", Provider: "antigravity"}
+		out := ResolveAntigravityGroundingURLsWithToken(context.Background(), nil, auth, zeroCopyBaseURL, accessToken, payload)
+		if got := ojson.GetBytes(out, "candidates.0.groundingMetadata.groundingChunks.0.web.uri").String(); got != resolvedRewrite {
+			t.Fatalf("resolved uri = %q, want %q", got, resolvedRewrite)
+		}
+
+		for i := range payload {
+			payload[i] = 'X'
+		}
+		for i := range baseURLBuf {
+			baseURLBuf[i] = 'Y'
+		}
+
+		gotCached, ok := antigravityGroundingURLCache.Get(cacheKey)
+		if !ok || gotCached != resolvedRewrite {
+			t.Fatalf("cache lookup after buffer mutation = (%q, %v), want (%q, true)", gotCached, ok, resolvedRewrite)
+		}
+
+		antigravityGroundingURLCache.mu.Lock()
+		elem, exists := antigravityGroundingURLCache.items[cacheKey]
+		var storedKey antigravityGroundingURLCacheKey
+		var storedVal string
+		if exists {
+			entry := elem.Value.(*boundedLRUEntry[antigravityGroundingURLCacheKey, string])
+			storedKey = entry.key
+			storedVal = entry.value
+		}
+		antigravityGroundingURLCache.mu.Unlock()
+		if !exists {
+			t.Fatal("expected rewriteUri cache entry to remain addressable after buffer mutation")
+		}
+		if stringAliasesBytes(storedKey.originalURI, payload) || stringAliasesBytes(storedKey.baseURL, baseURLBuf) || stringAliasesBytes(storedVal, payload) {
+			t.Fatal("rewriteUri grounding URL cache entry aliases input buffer")
+		}
+	})
 }

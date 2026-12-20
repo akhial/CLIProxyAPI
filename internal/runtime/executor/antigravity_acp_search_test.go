@@ -117,3 +117,50 @@ func TestAntigravityACPSearch(t *testing.T) {
 		})
 	}
 }
+
+func TestAntigravityACPSearchRejectedOnStreamAndCountTokens(t *testing.T) {
+	const call = `{"response":{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"search_web","args":{"query":"example weather","domain":"example.org"}}}]},"finishReason":"STOP"}]}}`
+	upstreamHits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		b, _ := io.ReadAll(r.Body)
+		if ojson.GetBytes(b, "requestType").String() == "web_search" {
+			_, _ = io.WriteString(w, `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"sunny"}]},"finishReason":"STOP"}]}}`)
+			return
+		}
+		_, _ = io.WriteString(w, call)
+	}))
+	defer srv.Close()
+
+	auth := testAntigravityACPAuth(srv.URL)
+	auth.ID = t.Name()
+	seedAntigravityImageCatalog(t, auth)
+	exec := NewAntigravityExecutor(&config.Config{})
+	worker := t.Name()
+
+	main := ojson.NewDoc(sampleACPMainPayload("linux", acpImageParentConv, "search weather"))
+	_ = main.SetRaw("tools", `[{"functionDeclarations":[{"name":"search_web","parametersJsonSchema":{"type":"object","properties":{"query":{"type":"string"}}}}]}]`)
+	mainReq := cliproxyexecutor.Request{Model: "gemini-helium-low", Payload: main.Bytes()}
+	if _, err := exec.Execute(t.Context(), auth, mainReq, acpImageOptions(worker, mainReq.Model, mainReq.Payload, false)); err != nil {
+		t.Fatalf("parent Execute: %v", err)
+	}
+
+	searchReq := cliproxyexecutor.Request{Model: "gemini-3.5-flash-lite", Payload: []byte(sampleACPSearch)}
+	if _, err := exec.ExecuteStream(t.Context(), auth, searchReq, acpImageOptions(worker, searchReq.Model, searchReq.Payload, true)); err == nil || !strings.Contains(err.Error(), "ACP search requires generateContent") {
+		t.Fatalf("ExecuteStream(search) error = %v, want ACP search requires generateContent", err)
+	}
+	if _, err := exec.CountTokens(t.Context(), auth, searchReq, acpImageOptions(worker, searchReq.Model, searchReq.Payload, false)); err == nil || !strings.Contains(err.Error(), "ACP search requires generateContent") {
+		t.Fatalf("CountTokens(search) error = %v, want ACP search requires generateContent", err)
+	}
+	if upstreamHits != 1 {
+		t.Fatalf("upstreamHits after rejected stream/countTokens = %d, want 1", upstreamHits)
+	}
+
+	// Rejected stream and countTokens calls must not consume the pending search grant.
+	if _, err := exec.Execute(t.Context(), auth, searchReq, acpImageOptions(worker, searchReq.Model, searchReq.Payload, false)); err != nil {
+		t.Fatalf("Execute(search) after rejected stream/countTokens: %v", err)
+	}
+	if upstreamHits != 2 {
+		t.Fatalf("upstreamHits after unary search = %d, want 2", upstreamHits)
+	}
+}
