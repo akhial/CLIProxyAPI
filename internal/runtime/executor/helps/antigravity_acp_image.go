@@ -12,6 +12,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
@@ -36,27 +37,71 @@ type acpImageTurn struct {
 	expiresAt    time.Time
 }
 
+func (c *acpSessionCorrelator) pruneExpiredImageTurnsLocked(now time.Time) {
+	if len(c.imageTurnOrd) == 0 {
+		c.imageTurnsNextExpiry = time.Time{}
+		return
+	}
+	if !c.imageTurnsNextExpiry.IsZero() && now.Before(c.imageTurnsNextExpiry) {
+		return
+	}
+	kept := c.imageTurnOrd[:0]
+	var nextExpiry time.Time
+	for _, caller := range c.imageTurnOrd {
+		turn, ok := c.imageTurns[caller]
+		if !ok || !now.Before(turn.expiresAt) {
+			delete(c.imageTurns, caller)
+			continue
+		}
+		if nextExpiry.IsZero() || turn.expiresAt.Before(nextExpiry) {
+			nextExpiry = turn.expiresAt
+		}
+		kept = append(kept, caller)
+	}
+	clear(c.imageTurnOrd[len(kept):])
+	c.imageTurnOrd = kept
+	c.imageTurnsNextExpiry = nextExpiry
+}
+
 func (c *acpSessionCorrelator) recordImageTurn(caller, trajectoryID string, lastStep int) {
 	if caller == "" || trajectoryID == "" {
 		return
 	}
+	caller = strings.Clone(caller)
+	trajectoryID = strings.Clone(trajectoryID)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	now := c.now()
+	c.pruneExpiredImageTurnsLocked(now)
 	if _, exists := c.imageTurns[caller]; !exists {
 		if len(c.imageTurnOrd) >= acpSessionCacheMaxEntries {
 			delete(c.imageTurns, c.imageTurnOrd[0])
-			c.imageTurnOrd = c.imageTurnOrd[1:]
+			copy(c.imageTurnOrd, c.imageTurnOrd[1:])
+			c.imageTurnOrd[len(c.imageTurnOrd)-1] = ""
+			c.imageTurnOrd = c.imageTurnOrd[:len(c.imageTurnOrd)-1]
 		}
 		c.imageTurnOrd = append(c.imageTurnOrd, caller)
 	}
-	c.imageTurns[caller] = acpImageTurn{trajectoryID: trajectoryID, nextStep: lastStep + 2, expiresAt: c.now().Add(acpImageTurnTTL)}
+	expiresAt := now.Add(acpImageTurnTTL)
+	if c.imageTurnsNextExpiry.IsZero() || expiresAt.Before(c.imageTurnsNextExpiry) {
+		c.imageTurnsNextExpiry = expiresAt
+	}
+	c.imageTurns[caller] = acpImageTurn{trajectoryID: trajectoryID, nextStep: lastStep + 2, expiresAt: expiresAt}
 }
 
 func (c *acpSessionCorrelator) hasImageTurn(caller string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	turn, ok := c.imageTurns[caller]
-	return ok && c.now().Before(turn.expiresAt)
+	if !ok {
+		return false
+	}
+	now := c.now()
+	if !now.Before(turn.expiresAt) {
+		c.pruneExpiredImageTurnsLocked(now)
+		return false
+	}
+	return true
 }
 
 // nextImageCall returns the trajectory and step of the caller's next
@@ -65,7 +110,12 @@ func (c *acpSessionCorrelator) nextImageCall(caller string) (string, int, bool) 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	turn, ok := c.imageTurns[caller]
-	if !ok || !c.now().Before(turn.expiresAt) {
+	if !ok {
+		return "", 0, false
+	}
+	now := c.now()
+	if !now.Before(turn.expiresAt) {
+		c.pruneExpiredImageTurnsLocked(now)
 		return "", 0, false
 	}
 	step := turn.nextStep
@@ -80,6 +130,7 @@ func (c *acpSessionCorrelator) recordRoot(scope, conversation, root string) {
 		return
 	}
 	key := scope + "\x00" + conversation
+	root = strings.Clone(root)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, exists := c.roots[key]; !exists {
@@ -182,14 +233,14 @@ func IsAntigravityACPImageRequest(req executor.Request, opts executor.Options) b
 	if len(source) == 0 {
 		source = req.Payload
 	}
-	return len(source) > 0 && ojson.ValidBytes(source) && isAntigravityACPImageResult(ojson.ParseBytes(source))
+	return len(source) > 0 && ojson.ValidBytes(source) && isAntigravityACPImageResult(util.ParseGJSONBytesNoCopy(source))
 }
 
 // isACPImageSource matches the client's request: translation adds fields
 // (such as safety settings) agy never sent.
 func isACPImageSource(opts executor.Options, doc *ojson.Doc) bool {
 	if len(opts.OriginalRequest) > 0 && ojson.ValidBytes(opts.OriginalRequest) {
-		return isAntigravityACPImageResult(ojson.ParseBytes(opts.OriginalRequest))
+		return isAntigravityACPImageResult(util.ParseGJSONBytesNoCopy(opts.OriginalRequest))
 	}
 	return isAntigravityACPImageResult(doc.Get("request"))
 }
@@ -350,28 +401,32 @@ func acpSourceUsesThinkingBudgetFallback(source []byte) bool {
 	if len(source) == 0 || !ojson.ValidBytes(source) {
 		return false
 	}
-	root := ojson.ParseBytes(source)
+	root := util.ParseGJSONBytesNoCopy(source)
 	if req := root.Get("request"); req.IsObject() {
 		root = req
 	}
-	prefixes := []string{
-		"generationConfig.thinkingConfig",
-		"generationConfig.thinking_config",
-		"generation_config.thinking_config",
-		"generation_config.thinkingConfig",
-	}
 	hasBudget := false
-	for _, prefix := range prefixes {
-		for _, levelKey := range []string{"thinkingLevel", "thinking_level"} {
-			v := root.Get(prefix + "." + levelKey)
-			if v.Type == ojson.Number || (v.Type == ojson.String && strings.TrimSpace(v.Str) != "") {
-				return false
-			}
+	for _, genKey := range []string{"generationConfig", "generation_config"} {
+		gen := root.Get(genKey)
+		if !gen.IsObject() {
+			continue
 		}
-		for _, budgetKey := range []string{"thinkingBudget", "thinking_budget"} {
-			v := root.Get(prefix + "." + budgetKey)
-			if v.Type == ojson.Number && v.Int() > 0 {
-				hasBudget = true
+		for _, tcKey := range []string{"thinkingConfig", "thinking_config"} {
+			tc := gen.Get(tcKey)
+			if !tc.IsObject() {
+				continue
+			}
+			for _, levelKey := range []string{"thinkingLevel", "thinking_level"} {
+				v := tc.Get(levelKey)
+				if v.Type == ojson.Number || (v.Type == ojson.String && strings.TrimSpace(v.Str) != "") {
+					return false
+				}
+			}
+			for _, budgetKey := range []string{"thinkingBudget", "thinking_budget"} {
+				v := tc.Get(budgetKey)
+				if v.Type == ojson.Number && v.Int() > 0 {
+					hasBudget = true
+				}
 			}
 		}
 	}
