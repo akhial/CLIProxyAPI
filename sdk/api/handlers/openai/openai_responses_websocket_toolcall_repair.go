@@ -13,86 +13,341 @@ import (
 )
 
 const (
-	websocketToolOutputCacheMaxPerSession = 256
-	websocketToolOutputCacheTTL           = 30 * time.Minute
+	websocketToolOutputCacheMaxPerSession      = 256
+	websocketToolOutputCacheMaxBytesPerSession = 2 << 20
+	websocketToolOutputCacheMaxTotalBytes      = 32 << 20
+	websocketToolOutputCacheTTL                = 30 * time.Minute
 )
 
-var defaultWebsocketToolOutputCache = newWebsocketToolOutputCache(0, websocketToolOutputCacheMaxPerSession)
-var defaultWebsocketToolCallCache = newWebsocketToolOutputCache(0, websocketToolOutputCacheMaxPerSession)
+var defaultWebsocketToolOutputCache = newWebsocketToolOutputCache(websocketToolOutputCacheTTL, websocketToolOutputCacheMaxPerSession)
+var defaultWebsocketToolCallCache = newWebsocketToolOutputCache(websocketToolOutputCacheTTL, websocketToolOutputCacheMaxPerSession)
 var defaultWebsocketToolSessionRefs = newWebsocketToolSessionRefCounter()
 var defaultWebsocketToolCacheTransactionMu sync.RWMutex
 
 type websocketToolOutputCache struct {
-	mu            sync.Mutex
-	ttl           time.Duration
-	maxPerSession int
-	sessions      map[string]*websocketToolOutputSession
+	mu                 sync.Mutex
+	ttl                time.Duration
+	maxPerSession      int
+	maxBytesPerSession int
+	maxTotalBytes      int
+	totalBytes         int
+	nowFunc            func() time.Time
+	sessions           map[string]*websocketToolOutputSession
+	head               *websocketToolOutputSession
+	tail               *websocketToolOutputSession
 }
 
 type websocketToolOutputSession struct {
-	lastSeen time.Time
-	outputs  map[string]json.RawMessage
-	order    []string
+	key        string
+	lastSeen   time.Time
+	outputs    map[string]*websocketToolCacheEntry
+	head       *websocketToolCacheEntry
+	tail       *websocketToolCacheEntry
+	totalBytes int
+	prev       *websocketToolOutputSession
+	next       *websocketToolOutputSession
+}
+
+type websocketToolCacheEntry struct {
+	callID string
+	raw    json.RawMessage
+	size   int
+	prev   *websocketToolCacheEntry
+	next   *websocketToolCacheEntry
 }
 
 type responsesWebsocketToolCacheTurn struct {
-	sessionKey  string
-	outputs     map[string]json.RawMessage
-	outputOrder []string
-	calls       map[string]json.RawMessage
-	callOrder   []string
+	sessionKey    string
+	outputCache   *websocketToolOutputCache
+	callCache     *websocketToolOutputCache
+	outputs       map[string]json.RawMessage
+	outputOrder   []string
+	outputDeletes map[string]struct{}
+	calls         map[string]json.RawMessage
+	callOrder     []string
+	callDeletes   map[string]struct{}
 }
 
 func newWebsocketToolOutputCache(ttl time.Duration, maxPerSession int) *websocketToolOutputCache {
+	return newWebsocketToolOutputCacheWithLimits(
+		ttl,
+		maxPerSession,
+		websocketToolOutputCacheMaxBytesPerSession,
+		websocketToolOutputCacheMaxTotalBytes,
+	)
+}
+
+func newWebsocketToolOutputCacheWithLimits(
+	ttl time.Duration,
+	maxPerSession int,
+	maxBytesPerSession int,
+	maxTotalBytes int,
+) *websocketToolOutputCache {
 	if ttl < 0 {
 		ttl = websocketToolOutputCacheTTL
 	}
 	if maxPerSession <= 0 {
 		maxPerSession = websocketToolOutputCacheMaxPerSession
 	}
+	if maxBytesPerSession <= 0 {
+		maxBytesPerSession = websocketToolOutputCacheMaxBytesPerSession
+	}
+	if maxTotalBytes <= 0 {
+		maxTotalBytes = websocketToolOutputCacheMaxTotalBytes
+	}
 	return &websocketToolOutputCache{
-		ttl:           ttl,
-		maxPerSession: maxPerSession,
-		sessions:      make(map[string]*websocketToolOutputSession),
+		ttl:                ttl,
+		maxPerSession:      maxPerSession,
+		maxBytesPerSession: maxBytesPerSession,
+		maxTotalBytes:      maxTotalBytes,
+		sessions:           make(map[string]*websocketToolOutputSession),
+	}
+}
+
+func (c *websocketToolOutputCache) now() time.Time {
+	if c != nil && c.nowFunc != nil {
+		return c.nowFunc()
+	}
+	return time.Now()
+}
+
+func (c *websocketToolOutputCache) effectiveSessionByteLimit() int {
+	if c == nil {
+		return 0
+	}
+	limit := c.maxBytesPerSession
+	if c.maxTotalBytes > 0 && (limit <= 0 || c.maxTotalBytes < limit) {
+		limit = c.maxTotalBytes
+	}
+	return limit
+}
+
+func (c *websocketToolOutputCache) linkSessionTailLocked(session *websocketToolOutputSession) {
+	session.prev = c.tail
+	session.next = nil
+	if c.tail != nil {
+		c.tail.next = session
+	} else {
+		c.head = session
+	}
+	c.tail = session
+}
+
+func (c *websocketToolOutputCache) unlinkSessionLocked(session *websocketToolOutputSession) {
+	if session.prev != nil {
+		session.prev.next = session.next
+	} else if c.head == session {
+		c.head = session.next
+	}
+	if session.next != nil {
+		session.next.prev = session.prev
+	} else if c.tail == session {
+		c.tail = session.prev
+	}
+	session.prev = nil
+	session.next = nil
+}
+
+func (c *websocketToolOutputCache) moveSessionToTailLocked(session *websocketToolOutputSession) {
+	if c.tail == session {
+		return
+	}
+	c.unlinkSessionLocked(session)
+	c.linkSessionTailLocked(session)
+}
+
+func (c *websocketToolOutputCache) removeSessionLocked(session *websocketToolOutputSession) {
+	if session == nil {
+		return
+	}
+	c.unlinkSessionLocked(session)
+	delete(c.sessions, session.key)
+	c.totalBytes -= session.totalBytes
+	if c.totalBytes < 0 {
+		c.totalBytes = 0
+	}
+	session.outputs = nil
+	session.head = nil
+	session.tail = nil
+	session.totalBytes = 0
+}
+
+func (s *websocketToolOutputSession) linkEntryTail(entry *websocketToolCacheEntry) {
+	entry.prev = s.tail
+	entry.next = nil
+	if s.tail != nil {
+		s.tail.next = entry
+	} else {
+		s.head = entry
+	}
+	s.tail = entry
+}
+
+func (s *websocketToolOutputSession) unlinkEntry(entry *websocketToolCacheEntry) {
+	if entry.prev != nil {
+		entry.prev.next = entry.next
+	} else if s.head == entry {
+		s.head = entry.next
+	}
+	if entry.next != nil {
+		entry.next.prev = entry.prev
+	} else if s.tail == entry {
+		s.tail = entry.prev
+	}
+	entry.prev = nil
+	entry.next = nil
+}
+
+func (s *websocketToolOutputSession) moveEntryToTail(entry *websocketToolCacheEntry) {
+	if s.tail == entry {
+		return
+	}
+	s.unlinkEntry(entry)
+	s.linkEntryTail(entry)
+}
+
+func (c *websocketToolOutputCache) removeEntryLocked(session *websocketToolOutputSession, entry *websocketToolCacheEntry) {
+	if session == nil || entry == nil {
+		return
+	}
+	session.unlinkEntry(entry)
+	delete(session.outputs, entry.callID)
+	session.totalBytes -= entry.size
+	if session.totalBytes < 0 {
+		session.totalBytes = 0
+	}
+	c.totalBytes -= entry.size
+	if c.totalBytes < 0 {
+		c.totalBytes = 0
+	}
+	entry.raw = nil
+	entry.size = 0
+}
+
+func (c *websocketToolOutputCache) deleteEntryLocked(session *websocketToolOutputSession, callID string) {
+	if session == nil || callID == "" {
+		return
+	}
+	entry, ok := session.outputs[callID]
+	if !ok || entry == nil {
+		return
+	}
+	c.removeEntryLocked(session, entry)
+	if len(session.outputs) == 0 {
+		c.removeSessionLocked(session)
 	}
 }
 
 func (c *websocketToolOutputCache) record(sessionKey string, callID string, item json.RawMessage) {
 	sessionKey = strings.TrimSpace(sessionKey)
-	callID = strings.Clone(strings.TrimSpace(callID))
+	callID = strings.TrimSpace(callID)
 	if sessionKey == "" || callID == "" || c == nil {
 		return
 	}
 
-	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	now := c.now()
 	c.cleanupLocked(now)
+	c.recordLocked(sessionKey, callID, item, now, false)
+}
 
+func (c *websocketToolOutputCache) recordLocked(sessionKey string, callID string, item json.RawMessage, now time.Time, owned bool) {
+	if c == nil || sessionKey == "" || callID == "" {
+		return
+	}
+
+	itemSize := len(item)
+	sessionByteLimit := c.effectiveSessionByteLimit()
+	if itemSize == 0 || (sessionByteLimit > 0 && itemSize > sessionByteLimit) {
+		// Skip oversized or empty payloads without evicting healthy entries,
+		// while removing any stale cached entry for the same call_id.
+		if session := c.sessions[sessionKey]; session != nil {
+			c.deleteEntryLocked(session, callID)
+			if c.sessions[sessionKey] == session {
+				session.lastSeen = now
+				c.moveSessionToTailLocked(session)
+			}
+		}
+		return
+	}
+
+	if c.sessions == nil {
+		c.sessions = make(map[string]*websocketToolOutputSession)
+	}
 	session, ok := c.sessions[sessionKey]
 	if !ok || session == nil {
+		clonedSessionKey := strings.Clone(sessionKey)
 		session = &websocketToolOutputSession{
+			key:      clonedSessionKey,
 			lastSeen: now,
-			outputs:  make(map[string]json.RawMessage),
+			outputs:  make(map[string]*websocketToolCacheEntry),
 		}
-		c.sessions[sessionKey] = session
+		c.sessions[clonedSessionKey] = session
+		c.linkSessionTailLocked(session)
+	} else {
+		session.lastSeen = now
+		c.moveSessionToTailLocked(session)
 	}
-	session.lastSeen = now
 
-	if _, exists := session.outputs[callID]; !exists {
-		session.order = append(session.order, callID)
-	}
 	// Do not sanitize here: client-originated items also reach this method
 	// (repair first pass, turn commit) and must round-trip unchanged.
 	// Upstream items are sanitized at their recording entry points.
-	session.outputs[callID] = append(json.RawMessage(nil), item...)
+	if existing, exists := session.outputs[callID]; exists && existing != nil {
+		if !bytes.Equal(existing.raw, item) {
+			delta := itemSize - existing.size
+			if owned {
+				existing.raw = item
+			} else {
+				existing.raw = append(json.RawMessage(nil), item...)
+			}
+			existing.size = itemSize
+			session.totalBytes += delta
+			c.totalBytes += delta
+		}
+		session.moveEntryToTail(existing)
+	} else {
+		clonedCallID := strings.Clone(callID)
+		stored := item
+		if !owned {
+			stored = append(json.RawMessage(nil), item...)
+		}
+		entry := &websocketToolCacheEntry{
+			callID: clonedCallID,
+			raw:    stored,
+			size:   itemSize,
+		}
+		session.outputs[clonedCallID] = entry
+		session.linkEntryTail(entry)
+		session.totalBytes += itemSize
+		c.totalBytes += itemSize
+	}
 
-	for len(session.order) > c.maxPerSession {
-		evict := session.order[0]
-		session.order[0] = ""
-		session.order = session.order[1:]
-		delete(session.outputs, evict)
+	for (c.maxPerSession > 0 && len(session.outputs) > c.maxPerSession) || (sessionByteLimit > 0 && session.totalBytes > sessionByteLimit) {
+		if session.head == nil {
+			break
+		}
+		c.removeEntryLocked(session, session.head)
+	}
+	if len(session.outputs) == 0 {
+		c.removeSessionLocked(session)
+		return
+	}
+
+	for c.maxTotalBytes > 0 && c.totalBytes > c.maxTotalBytes {
+		victim := c.head
+		if victim == nil || victim == session {
+			break
+		}
+		if victim.head == nil {
+			c.removeSessionLocked(victim)
+			continue
+		}
+		c.removeEntryLocked(victim, victim.head)
+		if len(victim.outputs) == 0 {
+			c.removeSessionLocked(victim)
+		}
 	}
 }
 
@@ -103,10 +358,10 @@ func (c *websocketToolOutputCache) get(sessionKey string, callID string) (json.R
 		return nil, false
 	}
 
-	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	now := c.now()
 	c.cleanupLocked(now)
 
 	session, ok := c.sessions[sessionKey]
@@ -114,11 +369,13 @@ func (c *websocketToolOutputCache) get(sessionKey string, callID string) (json.R
 		return nil, false
 	}
 	session.lastSeen = now
-	item, ok := session.outputs[callID]
-	if !ok || len(item) == 0 {
+	c.moveSessionToTailLocked(session)
+	entry, ok := session.outputs[callID]
+	if !ok || entry == nil || len(entry.raw) == 0 {
 		return nil, false
 	}
-	return append(json.RawMessage(nil), item...), true
+	session.moveEntryToTail(entry)
+	return append(json.RawMessage(nil), entry.raw...), true
 }
 
 func (c *websocketToolOutputCache) cleanupLocked(now time.Time) {
@@ -126,14 +383,12 @@ func (c *websocketToolOutputCache) cleanupLocked(now time.Time) {
 		return
 	}
 
-	for key, session := range c.sessions {
-		if session == nil {
-			delete(c.sessions, key)
-			continue
+	for c.head != nil {
+		session := c.head
+		if now.Sub(session.lastSeen) <= c.ttl {
+			break
 		}
-		if now.Sub(session.lastSeen) > c.ttl {
-			delete(c.sessions, key)
-		}
+		c.removeSessionLocked(session)
 	}
 }
 
@@ -146,7 +401,190 @@ func (c *websocketToolOutputCache) deleteSession(sessionKey string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	delete(c.sessions, sessionKey)
+	if session := c.sessions[sessionKey]; session != nil {
+		c.removeSessionLocked(session)
+	}
+}
+
+// collectRecentInputIndices selects the chronological suffix of unique call_ids
+// that fits within the cache's per-session count and byte limits, plus any
+// indices whose latest occurrence exceeds the single-entry byte cap.
+func (c *websocketToolOutputCache) collectRecentInputIndices(
+	items []responsesWebsocketInputItem,
+	matchType func(string) bool,
+) (keep []int, oversized []int) {
+	if c == nil || len(items) == 0 {
+		return nil, nil
+	}
+	maxCount := c.maxPerSession
+	byteLimit := c.effectiveSessionByteLimit()
+
+	var seen map[string]struct{}
+	selectedCount := 0
+	selectedBytes := 0
+	var reversedKeep []int
+
+	for i := len(items) - 1; i >= 0; i-- {
+		item := items[i]
+		if !matchType(item.itemType) {
+			continue
+		}
+		callID := strings.TrimSpace(item.callID)
+		if callID == "" || len(bytes.TrimSpace(item.raw)) == 0 {
+			continue
+		}
+		if seen == nil {
+			seen = make(map[string]struct{})
+		}
+		if _, dup := seen[callID]; dup {
+			continue
+		}
+		seen[callID] = struct{}{}
+
+		itemSize := len(item.raw)
+		if byteLimit > 0 && itemSize > byteLimit {
+			oversized = append(oversized, i)
+			continue
+		}
+		if maxCount > 0 && selectedCount >= maxCount {
+			break
+		}
+		if byteLimit > 0 && selectedBytes+itemSize > byteLimit {
+			break
+		}
+		selectedCount++
+		selectedBytes += itemSize
+		reversedKeep = append(reversedKeep, i)
+	}
+
+	for left, right := 0, len(reversedKeep)-1; left < right; left, right = left+1, right-1 {
+		reversedKeep[left], reversedKeep[right] = reversedKeep[right], reversedKeep[left]
+	}
+	return reversedKeep, oversized
+}
+
+func (c *websocketToolOutputCache) stageInputItems(
+	sessionKey string,
+	items []responsesWebsocketInputItem,
+	matchType func(string) bool,
+	turn *responsesWebsocketToolCacheTurn,
+	isOutput bool,
+) {
+	sessionKey = strings.TrimSpace(sessionKey)
+	if c == nil || turn == nil || sessionKey == "" || len(items) == 0 {
+		return
+	}
+	keep, oversized := c.collectRecentInputIndices(items, matchType)
+	if len(keep) == 0 && len(oversized) == 0 {
+		return
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := c.now()
+	c.cleanupLocked(now)
+
+	session := c.sessions[sessionKey]
+	if session != nil {
+		session.lastSeen = now
+		c.moveSessionToTailLocked(session)
+	}
+
+	for _, idx := range oversized {
+		callID := strings.TrimSpace(items[idx].callID)
+		if session != nil {
+			if _, exists := session.outputs[callID]; exists {
+				turn.stageDelete(callID, isOutput)
+			}
+		}
+	}
+
+	for _, idx := range keep {
+		item := items[idx]
+		callID := strings.TrimSpace(item.callID)
+		if session != nil {
+			if existing, exists := session.outputs[callID]; exists && existing != nil && bytes.Equal(existing.raw, item.raw) {
+				continue
+			}
+		}
+		turn.stageRawItem(callID, item.raw, isOutput)
+	}
+}
+
+func (c *websocketToolOutputCache) recordInputItems(
+	sessionKey string,
+	items []responsesWebsocketInputItem,
+	matchType func(string) bool,
+) {
+	sessionKey = strings.TrimSpace(sessionKey)
+	if c == nil || sessionKey == "" || len(items) == 0 {
+		return
+	}
+	keep, oversized := c.collectRecentInputIndices(items, matchType)
+	if len(keep) == 0 && len(oversized) == 0 {
+		return
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := c.now()
+	c.cleanupLocked(now)
+
+	for _, idx := range oversized {
+		callID := strings.TrimSpace(items[idx].callID)
+		if session := c.sessions[sessionKey]; session != nil {
+			c.deleteEntryLocked(session, callID)
+			if c.sessions[sessionKey] == session {
+				session.lastSeen = now
+				c.moveSessionToTailLocked(session)
+			}
+		}
+	}
+
+	for _, idx := range keep {
+		item := items[idx]
+		callID := strings.TrimSpace(item.callID)
+		c.recordLocked(sessionKey, callID, item.raw, now, false)
+	}
+}
+
+func (c *websocketToolOutputCache) commitTurnBatch(
+	sessionKey string,
+	order []string,
+	items map[string]json.RawMessage,
+	deletes map[string]struct{},
+) {
+	sessionKey = strings.TrimSpace(sessionKey)
+	if c == nil || sessionKey == "" {
+		return
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := c.now()
+	c.cleanupLocked(now)
+
+	for callID := range deletes {
+		if session := c.sessions[sessionKey]; session != nil {
+			c.deleteEntryLocked(session, callID)
+			if c.sessions[sessionKey] == session {
+				session.lastSeen = now
+				c.moveSessionToTailLocked(session)
+			}
+		}
+	}
+
+	for _, callID := range order {
+		raw, ok := items[callID]
+		if !ok {
+			continue
+		}
+		delete(items, callID)
+		c.recordLocked(sessionKey, callID, raw, now, true)
+	}
 }
 
 func websocketDownstreamSessionKey(req *http.Request) string {
@@ -236,15 +674,37 @@ func releaseResponsesWebsocketToolCaches(sessionKey string) {
 }
 
 func newResponsesWebsocketToolCacheTurn(sessionKey string) *responsesWebsocketToolCacheTurn {
-	sessionKey = strings.TrimSpace(sessionKey)
+	return newResponsesWebsocketToolCacheTurnWithCaches(sessionKey, nil, nil)
+}
+
+func newResponsesWebsocketToolCacheTurnWithCaches(
+	sessionKey string,
+	outputCache, callCache *websocketToolOutputCache,
+) *responsesWebsocketToolCacheTurn {
+	sessionKey = strings.Clone(strings.TrimSpace(sessionKey))
 	if sessionKey == "" {
 		return nil
 	}
 	return &responsesWebsocketToolCacheTurn{
-		sessionKey: sessionKey,
-		outputs:    make(map[string]json.RawMessage),
-		calls:      make(map[string]json.RawMessage),
+		sessionKey:  sessionKey,
+		outputCache: outputCache,
+		callCache:   callCache,
 	}
+}
+
+func (t *responsesWebsocketToolCacheTurn) targetCaches() (*websocketToolOutputCache, *websocketToolOutputCache) {
+	if t == nil {
+		return nil, nil
+	}
+	outputCache := t.outputCache
+	if outputCache == nil {
+		outputCache = defaultWebsocketToolOutputCache
+	}
+	callCache := t.callCache
+	if callCache == nil {
+		callCache = defaultWebsocketToolCallCache
+	}
+	return outputCache, callCache
 }
 
 func (t *responsesWebsocketToolCacheTurn) recordResponse(payload []byte) {
@@ -294,44 +754,112 @@ func (t *responsesWebsocketToolCacheTurn) recordInputItem(item responsesWebsocke
 	t.recordRawItem(item.itemType, item.callID, item.raw)
 }
 
-func (t *responsesWebsocketToolCacheTurn) recordRawItem(itemType string, callID string, rawItem []byte) {
-	if t == nil || (!isResponsesToolCallOutputType(itemType) && !isResponsesToolCallType(itemType)) {
+func (t *responsesWebsocketToolCacheTurn) stageRawItem(callID string, rawItem []byte, isOutput bool) {
+	if t == nil {
 		return
 	}
 	callID = strings.Clone(strings.TrimSpace(callID))
 	if callID == "" || len(bytes.TrimSpace(rawItem)) == 0 {
 		return
 	}
-	raw := append(json.RawMessage(nil), rawItem...)
-	if isResponsesToolCallOutputType(itemType) {
+	if isOutput {
+		if existing, exists := t.outputs[callID]; exists && bytes.Equal(existing, rawItem) {
+			return
+		}
+		if t.outputs == nil {
+			t.outputs = make(map[string]json.RawMessage)
+		}
 		if _, exists := t.outputs[callID]; !exists {
 			t.outputOrder = append(t.outputOrder, callID)
 		}
-		t.outputs[callID] = raw
+		t.outputs[callID] = append(json.RawMessage(nil), rawItem...)
+		delete(t.outputDeletes, callID)
 		return
+	}
+	if existing, exists := t.calls[callID]; exists && bytes.Equal(existing, rawItem) {
+		return
+	}
+	if t.calls == nil {
+		t.calls = make(map[string]json.RawMessage)
 	}
 	if _, exists := t.calls[callID]; !exists {
 		t.callOrder = append(t.callOrder, callID)
 	}
-	t.calls[callID] = raw
+	t.calls[callID] = append(json.RawMessage(nil), rawItem...)
+	delete(t.callDeletes, callID)
+}
+
+func (t *responsesWebsocketToolCacheTurn) stageDelete(callID string, isOutput bool) {
+	if t == nil {
+		return
+	}
+	callID = strings.Clone(strings.TrimSpace(callID))
+	if callID == "" {
+		return
+	}
+	if isOutput {
+		delete(t.outputs, callID)
+		if t.outputDeletes == nil {
+			t.outputDeletes = make(map[string]struct{})
+		}
+		t.outputDeletes[callID] = struct{}{}
+		return
+	}
+	delete(t.calls, callID)
+	if t.callDeletes == nil {
+		t.callDeletes = make(map[string]struct{})
+	}
+	t.callDeletes[callID] = struct{}{}
+}
+
+func (t *responsesWebsocketToolCacheTurn) recordRawItem(itemType string, callID string, rawItem []byte) {
+	if t == nil || (!isResponsesToolCallOutputType(itemType) && !isResponsesToolCallType(itemType)) {
+		return
+	}
+	callID = strings.TrimSpace(callID)
+	if callID == "" || len(bytes.TrimSpace(rawItem)) == 0 {
+		return
+	}
+	isOutput := isResponsesToolCallOutputType(itemType)
+	outputCache, callCache := t.targetCaches()
+	targetCache := callCache
+	if isOutput {
+		targetCache = outputCache
+	}
+	if limit := targetCache.effectiveSessionByteLimit(); limit > 0 && len(rawItem) > limit {
+		t.stageDelete(callID, isOutput)
+		return
+	}
+	t.stageRawItem(callID, rawItem, isOutput)
 }
 
 func (t *responsesWebsocketToolCacheTurn) commit() {
 	if t == nil || t.sessionKey == "" {
 		return
 	}
-	defaultWebsocketToolCacheTransactionMu.Lock()
-	defer defaultWebsocketToolCacheTransactionMu.Unlock()
-	if defaultWebsocketToolOutputCache != nil {
-		for _, callID := range t.outputOrder {
-			defaultWebsocketToolOutputCache.record(t.sessionKey, callID, t.outputs[callID])
-		}
+	if len(t.outputs) == 0 && len(t.outputDeletes) == 0 && len(t.calls) == 0 && len(t.callDeletes) == 0 {
+		t.outputOrder = nil
+		t.callOrder = nil
+		return
 	}
-	if defaultWebsocketToolCallCache != nil {
-		for _, callID := range t.callOrder {
-			defaultWebsocketToolCallCache.record(t.sessionKey, callID, t.calls[callID])
-		}
+	outputCache, callCache := t.targetCaches()
+	usesGlobal := outputCache == defaultWebsocketToolOutputCache || callCache == defaultWebsocketToolCallCache
+	if usesGlobal {
+		defaultWebsocketToolCacheTransactionMu.Lock()
+		defer defaultWebsocketToolCacheTransactionMu.Unlock()
 	}
+	if outputCache != nil && (len(t.outputs) > 0 || len(t.outputDeletes) > 0) {
+		outputCache.commitTurnBatch(t.sessionKey, t.outputOrder, t.outputs, t.outputDeletes)
+	}
+	if callCache != nil && (len(t.calls) > 0 || len(t.callDeletes) > 0) {
+		callCache.commitTurnBatch(t.sessionKey, t.callOrder, t.calls, t.callDeletes)
+	}
+	t.outputs = nil
+	t.outputOrder = nil
+	t.outputDeletes = nil
+	t.calls = nil
+	t.callOrder = nil
+	t.callDeletes = nil
 }
 
 func repairResponsesWebsocketToolCalls(sessionKey string, payload []byte) []byte {
@@ -345,12 +873,28 @@ func repairResponsesWebsocketToolCallsWithoutRecording(sessionKey string, payloa
 }
 
 func prepareResponsesWebsocketFallbackTurn(sessionKey string, payload []byte) ([]byte, *responsesWebsocketToolCacheTurn) {
-	turn := newResponsesWebsocketToolCacheTurn(sessionKey)
-	defaultWebsocketToolCacheTransactionMu.RLock()
-	defer defaultWebsocketToolCacheTransactionMu.RUnlock()
-	payload = repairResponsesWebsocketToolCallsWithCachesMode(
+	return prepareResponsesWebsocketFallbackTurnWithCaches(
 		defaultWebsocketToolOutputCache,
 		defaultWebsocketToolCallCache,
+		sessionKey,
+		payload,
+	)
+}
+
+func prepareResponsesWebsocketFallbackTurnWithCaches(
+	outputCache, callCache *websocketToolOutputCache,
+	sessionKey string,
+	payload []byte,
+) ([]byte, *responsesWebsocketToolCacheTurn) {
+	turn := newResponsesWebsocketToolCacheTurnWithCaches(sessionKey, outputCache, callCache)
+	usesGlobal := outputCache == defaultWebsocketToolOutputCache || callCache == defaultWebsocketToolCallCache
+	if usesGlobal {
+		defaultWebsocketToolCacheTransactionMu.RLock()
+		defer defaultWebsocketToolCacheTransactionMu.RUnlock()
+	}
+	payload = repairResponsesWebsocketToolCallsWithCachesMode(
+		outputCache,
+		callCache,
 		sessionKey,
 		payload,
 		false,
@@ -508,30 +1052,37 @@ func repairResponsesToolCallItems(
 		return dedupeResponsesWebsocketInputItems(items), nil
 	}
 
-	// First pass: record tool outputs and remember which call_ids have outputs in this payload.
+	// First pass: remember which call_ids have calls and outputs in this payload.
 	outputPresent := make(map[string]struct{}, len(items))
 	callPresent := make(map[string]struct{}, len(items))
 	for _, item := range items {
-		if turn != nil {
-			turn.recordInputItem(item)
-		}
 		switch {
 		case isResponsesToolCallOutputType(item.itemType):
-			if item.callID == "" {
-				continue
-			}
-			outputPresent[item.callID] = struct{}{}
-			if record {
-				outputCache.record(sessionKey, item.callID, item.raw)
+			if item.callID != "" {
+				outputPresent[item.callID] = struct{}{}
 			}
 		case isResponsesToolCallType(item.itemType):
-			if item.callID == "" {
-				continue
+			if item.callID != "" {
+				callPresent[item.callID] = struct{}{}
 			}
-			callPresent[item.callID] = struct{}{}
-			if record && callCache != nil {
-				callCache.record(sessionKey, item.callID, item.raw)
+		}
+	}
+
+	if turn != nil {
+		outputCache.stageInputItems(sessionKey, items, isResponsesToolCallOutputType, turn, true)
+		if callCache != nil {
+			callCache.stageInputItems(sessionKey, items, isResponsesToolCallType, turn, false)
+		} else {
+			for _, item := range items {
+				if isResponsesToolCallType(item.itemType) {
+					turn.recordInputItem(item)
+				}
 			}
+		}
+	} else if record {
+		outputCache.recordInputItems(sessionKey, items, isResponsesToolCallOutputType)
+		if callCache != nil {
+			callCache.recordInputItems(sessionKey, items, isResponsesToolCallType)
 		}
 	}
 
