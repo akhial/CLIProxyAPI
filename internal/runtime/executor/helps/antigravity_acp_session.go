@@ -16,6 +16,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -42,6 +43,14 @@ var staticAntigravityACPModelEnums = map[string]string{
 	"gemini-3.1-pro-low": "MODEL_PLACEHOLDER_M36",
 }
 
+// AntigravityACPRequestInfo holds the result of validating and classifying an
+// inbound Antigravity ACP request so callers inspect the payload once.
+type AntigravityACPRequestInfo struct {
+	Validated bool
+	IsImage   bool
+	IsSearch  bool
+}
+
 // AntigravityACPRequestMeta carries envelope and header overrides for recognized
 // Antigravity ACP requests. When Matched is false, upstream behavior is unchanged.
 type AntigravityACPRequestMeta struct {
@@ -65,23 +74,24 @@ type acpPendingSession struct {
 }
 
 type acpSessionCorrelator struct {
-	mu           sync.Mutex
-	nowFunc      func() time.Time
-	convSessions map[string]string
-	convOrder    []string
-	searches     map[string][]acpPendingSession
-	pendingTitle map[string][]acpPendingSession
-	recentMain   map[string][]acpPendingSession
-	callSeq      map[string]uint64
-	callCount    map[string]int
-	callSeqOrder []string
-	lastMillis   map[string]int64
-	workerOS     map[string]acpPlatform
-	workerOSOrd  []string
-	imageTurns   map[string]acpImageTurn
-	imageTurnOrd []string
-	roots        map[string]string
-	rootOrd      []string
+	mu                   sync.Mutex
+	nowFunc              func() time.Time
+	convSessions         map[string]string
+	convOrder            []string
+	searches             map[string][]acpPendingSession
+	pendingTitle         map[string][]acpPendingSession
+	recentMain           map[string][]acpPendingSession
+	callSeq              map[string]uint64
+	callCount            map[string]int
+	callSeqOrder         []string
+	lastMillis           map[string]int64
+	workerOS             map[string]acpPlatform
+	workerOSOrd          []string
+	imageTurns           map[string]acpImageTurn
+	imageTurnOrd         []string
+	imageTurnsNextExpiry time.Time
+	roots                map[string]string
+	rootOrd              []string
 }
 
 var defaultACPSessionCorrelator = newACPSessionCorrelator()
@@ -116,6 +126,7 @@ func (c *acpSessionCorrelator) recordWorkerPlatform(caller string, p acpPlatform
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, exists := c.workerOS[caller]; !exists {
+		caller = strings.Clone(caller)
 		if len(c.workerOSOrd) >= acpSessionCacheMaxEntries {
 			evict := c.workerOSOrd[0]
 			c.workerOSOrd = c.workerOSOrd[1:]
@@ -148,6 +159,7 @@ func (c *acpSessionCorrelator) nextIndexedCall(identity string, minSeq uint64) (
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, exists := c.callSeq[identity]; !exists {
+		identity = strings.Clone(identity)
 		if len(c.callSeqOrder) >= acpSessionCacheMaxEntries {
 			evict := c.callSeqOrder[0]
 			c.callSeqOrder = c.callSeqOrder[1:]
@@ -225,6 +237,7 @@ func (c *acpSessionCorrelator) sessionForConversation(scope, conversation, promp
 
 func (c *acpSessionCorrelator) storeConvSessionLocked(convKey, sessionID string) {
 	if _, exists := c.convSessions[convKey]; !exists {
+		convKey = strings.Clone(convKey)
 		if len(c.convOrder) >= acpSessionCacheMaxEntries {
 			evict := c.convOrder[0]
 			c.convOrder = c.convOrder[1:]
@@ -232,13 +245,14 @@ func (c *acpSessionCorrelator) storeConvSessionLocked(convKey, sessionID string)
 		}
 		c.convOrder = append(c.convOrder, convKey)
 	}
-	c.convSessions[convKey] = sessionID
+	c.convSessions[convKey] = strings.Clone(sessionID)
 }
 
 func popValidPendingLocked(m map[string][]acpPendingSession, key string, now time.Time) (string, bool) {
 	queue := m[key]
 	for len(queue) > 0 {
 		item := queue[0]
+		queue[0] = acpPendingSession{}
 		queue = queue[1:]
 		if !item.expiresAt.Before(now) && item.sessionID != "" {
 			if len(queue) == 0 {
@@ -270,8 +284,14 @@ func pushPendingLocked(m map[string][]acpPendingSession, key string, entry acpPe
 			}
 		}
 	}
-	queue := prunePendingQueue(m[key], now)
+	entry.sessionID = strings.Clone(entry.sessionID)
+	queue, exists := m[key]
+	if !exists {
+		key = strings.Clone(key)
+	}
+	queue = prunePendingQueue(queue, now)
 	if len(queue) >= acpPendingPromptMaxPerPrompt {
+		queue[0] = acpPendingSession{}
 		queue = queue[1:]
 	}
 	m[key] = append(queue, entry)
@@ -287,6 +307,7 @@ func prunePendingQueue(queue []acpPendingSession, now time.Time) []acpPendingSes
 			kept = append(kept, item)
 		}
 	}
+	clear(queue[len(kept):])
 	return kept
 }
 
@@ -357,60 +378,78 @@ func AntigravityACPCountTokens(doc *ojson.Doc, opts executor.Options) (bool, str
 // Antigravity ACP native Gemini requests (main conversation turns, ACP title
 // checkpoints, correlated tool calls, or explicit X-ACP-Conversation-ID headers).
 func ValidateAntigravityACPRequest(baseModel string, req executor.Request, opts executor.Options) error {
+	_, err := inspectAntigravityACPRequest(baseModel, req, opts, false)
+	return err
+}
+
+// InspectAntigravityACPRequest validates an inbound Antigravity ACP request and
+// classifies its image/search request kinds in a single zero-copy inspection pass.
+func InspectAntigravityACPRequest(baseModel string, req executor.Request, opts executor.Options) (AntigravityACPRequestInfo, error) {
+	return inspectAntigravityACPRequest(baseModel, req, opts, true)
+}
+
+func inspectAntigravityACPRequest(baseModel string, req executor.Request, opts executor.Options, checkImageOnExplicit bool) (AntigravityACPRequestInfo, error) {
 	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(baseModel)), "gemini-") {
-		return auth.NewRequestScopedError("antigravity accepts only official Antigravity ACP Gemini requests", http.StatusBadRequest)
+		return AntigravityACPRequestInfo{}, auth.NewRequestScopedError("antigravity accepts only official Antigravity ACP Gemini requests", http.StatusBadRequest)
 	}
 	if opts.SourceFormat != sdktranslator.FormatGemini || executor.ResponseFormatOrSource(opts) != sdktranslator.FormatGemini {
-		return auth.NewRequestScopedError("antigravity accepts only official Antigravity ACP Gemini requests", http.StatusBadRequest)
+		return AntigravityACPRequestInfo{}, auth.NewRequestScopedError("antigravity accepts only official Antigravity ACP Gemini requests", http.StatusBadRequest)
 	}
 
 	headers := opts.Headers
 	conversation, errConversation := acpUUIDHeader(headers, acpConversationHeader)
 	if errConversation != nil {
-		return errConversation
+		return AntigravityACPRequestInfo{}, errConversation
 	}
 	root, errRoot := acpUUIDHeader(headers, acpRootHeader)
 	if errRoot != nil {
-		return errRoot
+		return AntigravityACPRequestInfo{}, errRoot
 	}
 	steps := headers.Values(acpStepHeader)
-	if conversation != "" {
-		if len(steps) > 0 {
-			if len(steps) != 1 {
-				return invalidACPHeader(acpStepHeader, "must be a single nonnegative integer")
-			}
-			n, errStep := strconv.Atoi(strings.TrimSpace(steps[0]))
-			if errStep != nil || n < 0 {
-				return invalidACPHeader(acpStepHeader, "must be a single nonnegative integer")
-			}
-		}
-		return nil
-	}
-	if root != "" || len(steps) != 0 {
-		return invalidACPHeader(acpConversationHeader, "is required with a root or step")
-	}
 
 	source := opts.OriginalRequest
 	if len(source) == 0 {
 		source = req.Payload
 	}
+
+	if conversation != "" {
+		if len(steps) > 0 {
+			if len(steps) != 1 {
+				return AntigravityACPRequestInfo{}, invalidACPHeader(acpStepHeader, "must be a single nonnegative integer")
+			}
+			n, errStep := strconv.Atoi(strings.TrimSpace(steps[0]))
+			if errStep != nil || n < 0 {
+				return AntigravityACPRequestInfo{}, invalidACPHeader(acpStepHeader, "must be a single nonnegative integer")
+			}
+		}
+		info := AntigravityACPRequestInfo{Validated: true}
+		if checkImageOnExplicit && len(source) > 0 && ojson.ValidBytes(source) {
+			info.IsImage = isAntigravityACPImageResult(util.ParseGJSONBytesNoCopy(source))
+		}
+		return info, nil
+	}
+	if root != "" || len(steps) != 0 {
+		return AntigravityACPRequestInfo{}, invalidACPHeader(acpConversationHeader, "is required with a root or step")
+	}
+
 	if len(source) == 0 || !ojson.ValidBytes(source) {
-		return auth.NewRequestScopedError("antigravity accepts only official Antigravity ACP Gemini requests", http.StatusBadRequest)
+		return AntigravityACPRequestInfo{}, auth.NewRequestScopedError("antigravity accepts only official Antigravity ACP Gemini requests", http.StatusBadRequest)
 	}
-	parsed := ojson.ParseBytes(source)
+	parsed := util.ParseGJSONBytesNoCopy(source)
 	if agyConversationIDResult(parsed) != "" || isAntigravityACPTitleResult(parsed) {
-		return nil
+		return AntigravityACPRequestInfo{Validated: true}, nil
 	}
+	caller := acpCallerKey(opts.Metadata)
 	// Gateway mode can name a different Gemini model for this tool call.
-	if key := acpSearchKey(parsed, acpCallerKey(opts.Metadata)); key != "" && defaultACPSessionCorrelator.hasSearch(key) {
-		return nil
+	if key := acpSearchKey(parsed, caller); key != "" && defaultACPSessionCorrelator.hasSearch(key) {
+		return AntigravityACPRequestInfo{Validated: true, IsSearch: true}, nil
 	}
 	// generate_image carries no conversation; accept it right after the
 	// caller's image-generator subagent asked for it.
-	if isAntigravityACPImageResult(parsed) && defaultACPSessionCorrelator.hasImageTurn(acpCallerKey(opts.Metadata)) {
-		return nil
+	if isAntigravityACPImageResult(parsed) && defaultACPSessionCorrelator.hasImageTurn(caller) {
+		return AntigravityACPRequestInfo{Validated: true, IsImage: true}, nil
 	}
-	return auth.NewRequestScopedError("antigravity accepts only official Antigravity ACP Gemini requests", http.StatusBadRequest)
+	return AntigravityACPRequestInfo{}, auth.NewRequestScopedError("antigravity accepts only official Antigravity ACP Gemini requests", http.StatusBadRequest)
 }
 
 // ApplyAntigravityACPRequestDoc detects official Antigravity ACP Gemini requests
@@ -471,7 +510,7 @@ func ApplyAntigravityACPRequestDoc(doc *ojson.Doc, opts executor.Options, accoun
 					UserAgent: resolveACPUserAgent(doc, opts, caller, acpAuthID(account)),
 				}, nil
 			}
-			if key := acpSearchKey(ojson.ParseBytes(opts.OriginalRequest), caller); key != "" {
+			if key := acpSearchKey(util.ParseGJSONBytesNoCopy(opts.OriginalRequest), caller); key != "" {
 				session := defaultACPSessionCorrelator.takeSearch(key)
 				if session == "" {
 					return AntigravityACPRequestMeta{}, auth.NewRequestScopedError("antigravity: missing or expired ACP search call", http.StatusBadRequest)
@@ -592,7 +631,7 @@ func ApplyAntigravityACPRequestDoc(doc *ojson.Doc, opts executor.Options, accoun
 	}
 	if parentCascadeID != "" {
 		if step, errStep := strconv.Atoi(strings.TrimSpace(doc.Get("request.labels.last_step_index").String())); errStep == nil {
-			defaultACPSessionCorrelator.recordImageTurn(caller, doc.Get("request.labels.trajectory_id").String(), step)
+			defaultACPSessionCorrelator.recordImageTurn(caller, strings.Clone(doc.Get("request.labels.trajectory_id").String()), step)
 		}
 	}
 

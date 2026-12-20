@@ -42,6 +42,13 @@ func resetAntigravityGroundingURLCache() {
 	antigravityGroundingURLCache.Purge()
 }
 
+func cacheAntigravityGroundingURL(baseURL, originalURI, resolvedURI string) {
+	antigravityGroundingURLCache.Set(antigravityGroundingURLCacheKey{
+		baseURL:     strings.Clone(baseURL),
+		originalURI: strings.Clone(originalURI),
+	}, strings.Clone(resolvedURI))
+}
+
 func isAntigravityVertexSearchRedirect(rawURL string) bool {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
@@ -124,7 +131,7 @@ func resolveAntigravityGroundingURLViaRewriteURI(ctx context.Context, cfg *confi
 	defer cleanup()
 	resolved := resolveAntigravityGroundingURLViaRewriteURIWithClient(ctx, client, trimmedBase, trimmedToken, antigravityGroundingUserAgent(auth, cfg), rawURL)
 	if resolved != "" && resolved != rawURL {
-		antigravityGroundingURLCache.Set(cacheKey, resolved)
+		cacheAntigravityGroundingURL(trimmedBase, rawURL, resolved)
 	}
 	return resolved
 }
@@ -203,7 +210,7 @@ func resolveAntigravityGroundingURL(ctx context.Context, cfg *config.Config, aut
 	}
 	resolved := resolveAntigravityGroundingURLWithClient(ctx, client, antigravityGroundingUserAgent(auth, cfg), rawURL)
 	if resolved != "" && resolved != rawURL {
-		antigravityGroundingURLCache.Set(cacheKey, resolved)
+		cacheAntigravityGroundingURL(cacheKey.baseURL, rawURL, resolved)
 	}
 	return resolved
 }
@@ -376,10 +383,7 @@ func ResolveAntigravityGroundingURLsWithTokenDoc(ctx context.Context, cfg *confi
 			resolvedURI := results[idx]
 			resolved[rawURI] = resolvedURI
 			if resolvedURI != "" && resolvedURI != rawURI {
-				antigravityGroundingURLCache.Set(antigravityGroundingURLCacheKey{
-					baseURL:     cacheBaseURL,
-					originalURI: rawURI,
-				}, resolvedURI)
+				cacheAntigravityGroundingURL(cacheBaseURL, rawURI, resolvedURI)
 			}
 		}
 	}

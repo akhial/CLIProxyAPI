@@ -153,22 +153,26 @@ func (e *AntigravityExecutor) RejectVerifyInference(*cliproxyauth.Auth) error {
 	}
 }
 
-func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, baseModel string, stream, countTokens bool) (antigravityPreparedRequest, error) {
+func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, baseModel string, stream, countTokens bool, acpInfo helps.AntigravityACPRequestInfo) (antigravityPreparedRequest, error) {
 	source := opts.OriginalRequest
 	if len(source) == 0 {
 		source = req.Payload
 	}
 	from, to := opts.SourceFormat, sdktranslator.FormatAntigravity
 	prepared := antigravityPreparedRequest{auth: auth}
-	if errACP := helps.ValidateAntigravityACPRequest(baseModel, req, opts); errACP != nil {
-		return prepared, errACP
+	if !acpInfo.Validated {
+		var errACP error
+		acpInfo, errACP = helps.InspectAntigravityACPRequest(baseModel, req, opts)
+		if errACP != nil {
+			return prepared, errACP
+		}
 	}
 	if errDenied := cachedAntigravityAICodeBareDenial(auth); errDenied != nil {
 		return prepared, errDenied
 	}
 	useCredits := !countTokens && antigravityShouldBypassShortCooldown(ctx, e.cfg)
-	isACPImage := helps.IsAntigravityACPImageRequest(req, opts)
-	prepared.acpSearch = helps.IsAntigravityACPSearchRequest(source, opts)
+	isACPImage := acpInfo.IsImage
+	prepared.acpSearch = acpInfo.IsSearch
 	if prepared.acpSearch && (stream || countTokens) {
 		return prepared, cliproxyauth.NewRequestScopedError("antigravity: ACP search requires generateContent", http.StatusBadRequest)
 	}
