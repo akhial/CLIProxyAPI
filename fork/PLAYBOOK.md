@@ -356,6 +356,11 @@ Older images stay local until pruned, so rolling back the image is instant.
     moves to an account that lacks one the active account offers (an expired
     subscription still has the earliest deadline), and an exhausted account's
     replacement prefers one that has them all.
+  - Disabling an account when its subscription lapses and enabling it again after
+    renewal needs no other step: enabling drops the catalog saved while it was lapsed
+    (in the auth manager; disabling evicts the cached one), so live discovery finds the
+    regained models, and `SetCredentialDisabled` clears a `subscription_ends_at` that
+    has passed. A future end date is kept.
   - Lazy catalog discovery and the stream handler's alternative-target check skip the
     excluded accounts. The quota collector polls only the active account for new
     activity (the one-time baseline poll stays and does not renew the active
