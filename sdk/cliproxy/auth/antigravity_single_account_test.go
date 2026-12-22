@@ -931,3 +931,24 @@ func TestAntigravitySingleAccount_FactorsFiveHourCapDelayIntoPriority(t *testing
 	}
 	assertCalls(t, exec, "sa-cap-tight")
 }
+
+func TestAntigravitySingleAccount_SwitchWaitErrorExplainsPolicy(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-msg-a", "sa-msg-b")
+	putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
+
+	err := executeSingleAccount(manager)
+	if err == nil {
+		t.Fatal("request succeeded while waiting to switch accounts, want switch wait error")
+	}
+	assertCalls(t, exec)
+
+	msg := err.Error()
+	for _, want := range []string{"single account policy", "10 minutes", "continue as normal"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("error = %q, want substring %q", msg, want)
+		}
+	}
+	if strings.Contains(msg, "another Antigravity account was used") {
+		t.Fatalf("error = %q, should not contain confusing wording", msg)
+	}
+}

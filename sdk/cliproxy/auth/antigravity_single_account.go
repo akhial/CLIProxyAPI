@@ -712,9 +712,14 @@ func antigravityQuotaHintExhausted(authID string, now time.Time) bool {
 }
 
 func errAntigravitySwitchWait() error {
+	waitMinutes := int(antigravitySingleAccountIdle / time.Minute)
 	return wrapRequestStopError(&Error{
-		Code:       "antigravity_account_switch_wait",
-		Message:    fmt.Sprintf("another Antigravity account was used in the last %s; retry later", antigravitySingleAccountIdle),
+		Code: "antigravity_account_switch_wait",
+		Message: fmt.Sprintf(
+			"Antigravity is switching accounts under the single account policy, which requires a %d-minute quiet period. Concurrent requests do not block each other; wait %d minutes and continue as normal.",
+			waitMinutes,
+			waitMinutes,
+		),
 		Retryable:  true,
 		HTTPStatus: http.StatusTooManyRequests,
 	})
