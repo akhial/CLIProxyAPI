@@ -334,6 +334,9 @@ func acpDeclaresTool(doc *ojson.Doc, name string) bool {
 // as gemini-helium-{low,medium,high,xhigh} with a numeric thinkingBudget
 // fallback instead of thinkingLevel; keep the requested variant and apply its
 // catalog thinking level so ConvertBudgetToLevel cannot downgrade it.
+//
+// The gateway catalog lists only text models, so gateway generate_image calls
+// name one of those; they go to the account's image model all the same.
 func SelectAntigravityACPCatalogModel(ctx context.Context, cfg *config.Config, account *auth.Auth, model AntigravityRequestModel, reqModel, baseModel string, source []byte, opts executor.Options, isImage bool) AntigravityRequestModel {
 	requested := strings.TrimSpace(baseModel)
 	if requested == "" {
@@ -345,7 +348,11 @@ func SelectAntigravityACPCatalogModel(ctx context.Context, cfg *config.Config, a
 		requested = parsed.ModelName
 		requestedHasSuffix = requestedHasSuffix || parsed.HasSuffix
 	}
-	if target := AntigravityACPCatalogModel(requested, model.TieredModelIDs); target != "" && !strings.EqualFold(target, model.ID) {
+	target := AntigravityACPCatalogModel(requested, model.TieredModelIDs)
+	if isImage && target == "" {
+		target = antigravityACPImageModel(requested, model.TieredModelIDs)
+	}
+	if target != "" && !strings.EqualFold(target, model.ID) {
 		selection := auth.SelectAntigravityModel(ctx, account, target, "", cfg)
 		out := AntigravityRequestModel{AntigravityModelSelection: selection}
 		if isImage {
