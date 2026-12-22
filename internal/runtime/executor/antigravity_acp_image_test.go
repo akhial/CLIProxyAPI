@@ -189,6 +189,63 @@ func TestAntigravityACPImageGenerationMatchesNative(t *testing.T) {
 	}
 }
 
+// In gateway mode agy 1.6.1 sees only text models in the catalog route, so its
+// generate_image call names one of them. The call must still reach the account's
+// image model: a text model answers it without an image, or rejects aspectRatio.
+func TestAntigravityACPGatewayImageUsesCatalogImageModel(t *testing.T) {
+	const promptOnly = `{"contents":[{"parts":[{"text":"A red cube."}],"role":"user"}],"generationConfig":{"responseModalities":["image"]}}`
+	for _, tc := range []struct {
+		name, model, body, want, wantConfig string
+		noCatalog                           bool
+	}{
+		{name: "aspect ratio", model: "gemini-4-hydrogen-low", body: sampleACPImagePayload, want: "gemini-nano-banana-3", wantConfig: `{"candidateCount":1,"imageConfig":{"aspectRatio":"1:1"}}`},
+		{name: "prompt only", model: "gemini-4-hydrogen-low", body: promptOnly, want: "gemini-nano-banana-3", wantConfig: `{"candidateCount":1}`},
+		{name: "other placeholder", model: "gemini-4-carbon-low", body: promptOnly, want: "gemini-nano-banana-3", wantConfig: `{"candidateCount":1}`},
+		{name: "image model", model: "gemini-nano-banana-3", body: promptOnly, want: "gemini-nano-banana-3", wantConfig: `{"candidateCount":1}`},
+		{name: "no catalog", model: "gemini-4-hydrogen-low", body: promptOnly, want: "gemini-3.1-flash-image", wantConfig: `{"candidateCount":1}`, noCatalog: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var captured []capturedUpstreamRequest
+			srv := newFakeAntigravityImageServer(t, &captured, &mu)
+			defer srv.Close()
+
+			exec := NewAntigravityExecutor(&config.Config{})
+			auth := testAntigravityACPAuth(srv.URL)
+			auth.ID = t.Name()
+			if !tc.noCatalog {
+				seedAntigravityImageCatalog(t, auth)
+			}
+			worker := t.Name()
+
+			subagent := sampleACPImageGeneratorPayload()
+			stream, errStream := exec.ExecuteStream(t.Context(), auth, cliproxyexecutor.Request{Model: "gemini-4-hydrogen-high", Payload: subagent}, acpImageOptions(worker, "gemini-4-hydrogen-high", subagent, true))
+			if errStream != nil {
+				t.Fatalf("subagent ExecuteStream: %v", errStream)
+			}
+			drainStream(t, stream)
+
+			body := []byte(tc.body)
+			if _, errImage := exec.Execute(t.Context(), auth, cliproxyexecutor.Request{Model: tc.model, Payload: body}, acpImageOptions(worker, tc.model, body, false)); errImage != nil {
+				t.Fatalf("image Execute: %v", errImage)
+			}
+			if len(captured) != 2 {
+				t.Fatalf("captured %d upstream requests, want 2", len(captured))
+			}
+			image := ojson.ParseBytes(captured[1].Body)
+			if got := image.Get("model").String(); got != tc.want {
+				t.Errorf("image model = %q, want %q", got, tc.want)
+			}
+			if got := image.Get("requestType").String(); got != "image_gen" {
+				t.Errorf("image requestType = %q, want image_gen", got)
+			}
+			if got := image.Get("request.generationConfig").Raw; got != tc.wantConfig {
+				t.Errorf("image generationConfig = %s, want %s", got, tc.wantConfig)
+			}
+		})
+	}
+}
+
 // generate_image carries no conversation, so Antigravity serves it only right
 // after the same caller's image-generator subagent.
 func TestAntigravityACPImageRequiresImageGeneratorTurn(t *testing.T) {

@@ -6,6 +6,9 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
+// acpFallbackImageModel is the image model API-key agy asks for.
+const acpFallbackImageModel = "gemini-3.1-flash-image"
+
 // API-key agy has no account catalog, so where native agy (OAuth) picks a
 // model from fetchAvailableModels it asks for a built-in fallback instead:
 // subagent tiers resolve to tieredModelIds.<tier>[0] and generate_image to
@@ -17,7 +20,7 @@ var antigravityACPFallbackModels = []struct {
 	{"gemini-3.1-flash-lite", func(c *auth.AntigravityTieredModelConfig) []string { return c.FlashLite }},
 	{"gemini-3.1-flash-lite-preview", func(c *auth.AntigravityTieredModelConfig) []string { return c.FlashLite }},
 	{"gemini-3.8-flash", func(c *auth.AntigravityTieredModelConfig) []string { return c.Flash }},
-	{"gemini-3.1-flash-image", func(c *auth.AntigravityTieredModelConfig) []string { return c.ImageGeneration }},
+	{acpFallbackImageModel, func(c *auth.AntigravityTieredModelConfig) []string { return c.ImageGeneration }},
 }
 
 // AntigravityACPFallbackModelIDs lists the model IDs API-key agy asks for in
@@ -50,4 +53,22 @@ func AntigravityACPCatalogModel(requested string, tiered *auth.AntigravityTiered
 		return ""
 	}
 	return ""
+}
+
+// antigravityACPImageModel returns the model for a generate_image call that
+// asked for requested: requested itself when the account catalog lists it for
+// image generation, else the catalog's image model, else agy's fallback.
+func antigravityACPImageModel(requested string, tiered *auth.AntigravityTieredModelConfig) string {
+	requested = strings.TrimPrefix(strings.TrimSpace(requested), "models/")
+	if tiered != nil {
+		for _, id := range tiered.ImageGeneration {
+			if strings.EqualFold(strings.TrimSpace(id), requested) {
+				return requested
+			}
+		}
+	}
+	if target := AntigravityACPCatalogModel(acpFallbackImageModel, tiered); target != "" {
+		return target
+	}
+	return acpFallbackImageModel
 }

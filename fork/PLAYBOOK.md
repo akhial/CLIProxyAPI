@@ -446,6 +446,9 @@ Older images stay local until pruned, so rolling back the image is instant.
   conversation, so it is accepted only within 15 minutes of the same client key's
   image-generator turn, and is sent as native `image_gen` named after that
   subagent's trajectory and tool step (`helps/antigravity_acp_image.go`).
+  With `AGY_LLM_GATEWAY_URL` set, ACP agy (seen on 1.6.2) finds no image model in the
+  gateway catalog and names a text model instead (`gemini-4-hydrogen-low`), so an
+  accepted `generate_image` call goes to the account's image model whatever it asked for.
 - Since v8.1.26 upstream publishes bare Gemini family IDs (`gemini-helium`,
   `gemini-4-neon`) next to each account's suffixed variants and resolves a request
   to the variant its `thinkingLevel` names (no level: high, then medium, xhigh, low,
