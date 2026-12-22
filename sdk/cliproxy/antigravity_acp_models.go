@@ -21,6 +21,7 @@ func setAntigravityACPStaticLevels(models []*ModelInfo, excluded []string) {
 			continue
 		}
 		model.AntigravityDiscoveryLevels = []string{variant}
+		model.AntigravityDiscoveryStatic = true
 		if model.Thinking == nil || coreauth.AntigravityModelExcluded(family, excluded) {
 			continue
 		}
@@ -29,6 +30,27 @@ func setAntigravityACPStaticLevels(models []*ModelInfo, excluded []string) {
 			if level != "" && level != variant && !coreauth.AntigravityModelExcluded(family+"-"+level, excluded) {
 				model.AntigravityDiscoveryLevels = append(model.AntigravityDiscoveryLevels, level)
 			}
+		}
+	}
+}
+
+// setAntigravityACPAliasLevels gives a configured alias that stands in for a bare
+// Gemini family (gemini-4-neon for gemini-4-neon-xhigh) the levels the family would
+// have had, so the gateway still lists its variants from a saved catalog. families
+// holds the bare families synthesized without regard to aliases.
+func setAntigravityACPAliasLevels(models, families []*ModelInfo) {
+	levels := make(map[string][]string)
+	for _, family := range families {
+		if family != nil && len(family.AntigravityDiscoveryLevels) > 0 && !family.AntigravityDiscoveryStatic {
+			levels[family.ID] = family.AntigravityDiscoveryLevels
+		}
+	}
+	for _, model := range models {
+		if model == nil || model.OAuthAlias == "" {
+			continue
+		}
+		if family, _, ok := antigravitycatalog.BareGeminiFamilyID(model.OAuthAliasSource); ok && strings.EqualFold(family, model.ID) && len(levels[family]) > 0 {
+			model.AntigravityDiscoveryLevels = levels[family]
 		}
 	}
 }

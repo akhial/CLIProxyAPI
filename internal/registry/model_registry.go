@@ -110,6 +110,10 @@ type ModelInfo struct {
 	// These levels do not register additional inference routes.
 	AntigravityDiscoveryLevels []string `json:"-"`
 
+	// AntigravityDiscoveryStatic marks discovery levels taken from the static
+	// catalog rather than from an account's saved catalog.
+	AntigravityDiscoveryStatic bool `json:"-"`
+
 	// Config holds model-specific runtime overrides loaded from models.json.
 	Config *ModelConfig `json:"config,omitempty"`
 
@@ -1936,13 +1940,19 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 			entry.count++
 			if clientInfos != nil {
 				if info := clientInfos[modelID]; info != nil {
-					// Prefer concrete metadata over another account's cold-start fallback.
-					if entry.info == nil || (len(entry.info.AntigravityDiscoveryLevels) > 0 && len(info.AntigravityDiscoveryLevels) == 0) {
+					// Prefer concrete metadata over another account's saved catalog,
+					// and that over the static fallback. Combine levels of one kind only.
+					rank := antigravityDiscoveryRank(info)
+					current := antigravityDiscoveryRank(entry.info)
+					if rank > current {
 						entry.info = info
+						entry.discoveryLevels = nil
 					}
-					for _, level := range info.AntigravityDiscoveryLevels {
-						if !slices.Contains(entry.discoveryLevels, level) {
-							entry.discoveryLevels = append(entry.discoveryLevels, level)
+					if rank >= current {
+						for _, level := range info.AntigravityDiscoveryLevels {
+							if !slices.Contains(entry.discoveryLevels, level) {
+								entry.discoveryLevels = append(entry.discoveryLevels, level)
+							}
 						}
 					}
 					if info.SupportsWebSearch {
@@ -2038,6 +2048,21 @@ func (r *ModelRegistry) GetAvailableModelsByProvider(provider string) []*ModelIn
 	}
 
 	return result
+}
+
+// antigravityDiscoveryRank orders metadata sources for one model: none, static
+// fallback, saved account catalog, concrete metadata.
+func antigravityDiscoveryRank(info *ModelInfo) int {
+	switch {
+	case info == nil:
+		return 0
+	case len(info.AntigravityDiscoveryLevels) == 0:
+		return 3
+	case info.AntigravityDiscoveryStatic:
+		return 1
+	default:
+		return 2
+	}
 }
 
 // GetModelCount returns the number of available clients for a specific model
