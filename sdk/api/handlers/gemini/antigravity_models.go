@@ -93,10 +93,14 @@ func FilterAntigravityCatalogModels(models []*registry.ModelInfo) []map[string]a
 			id = strings.TrimPrefix(strings.TrimSpace(info.Name), "models/")
 		}
 		family, level, ok := antigravitycatalog.BareGeminiFamilyID(id)
-		if len(info.AntigravityDiscoveryLevels) > 0 && info.OAuthAlias == "" {
-			if antigravitycatalog.IsBareGeminiFamilyID(id) {
+		if len(info.AntigravityDiscoveryLevels) > 0 && antigravitycatalog.IsBareGeminiFamilyID(id) {
+			// An alias counts only when it stands in for its own family.
+			source, _, _ := antigravitycatalog.BareGeminiFamilyID(info.OAuthAliasSource)
+			if !info.AntigravityDiscoveryStatic && (info.OAuthAlias == "" || strings.EqualFold(source, id)) {
 				restored[strings.ToLower(id)] = info
-			} else if ok && level != "tiered" {
+			}
+		} else if len(info.AntigravityDiscoveryLevels) > 0 && info.OAuthAlias == "" {
+			if ok && level != "tiered" {
 				static[family] = info
 			}
 		} else if ok && level != "tiered" {

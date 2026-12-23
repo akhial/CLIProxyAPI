@@ -157,3 +157,65 @@ func TestAntigravityACPLazyRestartDiscovery(t *testing.T) {
 		t.Errorf("live Neon discovery = %v", got)
 	}
 }
+
+func TestAntigravityACPLazyRestartDiscoveryKeepsAliasedFamilies(t *testing.T) {
+	resetAntigravityCapabilityCache()
+	t.Cleanup(resetAntigravityCapabilityCache)
+	cfg := &config.Config{OAuthModelAlias: map[string][]config.OAuthModelAlias{"antigravity": {
+		{Name: "gemini-4-neon-xhigh", Alias: "gemini-4-neon", Fork: true, ForceMapping: true},
+		{Name: "gemini-4-hydrogen-xhigh", Alias: "gemini-4-hydrogen", Fork: true, ForceMapping: true},
+	}}}
+	cfg.Antigravity.RefreshMode = "lazy"
+	cfg.Antigravity.AICodeEndpointMode = "v1internal"
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.SetConfig(cfg)
+	svc := &Service{cfg: cfg, coreManager: manager}
+	handler := gemini.NewGeminiAPIHandler(&handlers.BaseAPIHandler{AuthManager: manager})
+	now := antigravityNowFunc()
+	register := func(name string, modelIDs ...string) {
+		t.Helper()
+		a := antigravityTestAuth(t.Name()+"-"+name, "http://127.0.0.1:1")
+		a.Metadata["refresh_token"] = "fixture-" + name
+		if len(modelIDs) == 0 {
+			a.Metadata["expired"] = now.Add(-time.Hour).Format(time.RFC3339)
+		} else {
+			ids := make(map[string]struct{}, len(modelIDs))
+			for _, id := range modelIDs {
+				ids[id] = struct{}{}
+			}
+			a.Metadata[antigravityPersistedHintsMetaKey] = buildPersistedAntigravityCapabilityHintsValue(
+				coreauth.AntigravityProjectID(a), effectiveAntigravityV1InternalEndpoint(a), antigravityModelCapabilityHints{
+					ModelIDs:         ids,
+					routeFingerprint: antigravityCapabilityRouteFingerprintWithAICode(a, "", resolveAntigravityModelUserAgent(a, cfg), cfg.Antigravity.AICodeEndpointMode),
+					grantFingerprint: coreauth.AntigravityAuthGrantFingerprint(a),
+					updatedAt:        now.Add(-time.Minute), expiresAt: now.Add(time.Hour),
+				})
+		}
+		registered, err := manager.Register(t.Context(), a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(a.ID) })
+		svc.registerModelsForAuth(t.Context(), registered)
+		svc.WaitAntigravityProbes()
+	}
+	names := func() []string {
+		var got []string
+		for _, model := range handler.AntigravityCatalogModels() {
+			got = append(got, strings.TrimPrefix(model["name"].(string), "models/"))
+		}
+		return got
+	}
+
+	register("saved", "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-xhigh", "gemini-helium-low", "gemini-helium-high")
+	want := []string{"gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-xhigh", "gemini-helium-low", "gemini-helium-high"}
+	if got := names(); !slices.Equal(got, want) {
+		t.Fatalf("saved catalog = %v, want %v", got, want)
+	}
+
+	// An account with only the static catalog adds nothing, aliased or not.
+	register("idle")
+	if got := names(); !slices.Equal(got, want) {
+		t.Fatalf("saved catalog beside an idle account = %v, want %v", got, want)
+	}
+}

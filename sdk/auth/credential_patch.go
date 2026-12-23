@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialweight"
@@ -374,6 +375,7 @@ func SetCredentialDisabled(auth *coreauth.Auth, disabled bool) {
 		auth.StatusMessage = ""
 		auth.Unavailable = false
 		auth.LastError = nil
+		forgetEndedAntigravitySubscription(auth, time.Now())
 	} else if auth.Status == "" {
 		auth.Status = coreauth.StatusActive
 	}
@@ -381,6 +383,17 @@ func SetCredentialDisabled(auth *coreauth.Auth, disabled bool) {
 		auth.Metadata = make(map[string]any)
 	}
 	auth.Metadata["disabled"] = disabled
+}
+
+// forgetEndedAntigravitySubscription drops a subscription end that has already passed:
+// an Antigravity account is enabled again once its subscription is renewed.
+func forgetEndedAntigravitySubscription(auth *coreauth.Auth, now time.Time) {
+	if !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+		return
+	}
+	if endsAt, ok := coreauth.SubscriptionEndsAt(auth); ok && !now.Before(endsAt) {
+		delete(auth.Metadata, coreauth.MetadataSubscriptionEndsAt)
+	}
 }
 
 func syncAuthFilePriorityAttribute(auth *coreauth.Auth) {
