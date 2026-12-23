@@ -59,7 +59,17 @@ func (s *Service) registerModelsForAuthWithConfigAndCacheOutcome(ctx context.Con
 				return false, nil
 			}
 		}
-		return s.unregisterModelsForAuthFenced(a, fence), nil
+		if !s.unregisterModelsForAuthFenced(a, fence) {
+			return false, nil
+		}
+		if strings.EqualFold(strings.TrimSpace(a.Provider), "antigravity") {
+			// Enabling the account again must discover its catalog anew: a renewed
+			// subscription may offer models the old catalog lacks.
+			antigravityCapabilityMu.Lock()
+			evictAntigravityCapabilityEntriesLocked(a.ID, a.RegistrationEpoch)
+			antigravityCapabilityMu.Unlock()
+		}
+		return true, nil
 	}
 	if s != nil && s.coreManager != nil {
 		if current, ok := s.coreManager.GetByID(a.ID); !ok || current == nil || current.Disabled {

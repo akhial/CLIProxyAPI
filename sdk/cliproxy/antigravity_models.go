@@ -2937,7 +2937,7 @@ func (s *Service) antigravityModelsAndCandidatesForHintsWithConfig(auth *coreaut
 		aliases = oauthModelAliasesForAuth(cfg, channel, auth.Attributes)
 	}
 	excluded := coreauth.AntigravityExcludedModels(auth, cfg)
-	models, candidates := publication.BuildAntigravityCatalog(staticModels, sdkauth.AntigravityModelCapabilityHints{
+	catalogHints := sdkauth.AntigravityModelCapabilityHints{
 		ModelIDs:                hints.ModelIDs,
 		CatalogModels:           hints.catalogModels,
 		UnavailableModelIDs:     hints.unavailableModelIDs,
@@ -2947,14 +2947,23 @@ func (s *Service) antigravityModelsAndCandidatesForHintsWithConfig(auth *coreaut
 		ModelThinkingLevels:     hints.modelThinkingLevels,
 		DeprecatedModelReroutes: hints.deprecatedModelReroutes,
 		DeprecatedModelEnums:    hints.deprecatedModelEnums,
-	}, publication.AntigravityOptions{
+	}
+	catalogOptions := publication.AntigravityOptions{
 		Business:       mode == helps.AntigravityAuthModeBusinessAgentPlatformPaygo || mode == helps.AntigravityAuthModeBusinessLicensedEnterprise,
 		Excluded:       excluded,
 		Aliases:        aliases,
 		GroupWebSearch: hints.thinkingGroupWebSearch,
-	})
+	}
+	models, candidates := publication.BuildAntigravityCatalog(staticModels, catalogHints, catalogOptions)
 	candidates = appendDistinctModels(candidates, s.pluginModelsForProvider("antigravity"))
 	candidates = applyOAuthSettingsForAuth(cfg, "antigravity", auth.AuthKind(), candidates)
+	if len(aliases) > 0 {
+		// The unaliased families carry the discovery levels an alias standing in
+		// for its own family needs.
+		catalogOptions.Aliases = nil
+		families, _ := publication.BuildAntigravityCatalog(staticModels, catalogHints, catalogOptions)
+		setAntigravityACPAliasLevels(models, families)
+	}
 	models = appendAntigravityACPFallbackModels(models, hints.tieredModelIDs)
 	models = s.appendPluginModels("antigravity", models, excluded)
 	models = applyOAuthSettingsForAuth(cfg, "antigravity", auth.AuthKind(), models)
