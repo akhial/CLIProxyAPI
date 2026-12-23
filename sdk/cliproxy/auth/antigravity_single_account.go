@@ -132,6 +132,9 @@ func (m *Manager) pickNextMixedGuarded(ctx context.Context, providers []string, 
 		return nil, nil, "", errGuard
 	}
 	auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, mergeAuthIDs(tried, excluded))
+	if errPick != nil {
+		errPick = m.antigravityEarliestCooldownError(errPick, routeModel, now)
+	}
 	if errPick == nil && auth != nil && canonicalSchedulingProvider(provider) == "antigravity" {
 		if errUse := m.confirmAntigravityPick(auth.ID, time.Now()); errUse != nil {
 			return nil, nil, "", errUse
@@ -442,7 +445,7 @@ func (m *Manager) chooseAntigravityAccount(auths []*Auth, g *antigravitySingleAc
 		}
 		if next == "" {
 			// No account with quota is ready: stay on current, but serve no model on it.
-			return m.refuseExhaustedAntigravityAccount(current, model, until, now)
+			return m.refuseExhaustedAntigravityAccount(current, model, m.earliestAntigravityReset(auths, current, g.lastUsed, model, until, now), now)
 		}
 		if recent {
 			// Drain: send no more traffic of any model to the exhausted account, so
@@ -525,13 +528,73 @@ func (m *Manager) pickAntigravityAccountForMissingModel(auths []*Auth, current *
 
 // refuseExhaustedAntigravityAccount keeps an exhausted account from serving any model.
 // For the model in a quota cooldown it returns the account so the selector reports
-// that cooldown; other models (flash-lite, with their own quota) get the same
-// cooldown as an error and never reach the account, so they cannot renew the idle gap.
+// that cooldown (see antigravityEarliestCooldownError); other models (flash-lite, with
+// their own quota) get the same cooldown as an error and never reach the account, so
+// they cannot renew the idle gap.
 func (m *Manager) refuseExhaustedAntigravityAccount(auth *Auth, model string, until, now time.Time) (string, error) {
 	if exhausted, _ := m.hasLongQuotaCooldown(auth, model, now); exhausted {
 		return auth.ID, nil
 	}
 	return "", newModelCooldownError(model, "antigravity", until.Sub(now))
+}
+
+// earliestAntigravityReset returns when Antigravity can serve model again while current
+// is exhausted until the given time and no other account is ready: the earliest quota
+// reset of any account that could replace current, but not before the idle gap after
+// lastUsed allows the switch.
+func (m *Manager) earliestAntigravityReset(auths []*Auth, current *Auth, lastUsed time.Time, model string, until, now time.Time) time.Time {
+	excludeZeroWeight := selectorExcludesZeroWeight(m.Selector())
+	switchReady := lastUsed.Add(antigravitySingleAccountIdle)
+	for _, auth := range auths {
+		if auth.ID == current.ID || isAuthDisabled(auth) || (excludeZeroWeight && authWeight(auth) <= 0) ||
+			m.antigravityLacksModel(auth, strings.TrimSpace(model)) {
+			continue
+		}
+		blocked, reason, next := isAuthBlockedForModelWithOptions(nil, auth, m.antigravitySingleAccountModel(auth, model), now, false)
+		if !blocked {
+			blocked, next = m.antigravityAccountExhausted(auth, model, now)
+			reason = blockReasonCooldown
+		}
+		if !blocked || reason != blockReasonCooldown || next.IsZero() {
+			// Only a quota reset tells when the account is back.
+			continue
+		}
+		if next.Before(switchReady) {
+			next = switchReady
+		}
+		if next.Before(until) {
+			until = next
+		}
+	}
+	return until
+}
+
+// antigravityEarliestCooldownError corrects a selector cooldown error, which only sees
+// the exhausted active account, when another account resets sooner.
+func (m *Manager) antigravityEarliestCooldownError(err error, model string, now time.Time) error {
+	var cooldown *modelCooldownError
+	if !errors.As(err, &cooldown) || cooldown == nil {
+		return err
+	}
+	g := &m.antigravityGuard
+	g.mu.Lock()
+	active, lastUsed := g.active, g.lastUsed
+	g.mu.Unlock()
+	auths := m.antigravityAuths()
+	current := findEnabledAuth(auths, active)
+	if current == nil {
+		return err
+	}
+	if exhausted, _ := m.antigravityAccountExhausted(current, model, now); !exhausted {
+		// A short cooldown is waited out on the active account.
+		return err
+	}
+	until := now.Add(cooldown.resetIn)
+	earliest := m.earliestAntigravityReset(auths, current, lastUsed, model, until, now)
+	if !earliest.Before(until) {
+		return err
+	}
+	return cooldown.withEarlierReset(earliest.Sub(now))
 }
 
 // hasLongQuotaCooldown reports whether auth is in a non-capacity quota cooldown
