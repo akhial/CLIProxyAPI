@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,12 @@ const (
 	// antigravitySingleAccountRecheckWindow bounds how long after a recent request
 	// (including locally refused ones) the collector may recheck a rate-limited account.
 	antigravitySingleAccountRecheckWindow = 15 * time.Minute
+	// antigravitySingleAccountDrainDemand is how recently a model the active account does
+	// not offer must have been requested to drain that account for one that offers it.
+	antigravitySingleAccountDrainDemand = 15 * time.Minute
+	// antigravitySingleAccountKeepDemand is how long a requested model keeps optional
+	// switches away from accounts that do not offer it.
+	antigravitySingleAccountKeepDemand = 24 * time.Hour
 )
 
 // antigravitySingleAccountGuard keeps Antigravity on one account at a time.
@@ -36,6 +43,32 @@ type antigravitySingleAccountGuard struct {
 	lastModel   string
 	probes      int    // lazy catalog probes in flight; keep active account busy like requests
 	halted      string // credential whose TOS violation or revoked grant halted Antigravity
+	// demand holds when each model offered by some account was last requested.
+	demand map[string]time.Time
+}
+
+func (g *antigravitySingleAccountGuard) noteDemandLocked(model string, now time.Time) {
+	if g.demand == nil {
+		g.demand = make(map[string]time.Time)
+	}
+	for known, at := range g.demand {
+		if now.Sub(at) > antigravitySingleAccountKeepDemand {
+			delete(g.demand, known)
+		}
+	}
+	g.demand[model] = now
+}
+
+// demandedLocked returns the models requested within window, sorted.
+func (g *antigravitySingleAccountGuard) demandedLocked(now time.Time, window time.Duration) []string {
+	models := make([]string, 0, len(g.demand))
+	for model, at := range g.demand {
+		if now.Sub(at) <= window {
+			models = append(models, model)
+		}
+	}
+	slices.Sort(models)
+	return models
 }
 
 func (g *antigravitySingleAccountGuard) activateLocked(authID string, now time.Time) {
@@ -346,8 +379,13 @@ func (m *Manager) resolveAntigravityAccount(ctx context.Context, model string, n
 	if g.halted != "" {
 		errGuard = g.haltedErrorLocked()
 	} else {
+		if trimmed := strings.TrimSpace(model); onAllowed != nil && slices.ContainsFunc(auths, func(auth *Auth) bool {
+			return m.antigravityOffersModel(auth, trimmed)
+		}) {
+			g.noteDemandLocked(trimmed, now)
+		}
 		recent := busy || g.probes > 0 || (!g.lastUsed.IsZero() && now.Sub(g.lastUsed) < antigravitySingleAccountIdle)
-		allowed, errGuard = m.chooseAntigravityAccount(auths, g.active, recent, model, now)
+		allowed, errGuard = m.chooseAntigravityAccount(auths, g, recent, model, now)
 		if onAllowed != nil && allowed != "" {
 			onAllowed(g, allowed)
 		}
@@ -363,23 +401,38 @@ func (m *Manager) resolveAntigravityAccount(ctx context.Context, model string, n
 	return excluded, allowed, errGuard
 }
 
-func (m *Manager) chooseAntigravityAccount(auths []*Auth, active string, recent bool, model string, now time.Time) (string, error) {
+// chooseAntigravityAccount decides which account may serve model. The guard lock must be held.
+func (m *Manager) chooseAntigravityAccount(auths []*Auth, g *antigravitySingleAccountGuard, recent bool, model string, now time.Time) (string, error) {
+	active := g.active
 	current := findEnabledAuth(auths, active)
 	if current != nil && selectorExcludesZeroWeight(m.Selector()) && authWeight(current) <= 0 {
 		// The weighted selector never serves a zero-weight account, so treat it as removed.
 		current = nil
 	}
 	if current != nil {
+		keeping := m.antigravityAuthsKeepingModels(auths, current, g.demandedLocked(now, antigravitySingleAccountKeepDemand))
 		exhausted, until := m.antigravityAccountExhausted(current, model, now)
 		if !exhausted {
+			if next := m.pickAntigravityAccountForMissingModel(auths, current, model, g.demandedLocked(now, antigravitySingleAccountDrainDemand), now); next != "" {
+				if recent {
+					// Drain every model, as for an exhausted account: side models the
+					// active account does offer (flash-lite titles) must not keep
+					// renewing the idle gap and pin Antigravity to it.
+					return "", errAntigravitySwitchWait()
+				}
+				return next, nil
+			}
 			if !recent {
-				if better := m.betterIdleAntigravityAccount(auths, current, model, now); better != "" {
+				if better := m.betterIdleAntigravityAccount(keeping, current, model, now); better != "" {
 					return better, nil
 				}
 			}
 			return current.ID, nil
 		}
-		next := m.pickNextAntigravityAccount(auths, current, model, now)
+		next := m.pickNextAntigravityAccount(keeping, current, model, now)
+		if next == "" {
+			next = m.pickNextAntigravityAccount(auths, current, model, now)
+		}
 		if next == "" {
 			// No account with quota is ready: stay on current, but serve no model on it.
 			return m.refuseExhaustedAntigravityAccount(current, model, until, now)
@@ -404,6 +457,63 @@ func (m *Manager) chooseAntigravityAccount(auths []*Auth, active string, recent 
 		}
 	}
 	return id, nil
+}
+
+// antigravityOffersModel reports whether auth published a catalog with model.
+func (m *Manager) antigravityOffersModel(auth *Auth, model string) bool {
+	return model != "" && !isAuthDisabled(auth) && m.authSupportsRouteModel(registry.GetGlobalRegistry(), auth, model)
+}
+
+// antigravityLacksModel reports whether auth published a catalog without model.
+// A cold account, with no catalog yet, is not known to lack anything.
+func (m *Manager) antigravityLacksModel(auth *Auth, model string) bool {
+	registryRef := registry.GetGlobalRegistry()
+	return model != "" && !m.authSupportsRouteModel(registryRef, auth, model) && len(registryRef.GetModelsForClient(auth.ID)) > 0
+}
+
+// antigravityAuthsKeepingModels returns the auths that lack none of the models current offers.
+func (m *Manager) antigravityAuthsKeepingModels(auths []*Auth, current *Auth, models []string) []*Auth {
+	offered := make([]string, 0, len(models))
+	for _, model := range models {
+		if !m.antigravityLacksModel(current, model) {
+			offered = append(offered, model)
+		}
+	}
+	keeping := make([]*Auth, 0, len(auths))
+	for _, auth := range auths {
+		if !slices.ContainsFunc(offered, func(model string) bool { return m.antigravityLacksModel(auth, model) }) {
+			keeping = append(keeping, auth)
+		}
+	}
+	return keeping
+}
+
+// pickAntigravityAccountForMissingModel returns a usable account to replace current when
+// current's published catalog lacks model or another recently demanded model, or "".
+// The replacement must have published the missing model, so a mistyped name never drains
+// the active account, and must keep the demanded models current offers, so accounts with
+// disjoint catalogs do not take turns.
+func (m *Manager) pickAntigravityAccountForMissingModel(auths []*Auth, current *Auth, model string, demanded []string, now time.Time) string {
+	models := append([]string{strings.TrimSpace(model)}, demanded...)
+	var keeping []*Auth
+	for _, missing := range models {
+		if !m.antigravityLacksModel(current, missing) {
+			continue
+		}
+		if keeping == nil {
+			keeping = m.antigravityAuthsKeepingModels(auths, current, models)
+		}
+		offering := make([]*Auth, 0, len(keeping))
+		for _, auth := range keeping {
+			if m.antigravityOffersModel(auth, missing) {
+				offering = append(offering, auth)
+			}
+		}
+		if next := m.pickNextAntigravityAccount(offering, current, missing, now); next != "" {
+			return next
+		}
+	}
+	return ""
 }
 
 // refuseExhaustedAntigravityAccount keeps an exhausted account from serving any model.
