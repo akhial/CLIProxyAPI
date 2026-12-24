@@ -430,6 +430,11 @@ func (m *Manager) chooseAntigravityAccount(auths []*Auth, g *antigravitySingleAc
 			}
 			return current.ID, nil
 		}
+		if long, _ := antigravitySharedPoolExhausted(current, now); !long && !usesAntigravitySharedPool(current, m.antigravitySingleAccountModel(current, model)) {
+			// Only this side model's own quota ran out: report its cooldown. Switching
+			// would move every other model off an account that can still serve them.
+			return current.ID, nil
+		}
 		next := m.pickNextAntigravityAccount(keeping, current, model, now)
 		if next == "" {
 			next = m.pickNextAntigravityAccount(auths, current, model, now)
@@ -439,11 +444,6 @@ func (m *Manager) chooseAntigravityAccount(auths []*Auth, g *antigravitySingleAc
 			return m.refuseExhaustedAntigravityAccount(current, model, until, now)
 		}
 		if recent {
-			if long, _ := antigravitySharedPoolExhausted(current, now); !long && isAntigravityImageModel(current, m.antigravitySingleAccountModel(current, model)) {
-				// Only the image quota ran out: report its cooldown, since the account
-				// keeps serving other models and need not go quiet.
-				return current.ID, nil
-			}
 			// Drain: send no more traffic of any model to the exhausted account, so
 			// side models with their own quota (flash-lite titles) cannot keep
 			// renewing the idle gap and pin Antigravity to it.
@@ -550,28 +550,37 @@ func (m *Manager) antigravityAccountExhausted(auth *Auth, model string, now time
 	return exhausted, until
 }
 
-// antigravitySharedPoolExhausted reports whether any model auth has state for is in a
-// long quota cooldown, and when the earliest one ends. Running out of the shared Gemini
-// pool (Neon, Carbon, ...) counts as running out of everything, including flash-lite
-// with its own quota. Image models are the exception: their separate quota can run out
-// while the shared pool is nearly full, so their cooldowns block only themselves.
+// antigravitySharedPoolExhausted reports whether auth is in a long quota cooldown for
+// any model on the shared Gemini pool (Neon, Carbon, ...), and when the earliest one
+// ends. Running out of that pool counts as running out of everything, side models with
+// their own quota included. A side model's cooldown says nothing about the shared pool,
+// so it blocks only that model.
 func antigravitySharedPoolExhausted(auth *Auth, now time.Time) (bool, time.Time) {
 	var exhausted bool
 	var until time.Time
 	for stateModel := range auth.ModelStates {
 		long, next := hasLongQuotaCooldownFor(auth, stateModel, now)
-		if long && (!exhausted || next.Before(until)) && !isAntigravityImageModel(auth, stateModel) {
+		if long && (!exhausted || next.Before(until)) && usesAntigravitySharedPool(auth, stateModel) {
 			exhausted, until = true, next
 		}
 	}
 	return exhausted, until
 }
 
-// isAntigravityImageModel reports whether the account catalog lists model for image
-// generation. The name decides for accounts without a saved catalog. An expired catalog
-// still counts, because a cooldown can outlive it.
-func isAntigravityImageModel(auth *Auth, model string) bool {
+// usesAntigravitySharedPool reports whether model draws on the shared Gemini pool.
+// Claude and GPT models, flash-lite and image models have quotas of their own.
+func usesAntigravitySharedPool(auth *Auth, model string) bool {
 	model = strings.ToLower(canonicalModelKey(model))
+	model = model[strings.LastIndex(model, "/")+1:]
+	return strings.HasPrefix(model, "gemini-") &&
+		!strings.Contains(model, "flash-lite") &&
+		!isAntigravityImageModel(auth, model)
+}
+
+// isAntigravityImageModel reports whether the lowercase model generates images, by name
+// or by the account's saved catalog. An expired catalog still counts, because a cooldown
+// can outlive it.
+func isAntigravityImageModel(auth *Auth, model string) bool {
 	if strings.Contains(model, "nano-banana") || strings.Contains(model, "-image") {
 		return true
 	}

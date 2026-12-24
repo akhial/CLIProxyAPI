@@ -154,13 +154,7 @@ func quotaErr(reset time.Duration) error {
 }
 
 func putAuthInQuotaCooldown(manager *Manager, authID string, d time.Duration) {
-	manager.MarkResult(context.Background(), Result{
-		AuthID:     authID,
-		Provider:   "antigravity",
-		Model:      singleAccountModel,
-		Error:      &Error{Code: "RESOURCE_EXHAUSTED", HTTPStatus: http.StatusTooManyRequests},
-		RetryAfter: &d,
-	})
+	putModelInQuotaCooldown(manager, authID, singleAccountModel, d)
 }
 
 // putActiveInCooldown warms one account, fails its next request with failErr,
@@ -731,7 +725,7 @@ func TestAntigravitySingleAccount_ZeroWeightActiveIsReplacedAfterIdle(t *testing
 	assertCalls(t, exec, otherID(first, "sa-weight-a", "sa-weight-b"))
 }
 
-const singleAccountSideModel = "gemini-single-account-side"
+const singleAccountSideModel = "gemini-single-account-flash-lite"
 
 func executeSingleAccountModel(manager *Manager, model string) error {
 	_, err := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
@@ -969,15 +963,32 @@ func failSingleAccountModel(t *testing.T, manager *Manager, exec *singleAccountE
 	return calls[0]
 }
 
-func TestAntigravitySingleAccount_ImageQuotaBlocksOnlyImages(t *testing.T) {
-	const catalogImageModel = "paper-volcano-single-account"
-	for _, imageModel := range []string{"gemini-nano-banana-3", "gemini-3.1-flash-image", catalogImageModel} {
-		for _, accounts := range [][]string{{"sa-img-a"}, {"sa-img-a", "sa-img-b"}} {
-			t.Run(fmt.Sprintf("%s/%d", imageModel, len(accounts)), func(t *testing.T) {
+func putModelInQuotaCooldown(manager *Manager, authID, model string, d time.Duration) {
+	manager.MarkResult(context.Background(), Result{
+		AuthID:     authID,
+		Provider:   "antigravity",
+		Model:      model,
+		Error:      &Error{Code: "RESOURCE_EXHAUSTED", HTTPStatus: http.StatusTooManyRequests},
+		RetryAfter: &d,
+	})
+}
+
+func TestAntigravitySingleAccount_SideModelQuotaBlocksOnlyThatModel(t *testing.T) {
+	const catalogImageModel = "gemini-volcano-single-account"
+	for _, sideModel := range []string{
+		"gemini-nano-banana-3",
+		"gemini-3.1-flash-image",
+		catalogImageModel,
+		"gemini-3.5-flash-lite",
+		"claude-opus-5-5-high",
+		"gpt-oss-120b-medium",
+	} {
+		for _, accounts := range [][]string{{"sa-own-a"}, {"sa-own-a", "sa-own-b"}} {
+			t.Run(fmt.Sprintf("%s/%d", sideModel, len(accounts)), func(t *testing.T) {
 				manager, exec := newSingleAccountManager(t)
 				for _, id := range accounts {
-					auth := registerAntigravityAuth(t, manager, id, singleAccountModel, imageModel)
-					if imageModel == catalogImageModel {
+					auth := registerAntigravityAuth(t, manager, id, singleAccountModel, sideModel)
+					if sideModel == catalogImageModel {
 						auth.Metadata["antigravity_capability_hints"] = map[string]any{
 							"tieredModelIds": map[string]any{"imageGeneration": []any{catalogImageModel}},
 						}
@@ -986,54 +997,54 @@ func TestAntigravitySingleAccount_ImageQuotaBlocksOnlyImages(t *testing.T) {
 						}
 					}
 				}
-				active := failSingleAccountModel(t, manager, exec, imageModel)
+				active := failSingleAccountModel(t, manager, exec, sideModel)
 
-				err := executeSingleAccountModel(manager, imageModel)
-				if err == nil || !strings.Contains(err.Error(), "model_cooldown") {
-					t.Fatalf("image request error = %v, want its own cooldown", err)
+				// Neither a busy nor an idle account is left for another one: that would
+				// move the main model off an account that still has quota for it.
+				for _, idle := range []time.Duration{0, 11 * time.Minute} {
+					idleSingleAccount(manager, idle)
+					err := executeSingleAccountModel(manager, sideModel)
+					if err == nil || !strings.Contains(err.Error(), "model_cooldown") {
+						t.Fatalf("side request after %v idle: error = %v, want its own cooldown", idle, err)
+					}
+					assertCalls(t, exec)
+					if err := executeSingleAccount(manager); err != nil {
+						t.Fatalf("main request after %v idle with only the side quota out: %v", idle, err)
+					}
+					assertCalls(t, exec, active)
 				}
-				assertCalls(t, exec)
-				if err := executeSingleAccount(manager); err != nil {
-					t.Fatalf("text request while only the image quota is out: %v", err)
-				}
-				assertCalls(t, exec, active)
 			})
 		}
 	}
 }
 
-func TestAntigravitySingleAccount_ImageQuotaDoesNotDisqualifyReplacement(t *testing.T) {
-	const imageModel = "gemini-nano-banana-3"
+func TestAntigravitySingleAccount_SideModelQuotaDoesNotDisqualifyReplacement(t *testing.T) {
+	const sideModel = "gemini-nano-banana-3"
 	manager, exec := newSingleAccountManager(t)
-	registerAntigravityAuth(t, manager, "sa-imgrep-a", singleAccountModel, imageModel)
-	registerAntigravityAuth(t, manager, "sa-imgrep-b", singleAccountModel, imageModel)
+	registerAntigravityAuth(t, manager, "sa-siderep-a", singleAccountModel, sideModel)
+	registerAntigravityAuth(t, manager, "sa-siderep-b", singleAccountModel, sideModel)
 	first := putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
 	exec.setFail(nil)
-	other := otherID(first, "sa-imgrep-a", "sa-imgrep-b")
-	reset := 4 * time.Hour
-	manager.MarkResult(context.Background(), Result{
-		AuthID:     other,
-		Provider:   "antigravity",
-		Model:      imageModel,
-		Error:      &Error{Code: "RESOURCE_EXHAUSTED", HTTPStatus: http.StatusTooManyRequests},
-		RetryAfter: &reset,
-	})
+	other := otherID(first, "sa-siderep-a", "sa-siderep-b")
+	putModelInQuotaCooldown(manager, other, sideModel, 4*time.Hour)
 
 	idleSingleAccount(manager, 11*time.Minute)
 	if err := executeSingleAccount(manager); err != nil {
-		t.Fatalf("text request after the idle gap: %v", err)
+		t.Fatalf("main request after the idle gap: %v", err)
 	}
 	assertCalls(t, exec, other)
 }
 
-func TestAntigravitySingleAccount_SharedPoolExhaustionStillBlocksImages(t *testing.T) {
-	const imageModel = "gemini-nano-banana-3"
+func TestAntigravitySingleAccount_SharedPoolExhaustionBlocksSideModels(t *testing.T) {
+	sideModels := []string{"gemini-nano-banana-3", "gemini-3.5-flash-lite", "claude-opus-5-5-high"}
 	manager, exec := newSingleAccountManager(t)
-	registerAntigravityAuth(t, manager, "sa-imgpool", singleAccountModel, imageModel)
+	registerAntigravityAuth(t, manager, "sa-sidepool", append([]string{singleAccountModel}, sideModels...)...)
 	putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
 	exec.setFail(nil)
-	if err := executeSingleAccountModel(manager, imageModel); err == nil {
-		t.Fatal("image request on an account out of the shared pool succeeded, want a cooldown")
+	for _, model := range sideModels {
+		if err := executeSingleAccountModel(manager, model); err == nil {
+			t.Fatalf("%s request on an account out of the shared pool succeeded, want a cooldown", model)
+		}
+		assertCalls(t, exec)
 	}
-	assertCalls(t, exec)
 }
