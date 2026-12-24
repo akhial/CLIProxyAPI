@@ -51,7 +51,8 @@ func TestAntigravityReenableAfterRenewalRestoresModels(t *testing.T) {
 	lapsed.FileName = lapsed.ID
 	lapsed.Metadata["type"] = "antigravity"
 	lapsed.Metadata["refresh_token"] = "fixture-renewal"
-	lapsed.Metadata[coreauth.MetadataSubscriptionEndsAt] = time.Now().Add(-48 * time.Hour).Format(time.RFC3339)
+	// In its grace period: an ended account is not discovered at all.
+	lapsed.Metadata[coreauth.MetadataSubscriptionEndsAt] = time.Now().Add(-time.Hour).Format(time.RFC3339)
 	registered, err := manager.Register(t.Context(), lapsed)
 	if err != nil {
 		t.Fatal(err)

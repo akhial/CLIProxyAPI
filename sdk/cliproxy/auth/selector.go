@@ -105,6 +105,7 @@ const (
 	blockReasonCooldown
 	blockReasonDisabled
 	blockReasonOther
+	blockReasonSubscriptionEnded
 )
 
 type modelCooldownError struct {
@@ -932,6 +933,7 @@ func getAvailableAuthsWithPriorityMode(auths []*Auth, provider, model string, no
 }
 
 func getAvailableAuthsWithPriorityModeForRequest(ctx context.Context, auths []*Auth, provider, model string, now time.Time, allPriorities bool, clientHeaders ...http.Header) ([]*Auth, error) {
+	auths = withoutEndedSubscriptions(auths, now)
 	if len(auths) == 0 {
 		return nil, &Error{Code: "auth_not_found", Message: "no auth candidates"}
 	}
@@ -1226,6 +1228,9 @@ func isAuthBlockedForModelWithOptions(ctx context.Context, auth *Auth, model str
 	}
 	if auth.Disabled || auth.Status == StatusDisabled {
 		return true, blockReasonDisabled, time.Time{}
+	}
+	if subscriptionEnded(auth, now) {
+		return true, blockReasonSubscriptionEnded, time.Time{}
 	}
 	if codexRefreshMissingAccessForRequest(ctx, auth, clientHeaders...) {
 		return true, blockReasonOther, time.Time{}
@@ -1594,7 +1599,7 @@ type SessionCredentialAvailability struct {
 
 // SessionBindingForRequest separates temporary unavailability from a reason to reassign a binding.
 func SessionBindingForRequest(ctx context.Context, auth *Auth, model string, now time.Time, host SessionCredentialAvailability, clientHeaders ...http.Header) SessionBindingDecision {
-	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || (!host.ExpiresAt.IsZero() && !host.ExpiresAt.After(now)) {
+	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || subscriptionEnded(auth, now) || (!host.ExpiresAt.IsZero() && !host.ExpiresAt.After(now)) {
 		return SessionAllowRebind
 	}
 	if host.RefreshBlocked && shouldRebindSessionAffinityOnError(auth.LastError) {
@@ -5124,6 +5129,8 @@ func ModelAvailability(auth *Auth, model string, now time.Time) (blocked bool, r
 		reason = "disabled"
 	case blockReasonOther:
 		reason = "other"
+	case blockReasonSubscriptionEnded:
+		reason = "subscription_ended"
 	}
 	return
 }
