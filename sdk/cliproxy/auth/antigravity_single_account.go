@@ -406,8 +406,9 @@ func (m *Manager) resolveAntigravityAccount(ctx context.Context, model string, n
 func (m *Manager) chooseAntigravityAccount(auths []*Auth, g *antigravitySingleAccountGuard, recent bool, model string, now time.Time) (string, error) {
 	active := g.active
 	current := findEnabledAuth(auths, active)
-	if current != nil && selectorExcludesZeroWeight(m.Selector()) && authWeight(current) <= 0 {
-		// The weighted selector never serves a zero-weight account, so treat it as removed.
+	if current != nil && (subscriptionEnded(current, now) || selectorExcludesZeroWeight(m.Selector()) && authWeight(current) <= 0) {
+		// An account whose subscription ended, or with zero weight under the weighted
+		// selector, is never served, so treat it as removed.
 		current = nil
 	}
 	if current != nil {
@@ -766,7 +767,7 @@ func (m *Manager) pickNextAntigravityCandidate(auths []*Auth, current *Auth, mod
 
 	candidates := make([]antigravityCandidate, 0, len(auths))
 	for _, auth := range auths {
-		if auth == current || isAuthDisabled(auth) || (excludeZeroWeight && authWeight(auth) <= 0) {
+		if auth == current || isAuthDisabled(auth) || subscriptionEnded(auth, now) || (excludeZeroWeight && authWeight(auth) <= 0) {
 			continue
 		}
 		cold := false

@@ -833,6 +833,7 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		}
 		if endsAt, okEndsAt := coreauth.SubscriptionEndsAt(auth); okEndsAt {
 			entry[coreauth.MetadataSubscriptionEndsAt] = endsAt.UTC().Format(time.RFC3339)
+			entry["subscription_state"] = coreauth.SubscriptionStateAt(auth, nowUTC)
 		}
 		entry["requires_sign_in"] = auth.RequiresSignIn
 		claudeAccountOnHoldDisabled := coreauth.HasClaudeAccountOnHoldDisabled(auth)

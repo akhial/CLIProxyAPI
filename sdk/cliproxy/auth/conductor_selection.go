@@ -1090,6 +1090,7 @@ func (m *Manager) availableAuthsForRouteModelWithPriorityMode(auths []*Auth, pro
 }
 
 func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, auths []*Auth, provider, routeModel string, now time.Time, allPriorities bool, clientHeaders ...http.Header) ([]*Auth, error) {
+	auths = withoutEndedSubscriptions(auths, now)
 	if len(auths) == 0 {
 		return nil, &Error{Code: "auth_not_found", Message: "no auth candidates"}
 	}
@@ -3684,7 +3685,7 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 
 	var snap poolAvailabilitySnapshot
 	for _, candidate := range m.auths {
-		if isAuthDisabled(candidate) {
+		if isAuthDisabled(candidate) || subscriptionEnded(candidate, now) {
 			continue
 		}
 		if excludeZeroWeight && authWeight(candidate) <= 0 {
@@ -3922,7 +3923,7 @@ func (m *Manager) warnLogAuthUnavailable(ctx context.Context, providers []string
 	coolingSummaries := make([]string, 0)
 	totalCandidates := 0
 	for _, candidate := range m.auths {
-		if isAuthDisabled(candidate) {
+		if isAuthDisabled(candidate) || subscriptionEnded(candidate, now) {
 			continue
 		}
 		providerKey := canonicalSchedulingProvider(executorKeyFromAuth(candidate))
