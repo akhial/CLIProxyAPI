@@ -1057,7 +1057,7 @@ func isCredentialBlocked(auth *Auth, supportedModelCount int, now time.Time) boo
 	if auth.Disabled || auth.Status == StatusDisabled {
 		return true
 	}
-	if hasUnauthorizedAuthFailure(auth) {
+	if hasUnauthorizedAuthFailure(auth) || subscriptionEnded(auth, now) {
 		return true
 	}
 	if !antigravityAllowsExpiredOnDemandRefresh(auth, now) {
@@ -1402,6 +1402,7 @@ func (m *modelScheduler) upsertEntryLocked(meta *scheduledAuthMeta, now time.Tim
 		entry.state = scheduledStateReady
 		exp, _ := entry.auth.AccessTokenExpirationTime()
 		m.trackTokenExpiry(exp)
+		m.trackTokenExpiry(subscriptionCutoff(entry.auth))
 	case reason == blockReasonCooldown:
 		entry.state = scheduledStateCooldown
 		entry.nextRetryAt = next
@@ -1447,6 +1448,13 @@ func (m *modelScheduler) demoteExpiredTokensLocked(now time.Time) bool {
 		if entry == nil || entry.auth == nil || entry.state != scheduledStateReady {
 			continue
 		}
+		if subscriptionEnded(entry.auth, now) {
+			entry.state = scheduledStateBlocked
+			entry.nextRetryAt = time.Time{}
+			changed = true
+			continue
+		}
+		m.trackTokenExpiry(subscriptionCutoff(entry.auth))
 		exp, ok := entry.auth.AccessTokenExpirationTime()
 		if antigravityAllowsExpiredOnDemandRefresh(entry.auth, now) {
 			// Lazy mode keeps an expired Antigravity token selectable; only a
@@ -1500,6 +1508,7 @@ func (m *modelScheduler) promoteExpiredLocked(now time.Time) {
 			entry.nextRetryAt = time.Time{}
 			exp, _ := entry.auth.AccessTokenExpirationTime()
 			m.trackTokenExpiry(exp)
+			m.trackTokenExpiry(subscriptionCutoff(entry.auth))
 		case reason == blockReasonCooldown:
 			entry.state = scheduledStateCooldown
 			entry.nextRetryAt = next
@@ -1752,8 +1761,12 @@ func (m *modelScheduler) availabilitySummaryLocked(predicate func(*scheduledAuth
 	cooldownCount := 0
 	unauthorizedCount := 0
 	earliest := time.Time{}
+	now := time.Now()
 	for _, entry := range m.entries {
 		if predicate != nil && !predicate(entry) {
+			continue
+		}
+		if entry != nil && subscriptionEnded(entry.auth, now) {
 			continue
 		}
 		total++
@@ -1784,6 +1797,9 @@ func (m *modelScheduler) claudeCooldownSummaryLocked(fallbackProvider, model str
 	var earliestSignals map[string]string
 	for _, entry := range m.entries {
 		if predicate != nil && !predicate(entry) {
+			continue
+		}
+		if entry != nil && subscriptionEnded(entry.auth, now) {
 			continue
 		}
 		matched++

@@ -56,6 +56,8 @@ type quotaHistoryRouting struct {
 	Drain float64 `json:"drain,omitempty"`
 	// SubscriptionEndsAt is the cancelled subscription end instant (Unix ms), when set.
 	SubscriptionEndsAt int64 `json:"subscription_ends_at,omitempty"`
+	// SubscriptionState is "ending", "grace" or "ended" for a cancelled subscription.
+	SubscriptionState coreauth.SubscriptionState `json:"subscription_state,omitempty"`
 }
 
 // quotaHistoryResetGrants is a saved banked-reset record. Stale is true between a claim
@@ -183,6 +185,7 @@ func addQuotaHistoryRouting(accounts []quotaHistoryAccount, auths []*coreauth.Au
 		}
 		if endsAt, ok := coreauth.SubscriptionEndsAt(auth); ok {
 			routing.SubscriptionEndsAt = endsAt.UnixMilli()
+			routing.SubscriptionState = coreauth.SubscriptionStateAt(auth, now)
 		}
 		accounts[index].Routing = routing
 	}

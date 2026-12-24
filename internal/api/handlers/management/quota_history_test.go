@@ -1,6 +1,7 @@
 package management
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -380,6 +381,9 @@ func TestAddQuotaHistoryRouting_IncludesSubscriptionEndsAt(t *testing.T) {
 	if accounts[0].Routing.SubscriptionEndsAt != endsAt.UnixMilli() {
 		t.Fatalf("expiring subscription_ends_at = %d, want %d", accounts[0].Routing.SubscriptionEndsAt, endsAt.UnixMilli())
 	}
+	if got := accounts[0].Routing.SubscriptionState; got != coreauth.SubscriptionEnding {
+		t.Fatalf("expiring subscription_state = %q, want ending", got)
+	}
 	if accounts[0].Routing.Deadline != endsAt.UnixMilli() {
 		t.Fatalf("expiring deadline = %d, want %d", accounts[0].Routing.Deadline, endsAt.UnixMilli())
 	}
@@ -402,5 +406,36 @@ func TestAddQuotaHistoryRouting_IncludesSubscriptionEndsAt(t *testing.T) {
 	activeEntry := h.buildAuthFileEntry(active, authFileQuotaContext{v8: true})
 	if _, exists := activeEntry[coreauth.MetadataSubscriptionEndsAt]; exists {
 		t.Fatalf("active v8 credential entry unexpectedly had subscription_ends_at = %#v", activeEntry[coreauth.MetadataSubscriptionEndsAt])
+	}
+
+	// Once it has ended the account keeps its end date but has no place in the routing order.
+	addQuotaHistoryRouting(accounts, []*coreauth.Auth{expiring, active}, endsAt.Add(6*24*time.Hour))
+	if got := accounts[0].Routing; got.SubscriptionState != coreauth.SubscriptionEnded || got.Deadline != 0 || got.SubscriptionEndsAt != endsAt.UnixMilli() {
+		t.Fatalf("ended routing = %+v, want state ended, no deadline and the end date", got)
+	}
+	expiring.Metadata[coreauth.MetadataSubscriptionEndsAt] = time.Now().Add(-48 * time.Hour).Format(time.RFC3339)
+	if got := h.buildAuthFileEntry(expiring, authFileQuotaContext{v8: true})["subscription_state"]; got != coreauth.SubscriptionEnded {
+		t.Fatalf("v8 credential entry subscription_state = %#v, want ended", got)
+	}
+}
+
+func TestQuotaHistoryCollector_StopsOnceSubscriptionEnded(t *testing.T) {
+	auth := testQuotaHistoryClaudeAuth()
+	collector, clock, doer := newTestQuotaHistoryCollector(t, 10*time.Minute, auth)
+	auth.Metadata[coreauth.MetadataSubscriptionEndsAt] = clock.Now().Add(-time.Hour).Format(time.RFC3339)
+	collector.tick(context.Background())
+	if got := len(doer.requestsTo(quotaHistoryClaudeUsageURL)); got != 1 {
+		t.Fatalf("usage polls in the grace period = %d, want 1", got)
+	}
+	polled := doer.total()
+	clock.Advance(24 * time.Hour)
+	collector.tick(context.Background())
+	if got := doer.total(); got != polled {
+		t.Fatalf("requests after the subscription ended = %d, want %d", got, polled)
+	}
+	auth.Metadata[coreauth.MetadataSubscriptionEndsAt] = clock.Now().Add(30 * 24 * time.Hour).Format(time.RFC3339)
+	collector.tick(context.Background())
+	if got := len(doer.requestsTo(quotaHistoryClaudeUsageURL)); got != 2 {
+		t.Fatalf("usage polls after renewal = %d, want 2", got)
 	}
 }
