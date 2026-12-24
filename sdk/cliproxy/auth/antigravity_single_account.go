@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -429,6 +430,11 @@ func (m *Manager) chooseAntigravityAccount(auths []*Auth, g *antigravitySingleAc
 			}
 			return current.ID, nil
 		}
+		if long, _ := antigravitySharedPoolExhausted(current, now); !long && !usesAntigravitySharedPool(current, m.antigravitySingleAccountModel(current, model)) {
+			// Only this side model's own quota ran out: report its cooldown. Switching
+			// would move every other model off an account that can still serve them.
+			return current.ID, nil
+		}
 		next := m.pickNextAntigravityAccount(keeping, current, model, now)
 		if next == "" {
 			next = m.pickNextAntigravityAccount(auths, current, model, now)
@@ -535,17 +541,59 @@ func (m *Manager) hasLongQuotaCooldown(auth *Auth, model string, now time.Time) 
 }
 
 // antigravityAccountExhausted reports whether auth is in a long quota cooldown for
-// model or for any other model it has state for, and when the earliest such
-// cooldown ends. Running out of the shared Gemini pool (Neon, Carbon, ...) counts
-// as running out of everything, including flash-lite with its own quota.
+// model or is out of the shared pool, and when the earliest such cooldown ends.
 func (m *Manager) antigravityAccountExhausted(auth *Auth, model string, now time.Time) (bool, time.Time) {
 	exhausted, until := m.hasLongQuotaCooldown(auth, model, now)
+	if long, next := antigravitySharedPoolExhausted(auth, now); long && (!exhausted || next.Before(until)) {
+		exhausted, until = true, next
+	}
+	return exhausted, until
+}
+
+// antigravitySharedPoolExhausted reports whether auth is in a long quota cooldown for
+// any model on the shared Gemini pool (Neon, Carbon, ...), and when the earliest one
+// ends. Running out of that pool counts as running out of everything, side models with
+// their own quota included. A side model's cooldown says nothing about the shared pool,
+// so it blocks only that model.
+func antigravitySharedPoolExhausted(auth *Auth, now time.Time) (bool, time.Time) {
+	var exhausted bool
+	var until time.Time
 	for stateModel := range auth.ModelStates {
-		if long, next := hasLongQuotaCooldownFor(auth, stateModel, now); long && (!exhausted || next.Before(until)) {
+		long, next := hasLongQuotaCooldownFor(auth, stateModel, now)
+		if long && (!exhausted || next.Before(until)) && usesAntigravitySharedPool(auth, stateModel) {
 			exhausted, until = true, next
 		}
 	}
 	return exhausted, until
+}
+
+// usesAntigravitySharedPool reports whether model draws on the shared Gemini pool.
+// Claude and GPT models, flash-lite and image models have quotas of their own.
+func usesAntigravitySharedPool(auth *Auth, model string) bool {
+	model = strings.ToLower(canonicalModelKey(model))
+	model = model[strings.LastIndex(model, "/")+1:]
+	return strings.HasPrefix(model, "gemini-") &&
+		!strings.Contains(model, "flash-lite") &&
+		!isAntigravityImageModel(auth, model)
+}
+
+// isAntigravityImageModel reports whether the lowercase model generates images, by name
+// or by the account's saved catalog. An expired catalog still counts, because a cooldown
+// can outlive it.
+func isAntigravityImageModel(auth *Auth, model string) bool {
+	if strings.Contains(model, "nano-banana") || strings.Contains(model, "-image") {
+		return true
+	}
+	hints, _ := auth.Metadata["antigravity_capability_hints"].(map[string]any)
+	if hints["tieredModelIds"] == nil {
+		return false
+	}
+	doc := ojson.NewDocString("{}")
+	if errSet := doc.Set("tieredModelIds", hints["tieredModelIds"]); errSet != nil {
+		return false
+	}
+	tiered := parseAntigravityTieredModelConfigFromResult(doc.Get("@this"))
+	return tiered != nil && slices.Contains(tiered.ImageGeneration, model)
 }
 
 func hasLongQuotaCooldownFor(auth *Auth, checkModel string, now time.Time) (bool, time.Time) {
