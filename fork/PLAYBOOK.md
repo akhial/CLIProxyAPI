@@ -189,7 +189,7 @@ Backend:
 
 | File | Fork change |
 |---|---|
-| `sdk/cliproxy/auth/selector.go` | `WeightedRoundRobinSelector.resetBoost` field. `SessionAffinitySelector.Pick` calls `withoutFableExcluded` right after setting its metadata, unless `s.rebindNeverForModel(model)` (`rebind-on: never`, globally or, since v8.1.10, for that model through `rebind-on-models`). |
+| `sdk/cliproxy/auth/selector.go` | `WeightedRoundRobinSelector.resetBoost` field. `SessionAffinitySelector.Pick` calls `withoutResetExcluded` right after setting its metadata, unless `s.rebindNeverForModel(model)` (`rebind-on: never`, globally or, since v8.1.10, for that model through `rebind-on-models`). |
 | `sdk/cliproxy/auth/selector_weighted.go` | `reserveForRequest` (bare selector and session affinity, since v8.0.62) calls `s.reserveWeeklyResetScoped(ctx, model, …)` instead of `reserveScoped`: unbound picks are ranked with the route model, bound and pinned picks keep configured weights. `ReserveCandidates` (SDK entry for hosts that admit the pick themselves, since v8.1.24) goes through it too, with the route as the model. |
 | `sdk/cliproxy/auth/scheduler_weighted.go`, `scheduler.go` | `pickWeightedPoolLocked` takes the request `model` (both call sites in `scheduler.go` pass it) and runs `s.weeklyResetPoolLocked(model, …)` on unpinned pools; quota data comes from the newest auth snapshot. **Rule: wherever upstream reserves weighted-round-robin credit, the ranking must be applied.** The helpers live in `weekly_reset_boost.go`. |
 | `sdk/cliproxy/service_config.go` | `weekly-reset-weighted-round-robin` / `weekly-reset-wrr` in the strategy switch, built with `NewWeeklyResetWeightedRoundRobinSelector()`, or `NewFableResetWeightedRoundRobinSelector()` with `routing.fable-reset-target: true` (`routingRuntimeState.fableResetTarget`). Both weighted strategies go through `ReuseWeightedRoundRobinSelector`, which keeps upstream's reuse of the existing selector on reloads only when it ranks the same way (so switching back to `weighted-round-robin` drops the ranking). |
@@ -379,9 +379,10 @@ Older images stay local until pruned, so rolling back the image is instant.
     restarts.
 - Quota history lives in `config/quota-history/` (root-owned, 35-day retention).
   `reset-grants.json` there holds each Claude account's banked resets (the
-  `cedar_ember` block of `/api/oauth/usage`). The collector reads an account once,
-  and again on the next tick after a reset claim (`POST …/reset_rate_limits`) passes
-  through the management `api-call` endpoint; a failed read retries after 30 min.
+  `cedar_ember` block of `/api/oauth/usage`). The collector reads an account
+  hourly (new grants appear at any time and can expire within days), and on the next
+  tick after a reset claim (`POST …/reset_rate_limits`) passes through the management
+  `api-call` endpoint; a failed read retries after 30 min.
   `GET /v8/management/quota/history` returns it per account as `reset_grants`
   (`stale` between a claim and the re-read). Delete the file to force a re-read.
   Env knobs: `QUOTA_HISTORY_DISABLE`, `QUOTA_HISTORY_DIR`,
@@ -426,6 +427,13 @@ Older images stay local until pruned, so rolling back the image is instant.
     next tick. `GET /v8/management/quota/history` lists each account's plan changes as
     `plans` (`[t, plan]`), and the UI forecast weighs earlier samples by the earlier
     plan, so an upgrade shows as a jump.
+  - An unused general reset (a grant that clears `seven_day`) expiring before the
+    account's week ends sets its deadline to that expiry (`general_reset.go`,
+    `SetGeneralResetHint`), minus up to 1 h by weekly use, so of resets expiring
+    together the account closest to its limit goes first. No 5-hour adjustment
+    applies. Always on with this strategy; it outranks the Fable target and session
+    affinity (same `never` exception). A used-up account falls back to its weekly
+    reset until its reset is claimed; claiming stays manual (UI ⚡).
   - `routing.fable-reset-target: true` (off by default; `fable_reset_target.go`)
     adds a Fable target: among the candidates with a usable Fable reset
     (`reset-grants.json`, `SetFableResetHint`) and Fable left (`seven_day_fable`

@@ -50,9 +50,10 @@ const (
 // enough to use its windows in time. Credentials within WeeklyResetTieBand of the
 // earliest deadline count as tied, and then the session-limited ones go first. A
 // credential whose weekly reset is unknown ranks after every credential whose reset is
-// known. Exact ties share by configured weight; credentials with a non-positive weight
-// stay excluded. Only available candidates are ranked, so when the chosen credential
-// cools down the next one takes over.
+// known. An unused general reset that expires before the week ends moves the deadline to
+// its expiry; see generalResetDeadline. Exact ties share by configured weight;
+// credentials with a non-positive weight stay excluded. Only available candidates are
+// ranked, so when the chosen credential cools down the next one takes over.
 func NewWeeklyResetWeightedRoundRobinSelector() *WeightedRoundRobinSelector {
 	return &WeightedRoundRobinSelector{resetBoost: &weeklyResetBoost{}}
 }
@@ -102,6 +103,8 @@ type weeklyResetBoost struct {
 	stats        *quotaHintRegistry[RoutingStats]
 	fableUsage   *quotaHintRegistry[FableUsage]
 	fableResets  *quotaHintRegistry[bool]
+	// generalResets holds the expiry of each credential's unused general reset.
+	generalResets *quotaHintRegistry[time.Time]
 	// fableResetTarget concentrates Fable on one credential with a Fable reset.
 	fableResetTarget bool
 }
@@ -166,6 +169,8 @@ type routingRank struct {
 	deadline time.Time
 	// limited reports a 5-hour session limit; unknown counts as limited.
 	limited bool
+	// resetExpiring reports that deadline comes from an unused general reset.
+	resetExpiring bool
 }
 
 // SubscriptionEndsAt returns the cancelled subscription end instant recorded in
@@ -224,7 +229,8 @@ func (b *weeklyResetBoost) rank(auth *Auth, now time.Time) routingRank {
 	rank := routingRank{limited: !sessionKnown || session.Limited}
 	weekly, ok := b.weeklyQuota(auth)
 	endsAt, hasEnd := SubscriptionEndsAt(auth)
-	if !ok && !hasEnd {
+	expiresAt, hasReset := b.generalResetExpiry(auth, now)
+	if !ok && !hasEnd && !hasReset {
 		return rank
 	}
 	var resetAt time.Time
@@ -242,6 +248,11 @@ func (b *weeklyResetBoost) rank(auth *Auth, now time.Time) routingRank {
 	}
 	if hasEnd && (resetAt.IsZero() || endsAt.Before(resetAt)) {
 		resetAt = endsAt
+	}
+	if hasReset && used < 100 && (resetAt.IsZero() || expiresAt.Before(resetAt)) {
+		rank.deadline = generalResetDeadline(expiresAt, used)
+		rank.resetExpiring = true
+		return rank
 	}
 	if rank.limited {
 		rank.deadline = resetAt.Add(-b.capDelay(auth, session, sessionKnown, used, now))
@@ -300,15 +311,34 @@ func hoursToSpend(left, drain, share, room, end float64) float64 {
 // keeping their smooth weighted credits as for any transient exclusion. Nothing changes
 // when no candidate's weekly reset is known, or for a selector without the strategy.
 // With the Fable target on, model first narrows the candidates; see
-// NewFableResetWeightedRoundRobinSelector.
+// NewFableResetWeightedRoundRobinSelector. An expiring general reset outranks that
+// target, as it refills the whole week rather than Fable's half of it.
 func (b *weeklyResetBoost) rankAuthWeights(weights map[string]int64, auths []*Auth, model string) {
 	if b == nil || len(weights) == 0 {
 		return
 	}
 	now := b.clock()
-	if b.fableResetTarget && b.applyFableTarget(weights, auths, model, now) {
+	chosen, resetExpiring := b.earliestDeadline(weights, auths, model, now)
+	if b.fableResetTarget && !resetExpiring {
+		if b.applyFableTarget(weights, auths, model, now) {
+			return
+		}
+		chosen, _ = b.earliestDeadline(weights, auths, model, now)
+	}
+	if len(chosen) == 0 {
 		return
 	}
+	for authID := range weights {
+		if _, ok := chosen[authID]; !ok {
+			delete(weights, authID)
+		}
+	}
+}
+
+// earliestDeadline returns the candidates with the earliest effective deadline, empty
+// when no candidate's deadline is known, and whether an unused general reset set it. In
+// that case there is exactly one, so traffic is not split between equal resets.
+func (b *weeklyResetBoost) earliestDeadline(weights map[string]int64, auths []*Auth, model string, now time.Time) (map[string]struct{}, bool) {
 	type ranked struct {
 		id string
 		routingRank
@@ -321,12 +351,17 @@ func (b *weeklyResetBoost) rankAuthWeights(weights map[string]int64, auths []*Au
 		if weight, ok := weights[auth.ID]; !ok || weight <= 0 {
 			continue
 		}
-		if rank := b.rank(auth, now); !rank.deadline.IsZero() {
+		rank := b.rank(auth, now)
+		if rank.resetExpiring && isFableModel(model) && b.fableUsed(auth, now) >= 100 {
+			// It can't serve Fable, so only other models can use up the rest of its week.
+			continue
+		}
+		if !rank.deadline.IsZero() {
 			known = append(known, ranked{id: auth.ID, routingRank: rank})
 		}
 	}
 	if len(known) == 0 {
-		return
+		return nil, false
 	}
 	earliest := known[0].deadline
 	for _, candidate := range known[1:] {
@@ -343,6 +378,7 @@ func (b *weeklyResetBoost) rankAuthWeights(weights map[string]int64, auths []*Au
 		}
 	}
 	var first time.Time
+	resetID := ""
 	chosen := make(map[string]struct{}, len(band))
 	for _, candidate := range band {
 		if limitedInBand && !candidate.limited {
@@ -352,15 +388,20 @@ func (b *weeklyResetBoost) rankAuthWeights(weights map[string]int64, auths []*Au
 		case len(chosen) == 0 || candidate.deadline.Before(first):
 			first = candidate.deadline
 			chosen = map[string]struct{}{candidate.id: {}}
+			resetID = ""
 		case candidate.deadline.Equal(first):
 			chosen[candidate.id] = struct{}{}
+		default:
+			continue
+		}
+		if candidate.resetExpiring && (resetID == "" || candidate.id < resetID) {
+			resetID = candidate.id
 		}
 	}
-	for authID := range weights {
-		if _, ok := chosen[authID]; !ok {
-			delete(weights, authID)
-		}
+	if resetID != "" {
+		return map[string]struct{}{resetID: {}}, true
 	}
+	return chosen, false
 }
 
 // weeklyQuota returns the most recently observed weekly window of auth, from its
