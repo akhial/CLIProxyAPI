@@ -3772,7 +3772,7 @@ func (m *Manager) inspectPoolAvailabilityForModelAt(
 
 	var snap poolAvailabilitySnapshot
 	for _, candidate := range m.auths {
-		if isAuthDisabled(candidate) {
+		if isAuthDisabled(candidate) || subscriptionEnded(candidate, now) {
 			continue
 		}
 		if excludeZeroWeight && authWeight(candidate) <= 0 {
@@ -4010,7 +4010,7 @@ func (m *Manager) warnLogAuthUnavailable(ctx context.Context, providers []string
 	coolingSummaries := make([]string, 0)
 	totalCandidates := 0
 	for _, candidate := range m.auths {
-		if isAuthDisabled(candidate) {
+		if isAuthDisabled(candidate) || subscriptionEnded(candidate, now) {
 			continue
 		}
 		providerKey := canonicalSchedulingProvider(executorKeyFromAuth(candidate))

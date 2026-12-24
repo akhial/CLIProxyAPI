@@ -1057,7 +1057,7 @@ func isCredentialBlocked(auth *Auth, supportedModelCount int, now time.Time) boo
 	if auth.Disabled || auth.Status == StatusDisabled {
 		return true
 	}
-	if hasUnauthorizedAuthFailure(auth) {
+	if hasUnauthorizedAuthFailure(auth) || subscriptionEnded(auth, now) {
 		return true
 	}
 	if !antigravityAllowsExpiredOnDemandRefresh(auth, now) {

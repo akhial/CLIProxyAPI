@@ -1599,7 +1599,7 @@ type SessionCredentialAvailability struct {
 
 // SessionBindingForRequest separates temporary unavailability from a reason to reassign a binding.
 func SessionBindingForRequest(ctx context.Context, auth *Auth, model string, now time.Time, host SessionCredentialAvailability, clientHeaders ...http.Header) SessionBindingDecision {
-	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || (!host.ExpiresAt.IsZero() && !host.ExpiresAt.After(now)) {
+	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || subscriptionEnded(auth, now) || (!host.ExpiresAt.IsZero() && !host.ExpiresAt.After(now)) {
 		return SessionAllowRebind
 	}
 	if host.RefreshBlocked && shouldRebindSessionAffinityOnError(auth.LastError) {
