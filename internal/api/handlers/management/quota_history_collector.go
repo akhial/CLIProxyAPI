@@ -592,12 +592,13 @@ func (c *quotaHistoryCollector) collect(ctx context.Context, auth *coreauth.Auth
 		c.refreshClaudePlan(ctx, auth, state)
 	}
 	if provider == "claude" && c.pollInterval > 0 && c.resets != nil &&
-		!now.Before(state.resetGrantsRetryAt) && c.resets.NeedsRead(auth.ID) {
+		!now.Before(state.resetGrantsRetryAt) && c.resets.NeedsRead(auth.ID, now) {
 		c.readResetGrants(ctx, auth, state, now)
 	}
 	if provider == "claude" && c.resets != nil {
 		if record, ok, stale := c.resets.Get(auth.ID); ok && !stale {
 			coreauth.SetFableResetHint(auth.ID, hasUsableFableReset(record, now), now)
+			coreauth.SetGeneralResetHint(auth.ID, generalResetExpiry(record, now), now)
 		}
 	}
 
@@ -804,9 +805,8 @@ func (c *quotaHistoryCollector) refreshClaudePlan(ctx context.Context, auth *cor
 	}
 }
 
-// readResetGrants reads and saves the banked resets of a Claude credential. They only
-// change when a reset is spent, so callers read a credential once and again after a
-// claim; a failed read is retried after quotaHistoryResetGrantsRetry.
+// readResetGrants reads and saves the banked resets of a Claude credential. Callers
+// decide when through NeedsRead; a failed read is retried after quotaHistoryResetGrantsRetry.
 func (c *quotaHistoryCollector) readResetGrants(ctx context.Context, auth *coreauth.Auth, state *quotaHistoryAuthState, now time.Time) {
 	claims := c.resets.Claims(auth.ID)
 	errRead := func() error {
@@ -852,9 +852,11 @@ func (c *quotaHistoryCollector) readResetGrants(ctx context.Context, auth *corea
 func (h *Handler) InvalidateClaudeResetGrants(authID string) {
 	if collector := quotaHistoryCollectorFor(h); collector != nil && collector.resets != nil && authID != "" {
 		collector.resets.Invalidate(authID)
-		// Until the grants are read again, the Fable target must not wait on a reset
-		// that was probably just spent.
-		coreauth.SetFableResetHint(authID, false, collector.nowFunc())
+		// Until the grants are read again, routing must not wait on a reset that was
+		// probably just spent.
+		now := collector.nowFunc()
+		coreauth.SetFableResetHint(authID, false, now)
+		coreauth.SetGeneralResetHint(authID, time.Time{}, now)
 	}
 }
 

@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 const testClaudeResetGrantsBody = `{"five_hour":null,"cedar_ember":{"eligible":true,"at_limit":false,` +
@@ -67,7 +69,7 @@ func TestParseClaudeResetGrantsRejectsMalformedBlocks(t *testing.T) {
 	}
 }
 
-func TestQuotaHistoryCollector_ReadsResetGrantsOnceAndAfterAClaim(t *testing.T) {
+func TestQuotaHistoryCollector_ReadsResetGrantsHourlyAndAfterAClaim(t *testing.T) {
 	auth := testQuotaHistoryClaudeAuth()
 	collector, clock, doer := newTestQuotaHistoryCollector(t, 10*time.Minute, auth)
 	ctx := context.Background()
@@ -86,15 +88,18 @@ func TestQuotaHistoryCollector_ReadsResetGrantsOnceAndAfterAClaim(t *testing.T) 
 		t.Fatalf("saved record = %+v ok=%v stale=%v", record, ok, stale)
 	}
 
-	for range 3 {
-		clock.Advance(24 * time.Hour)
-		collector.tick(ctx)
-	}
+	clock.Advance(quotaHistoryResetGrantsRefresh - time.Minute)
+	collector.tick(ctx)
 	if reads() != 1 {
-		t.Fatalf("reads after three days = %d, want 1", reads())
+		t.Fatalf("reads before the refresh interval = %d, want 1", reads())
+	}
+	clock.Advance(time.Minute)
+	collector.tick(ctx)
+	if reads() != 2 {
+		t.Fatalf("reads after the refresh interval = %d, want 2", reads())
 	}
 
-	// A restarted collector finds the saved record and does not read again.
+	// A restarted collector finds the fresh saved record and does not read again.
 	restarted, _, restartedDoer := newTestQuotaHistoryCollector(t, 10*time.Minute, auth)
 	restarted.resets = newQuotaHistoryResetStore(collector.store.dir)
 	restarted.nowFunc = clock.Now
@@ -111,13 +116,13 @@ func TestQuotaHistoryCollector_ReadsResetGrantsOnceAndAfterAClaim(t *testing.T) 
 		t.Fatal("record not stale after invalidation")
 	}
 	// A restart before that read still reads it again.
-	if !newQuotaHistoryResetStore(collector.store.dir).NeedsRead(auth.ID) {
+	if !newQuotaHistoryResetStore(collector.store.dir).NeedsRead(auth.ID, collector.nowFunc()) {
 		t.Fatal("restarted store does not read again after a claim")
 	}
 	clock.Advance(time.Minute)
 	collector.tick(ctx)
 	record, _, stale = collector.resets.Get(auth.ID)
-	if reads() != 2 || stale || len(record.Grants) != 1 || record.Grants[0].ResetsLeft != 1 {
+	if reads() != 3 || stale || len(record.Grants) != 1 || record.Grants[0].ResetsLeft != 1 {
 		t.Fatalf("after claim: reads=%d record=%+v stale=%v", reads(), record, stale)
 	}
 	saved, errRead := os.ReadFile(filepath.Join(collector.store.dir, quotaHistoryResetGrantsFileName))
@@ -274,13 +279,87 @@ func TestQuotaHistoryResetStore_ClaimDuringReadStaysStale(t *testing.T) {
 	if errPut := store.Put("a", claudeResetGrants{CheckedAt: 2}, claims); errPut != nil {
 		t.Fatal(errPut)
 	}
-	if !store.NeedsRead("a") {
+	if !store.NeedsRead("a", time.UnixMilli(2)) {
 		t.Fatal("record read before the claim counts as fresh")
 	}
 	if errPut := store.Put("a", claudeResetGrants{CheckedAt: 3}, store.Claims("a")); errPut != nil {
 		t.Fatal(errPut)
 	}
-	if store.NeedsRead("a") {
+	if store.NeedsRead("a", time.UnixMilli(2)) {
 		t.Fatal("record read after the claim still needs a read")
+	}
+}
+
+func TestGeneralResetExpiry(t *testing.T) {
+	now := time.UnixMilli(1_800_000_000_000)
+	soon, late := now.Add(24*time.Hour).UnixMilli(), now.Add(20*24*time.Hour).UnixMilli()
+	general := func(change func(*claudeResetGrant)) claudeResetGrant {
+		grant := claudeResetGrant{ID: "g", ResetsTotal: 1, ResetsLeft: 1, EndsAt: soon, Clears: []string{"seven_day"}}
+		if change != nil {
+			change(&grant)
+		}
+		return grant
+	}
+	cases := []struct {
+		name  string
+		grant claudeResetGrant
+		want  int64
+	}{
+		{"general", general(nil), soon},
+		{"fable", general(func(g *claudeResetGrant) { g.GivesBackWeekly = true }), late},
+		{"5-hour only", general(func(g *claudeResetGrant) { g.Clears = []string{"five_hour"} }), late},
+		{"spent", general(func(g *claudeResetGrant) { g.ResetsLeft = 0 }), late},
+		{"paused", general(func(g *claudeResetGrant) { g.Paused = true }), late},
+		{"expired", general(func(g *claudeResetGrant) { g.EndsAt = now.UnixMilli() }), late},
+		{"not started", general(func(g *claudeResetGrant) { g.StartsAt = now.UnixMilli() + 1 }), late},
+		{"no expiry", general(func(g *claudeResetGrant) { g.EndsAt = 0 }), late},
+	}
+	later := general(func(g *claudeResetGrant) { g.EndsAt = late })
+	for _, tc := range cases {
+		record := claudeResetGrants{Eligible: true, Grants: []claudeResetGrant{later, tc.grant}}
+		if got := generalResetExpiry(record, now); got.UnixMilli() != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got.UnixMilli(), tc.want)
+		}
+	}
+	if got := generalResetExpiry(claudeResetGrants{Grants: []claudeResetGrant{general(nil)}}, now); !got.IsZero() {
+		t.Errorf("ineligible: got %v, want none", got)
+	}
+}
+
+// A reset granted after an account's first read reaches routing within the refresh
+// interval, and a claim takes it back out at once.
+func TestQuotaHistoryCollector_PicksUpNewGeneralReset(t *testing.T) {
+	auth := testQuotaHistoryClaudeAuth()
+	auth.ID = "claude-general-reset.json"
+	collector, clock, doer := newTestQuotaHistoryCollector(t, 10*time.Minute, auth)
+	ctx := context.Background()
+	doer.set(quotaHistoryClaudeResetGrantsURL, fakeQuotaHistoryResponse{status: http.StatusOK,
+		body: `{"cedar_ember":{"eligible":false,"ineligible_reason":"no_grant","grants":[]}}`})
+	collector.tick(ctx)
+	before, _ := coreauth.WeeklyResetRouting(auth, clock.Now())
+
+	expiresAt := clock.Now().Add(20 * time.Hour)
+	doer.set(quotaHistoryClaudeResetGrantsURL, fakeQuotaHistoryResponse{status: http.StatusOK,
+		body: `{"cedar_ember":{"eligible":true,"grants":[{"id":"full","resets_total":1,"resets_left":1,"ends_at":"` +
+			expiresAt.Format(time.RFC3339) + `","clears":["seven_day"]}]}}`})
+	clock.Advance(quotaHistoryResetGrantsRefresh)
+	collector.tick(ctx)
+	after, _ := coreauth.WeeklyResetRouting(auth, clock.Now())
+	if after.After(expiresAt) || after.Before(expiresAt.Add(-coreauth.WeeklyResetTieBand)) {
+		t.Fatalf("deadline = %v (before the grant: %v), want within an hour before %v", after, before, expiresAt)
+	}
+
+	handler := &Handler{}
+	quotaHistoryCollectors.Lock()
+	quotaHistoryCollectors.byHandler[handler] = collector
+	quotaHistoryCollectors.Unlock()
+	defer func() {
+		quotaHistoryCollectors.Lock()
+		delete(quotaHistoryCollectors.byHandler, handler)
+		quotaHistoryCollectors.Unlock()
+	}()
+	handler.InvalidateClaudeResetGrants(auth.ID)
+	if claimed, _ := coreauth.WeeklyResetRouting(auth, clock.Now()); !claimed.After(expiresAt) {
+		t.Fatalf("deadline after the claim = %v, want the weekly reset again", claimed)
 	}
 }

@@ -222,8 +222,8 @@ func TestQuotaHistoryCollector_PollSchedule(t *testing.T) {
 	if got := len(doer.requestsTo(quotaHistoryClaudeProfileURL)); got != 2 {
 		t.Fatalf("claude profile requests after a day = %d, want 2", got)
 	}
-	if got := len(doer.requestsTo(quotaHistoryClaudeResetGrantsURL)); got != 1 {
-		t.Fatalf("reset grant reads after a day = %d, want 1 (read once)", got)
+	if got := len(doer.requestsTo(quotaHistoryClaudeResetGrantsURL)); got != 2 {
+		t.Fatalf("reset grant reads after a day = %d, want 2 (first tick and refresh)", got)
 	}
 }
 
