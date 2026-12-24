@@ -332,7 +332,11 @@ Older images stay local until pruned, so rolling back the image is instant.
     already been idle for 10 minutes while another eligible account has a strictly
     higher weekly-reset priority (better tier, or effective deadline earlier by more
     than `WeeklyResetTieBand`). A cooldown whose last error is
-    `MODEL_CAPACITY_EXHAUSTED` never counts as quota. A switch is decided and made
+    `MODEL_CAPACITY_EXHAUSTED` never counts as quota. A long quota cooldown on a
+    model of the shared Gemini pool (`gemini-*`) blocks the whole account. Claude/GPT,
+    flash-lite and image models (by name or catalog `tieredModelIds.imageGeneration`)
+    have their own quotas: their cooldowns block only that model and never cause a
+    switch. A switch is decided and made
     under the guard lock; every pick is checked against the active account under the
     same lock and renews its last use, and a pick made stale by a concurrent switch or
     halt is rejected (429 `antigravity_account_switch_wait`, or the halt's 503). A
