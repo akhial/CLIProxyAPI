@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -951,4 +952,88 @@ func TestAntigravitySingleAccount_SwitchWaitErrorExplainsPolicy(t *testing.T) {
 	if strings.Contains(msg, "another Antigravity account was used") {
 		t.Fatalf("error = %q, should not contain confusing wording", msg)
 	}
+}
+
+// failSingleAccountModel sends one request for model that fails upstream with a long quota 429.
+func failSingleAccountModel(t *testing.T, manager *Manager, exec *singleAccountExecutor, model string) string {
+	t.Helper()
+	exec.setFail(func(string) error { return quotaErr(4 * time.Hour) })
+	if err := executeSingleAccountModel(manager, model); err == nil {
+		t.Fatalf("%s request succeeded, want the quota error", model)
+	}
+	exec.setFail(nil)
+	calls := exec.takeCalls()
+	if len(calls) != 1 {
+		t.Fatalf("calls = %v, want one", calls)
+	}
+	return calls[0]
+}
+
+func TestAntigravitySingleAccount_ImageQuotaBlocksOnlyImages(t *testing.T) {
+	const catalogImageModel = "paper-volcano-single-account"
+	for _, imageModel := range []string{"gemini-nano-banana-3", "gemini-3.1-flash-image", catalogImageModel} {
+		for _, accounts := range [][]string{{"sa-img-a"}, {"sa-img-a", "sa-img-b"}} {
+			t.Run(fmt.Sprintf("%s/%d", imageModel, len(accounts)), func(t *testing.T) {
+				manager, exec := newSingleAccountManager(t)
+				for _, id := range accounts {
+					auth := registerAntigravityAuth(t, manager, id, singleAccountModel, imageModel)
+					if imageModel == catalogImageModel {
+						auth.Metadata["antigravity_capability_hints"] = map[string]any{
+							"tieredModelIds": map[string]any{"imageGeneration": []any{catalogImageModel}},
+						}
+						if _, err := manager.Update(context.Background(), auth); err != nil {
+							t.Fatalf("Update(%s): %v", id, err)
+						}
+					}
+				}
+				active := failSingleAccountModel(t, manager, exec, imageModel)
+
+				err := executeSingleAccountModel(manager, imageModel)
+				if err == nil || !strings.Contains(err.Error(), "model_cooldown") {
+					t.Fatalf("image request error = %v, want its own cooldown", err)
+				}
+				assertCalls(t, exec)
+				if err := executeSingleAccount(manager); err != nil {
+					t.Fatalf("text request while only the image quota is out: %v", err)
+				}
+				assertCalls(t, exec, active)
+			})
+		}
+	}
+}
+
+func TestAntigravitySingleAccount_ImageQuotaDoesNotDisqualifyReplacement(t *testing.T) {
+	const imageModel = "gemini-nano-banana-3"
+	manager, exec := newSingleAccountManager(t)
+	registerAntigravityAuth(t, manager, "sa-imgrep-a", singleAccountModel, imageModel)
+	registerAntigravityAuth(t, manager, "sa-imgrep-b", singleAccountModel, imageModel)
+	first := putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
+	exec.setFail(nil)
+	other := otherID(first, "sa-imgrep-a", "sa-imgrep-b")
+	reset := 4 * time.Hour
+	manager.MarkResult(context.Background(), Result{
+		AuthID:     other,
+		Provider:   "antigravity",
+		Model:      imageModel,
+		Error:      &Error{Code: "RESOURCE_EXHAUSTED", HTTPStatus: http.StatusTooManyRequests},
+		RetryAfter: &reset,
+	})
+
+	idleSingleAccount(manager, 11*time.Minute)
+	if err := executeSingleAccount(manager); err != nil {
+		t.Fatalf("text request after the idle gap: %v", err)
+	}
+	assertCalls(t, exec, other)
+}
+
+func TestAntigravitySingleAccount_SharedPoolExhaustionStillBlocksImages(t *testing.T) {
+	const imageModel = "gemini-nano-banana-3"
+	manager, exec := newSingleAccountManager(t)
+	registerAntigravityAuth(t, manager, "sa-imgpool", singleAccountModel, imageModel)
+	putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
+	exec.setFail(nil)
+	if err := executeSingleAccountModel(manager, imageModel); err == nil {
+		t.Fatal("image request on an account out of the shared pool succeeded, want a cooldown")
+	}
+	assertCalls(t, exec)
 }

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -438,6 +439,11 @@ func (m *Manager) chooseAntigravityAccount(auths []*Auth, g *antigravitySingleAc
 			return m.refuseExhaustedAntigravityAccount(current, model, until, now)
 		}
 		if recent {
+			if long, _ := antigravitySharedPoolExhausted(current, now); !long && isAntigravityImageModel(current, m.antigravitySingleAccountModel(current, model)) {
+				// Only the image quota ran out: report its cooldown, since the account
+				// keeps serving other models and need not go quiet.
+				return current.ID, nil
+			}
 			// Drain: send no more traffic of any model to the exhausted account, so
 			// side models with their own quota (flash-lite titles) cannot keep
 			// renewing the idle gap and pin Antigravity to it.
@@ -535,17 +541,50 @@ func (m *Manager) hasLongQuotaCooldown(auth *Auth, model string, now time.Time) 
 }
 
 // antigravityAccountExhausted reports whether auth is in a long quota cooldown for
-// model or for any other model it has state for, and when the earliest such
-// cooldown ends. Running out of the shared Gemini pool (Neon, Carbon, ...) counts
-// as running out of everything, including flash-lite with its own quota.
+// model or is out of the shared pool, and when the earliest such cooldown ends.
 func (m *Manager) antigravityAccountExhausted(auth *Auth, model string, now time.Time) (bool, time.Time) {
 	exhausted, until := m.hasLongQuotaCooldown(auth, model, now)
+	if long, next := antigravitySharedPoolExhausted(auth, now); long && (!exhausted || next.Before(until)) {
+		exhausted, until = true, next
+	}
+	return exhausted, until
+}
+
+// antigravitySharedPoolExhausted reports whether any model auth has state for is in a
+// long quota cooldown, and when the earliest one ends. Running out of the shared Gemini
+// pool (Neon, Carbon, ...) counts as running out of everything, including flash-lite
+// with its own quota. Image models are the exception: their separate quota can run out
+// while the shared pool is nearly full, so their cooldowns block only themselves.
+func antigravitySharedPoolExhausted(auth *Auth, now time.Time) (bool, time.Time) {
+	var exhausted bool
+	var until time.Time
 	for stateModel := range auth.ModelStates {
-		if long, next := hasLongQuotaCooldownFor(auth, stateModel, now); long && (!exhausted || next.Before(until)) {
+		long, next := hasLongQuotaCooldownFor(auth, stateModel, now)
+		if long && (!exhausted || next.Before(until)) && !isAntigravityImageModel(auth, stateModel) {
 			exhausted, until = true, next
 		}
 	}
 	return exhausted, until
+}
+
+// isAntigravityImageModel reports whether the account catalog lists model for image
+// generation. The name decides for accounts without a saved catalog. An expired catalog
+// still counts, because a cooldown can outlive it.
+func isAntigravityImageModel(auth *Auth, model string) bool {
+	model = strings.ToLower(canonicalModelKey(model))
+	if strings.Contains(model, "nano-banana") || strings.Contains(model, "-image") {
+		return true
+	}
+	hints, _ := auth.Metadata["antigravity_capability_hints"].(map[string]any)
+	if hints["tieredModelIds"] == nil {
+		return false
+	}
+	doc := ojson.NewDocString("{}")
+	if errSet := doc.Set("tieredModelIds", hints["tieredModelIds"]); errSet != nil {
+		return false
+	}
+	tiered := parseAntigravityTieredModelConfigFromResult(doc.Get("@this"))
+	return tiered != nil && slices.Contains(tiered.ImageGeneration, model)
 }
 
 func hasLongQuotaCooldownFor(auth *Auth, checkModel string, now time.Time) (bool, time.Time) {

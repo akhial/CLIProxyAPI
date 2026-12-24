@@ -332,7 +332,10 @@ Older images stay local until pruned, so rolling back the image is instant.
     already been idle for 10 minutes while another eligible account has a strictly
     higher weekly-reset priority (better tier, or effective deadline earlier by more
     than `WeeklyResetTieBand`). A cooldown whose last error is
-    `MODEL_CAPACITY_EXHAUSTED` never counts as quota. A switch is decided and made
+    `MODEL_CAPACITY_EXHAUSTED` never counts as quota. A long quota cooldown on any
+    model blocks the whole account, except on an image model (catalog
+    `tieredModelIds.imageGeneration`, or by name): those have their own quota, so it
+    blocks only that model. A switch is decided and made
     under the guard lock; every pick is checked against the active account under the
     same lock and renews its last use, and a pick made stale by a concurrent switch or
     halt is rejected (429 `antigravity_account_switch_wait`, or the halt's 503). A
