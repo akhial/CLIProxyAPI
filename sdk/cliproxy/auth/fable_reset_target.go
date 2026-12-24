@@ -152,18 +152,20 @@ func (b *weeklyResetBoost) fableExcluded(target *Auth, weights map[string]int64,
 // narrowed, so the fallback selector does not narrow them a second time.
 type fableTargetAppliedKey struct{}
 
-// withoutFableExcluded drops the credentials the Fable target keeps this request off,
-// so a session bound to one of them is rebound instead of reused. The returned context
-// tells the fallback selector the target has been applied; recomputing it over the
-// narrowed candidates could pick a second target and exclude that one too.
-func withoutFableExcluded(ctx context.Context, fallback Selector, provider, model string, auths []*Auth) (context.Context, []*Auth) {
+// withoutResetExcluded drops the credentials an expiring general reset or the Fable
+// target keeps this request off, so a session bound to one of them is rebound instead of
+// reused. The returned context tells the fallback selector the target has been applied;
+// recomputing it over the narrowed candidates could pick a second target and exclude
+// that one too.
+func withoutResetExcluded(ctx context.Context, fallback Selector, provider, model string, auths []*Auth) (context.Context, []*Auth) {
 	boost := selectorResetBoost(fallback)
-	if boost == nil || !boost.fableResetTarget {
+	if boost == nil {
 		return ctx, auths
 	}
 	// The target comes from the highest priority tier, as the fallback picks it. A Fable
-	// request keeps off every other tier too, so a session bound to a lower tier while
-	// the target was unavailable moves back to it.
+	// request, or any request while a general reset is expiring, keeps off every other
+	// tier too, so a session bound to a lower tier while the target was unavailable moves
+	// back to it.
 	available, errAvailable := getSelectorAvailableAuthsAcrossPriorities(ctx, positiveWeightAuths(auths), provider, model, time.Now())
 	if errAvailable != nil || len(available) == 0 {
 		return ctx, auths
@@ -171,15 +173,24 @@ func withoutFableExcluded(ctx context.Context, fallback Selector, provider, mode
 	ctx = context.WithValue(ctx, fableTargetAppliedKey{}, true)
 	now := boost.clock()
 	highest := highestPriorityAuths(available)
-	target := boost.fableTarget(authWeightVector(highest), highest, now)
-	if target == nil {
-		return ctx, auths
+	excluded := make(map[string]struct{})
+	if chosen, resetExpiring := boost.earliestDeadline(authWeightVector(highest), highest, model, now); resetExpiring {
+		for _, auth := range available {
+			if _, ok := chosen[auth.ID]; !ok {
+				excluded[auth.ID] = struct{}{}
+			}
+		}
+	} else if boost.fableResetTarget {
+		target := boost.fableTarget(authWeightVector(highest), highest, now)
+		if target == nil {
+			return ctx, auths
+		}
+		scope := highest
+		if isFableModel(model) {
+			scope = available
+		}
+		excluded = boost.fableExcluded(target, authWeightVector(scope), model, now)
 	}
-	scope := highest
-	if isFableModel(model) {
-		scope = available
-	}
-	excluded := boost.fableExcluded(target, authWeightVector(scope), model, now)
 	if len(excluded) == 0 {
 		return ctx, auths
 	}

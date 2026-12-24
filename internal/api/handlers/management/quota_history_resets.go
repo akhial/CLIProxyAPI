@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,9 @@ const (
 	quotaHistoryResetGrantsFileName  = "reset-grants.json"
 	// quotaHistoryResetGrantsRetry spaces reads of a credential whose last read failed.
 	quotaHistoryResetGrantsRetry = 30 * time.Minute
+	// quotaHistoryResetGrantsRefresh is how old a saved record may get. New grants are
+	// issued at any time and can expire within days.
+	quotaHistoryResetGrantsRefresh = time.Hour
 )
 
 var (
@@ -49,8 +53,8 @@ type claudeResetGrant struct {
 	GivesBackWeekly bool `json:"gives_back_weekly"`
 }
 
-// claudeResetGrants is the saved banked-reset state of one Claude account. It only
-// changes when a reset is spent, so it is read once and again after each claim.
+// claudeResetGrants is the saved banked-reset state of one Claude account. It is read
+// every quotaHistoryResetGrantsRefresh and after each claim.
 type claudeResetGrants struct {
 	CheckedAt        int64              `json:"checked_at"`
 	Eligible         bool               `json:"eligible"`
@@ -226,16 +230,38 @@ func hasUsableFableReset(record claudeResetGrants, now time.Time) bool {
 	if !record.Eligible {
 		return false
 	}
-	nowMs := now.UnixMilli()
 	for _, grant := range record.Grants {
-		if !grant.GivesBackWeekly || grant.ResetsLeft <= 0 || grant.Paused {
-			continue
-		}
-		if (grant.StartsAt == 0 || grant.StartsAt <= nowMs) && (grant.EndsAt == 0 || grant.EndsAt > nowMs) {
+		if grant.GivesBackWeekly && grant.usable(now) {
 			return true
 		}
 	}
 	return false
+}
+
+// generalResetExpiry returns when the first of record's general resets, those that clear
+// the weekly limit and can be claimed at now, expires. It is zero when none does.
+func generalResetExpiry(record claudeResetGrants, now time.Time) time.Time {
+	var first int64
+	if record.Eligible {
+		for _, grant := range record.Grants {
+			if grant.GivesBackWeekly || grant.EndsAt == 0 || !grant.usable(now) || !slices.Contains(grant.Clears, "seven_day") {
+				continue
+			}
+			if first == 0 || grant.EndsAt < first {
+				first = grant.EndsAt
+			}
+		}
+	}
+	if first == 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(first)
+}
+
+// usable reports whether the grant has a reset that can be claimed at now.
+func (g claudeResetGrant) usable(now time.Time) bool {
+	nowMs := now.UnixMilli()
+	return g.ResetsLeft > 0 && !g.Paused && g.StartsAt <= nowMs && (g.EndsAt == 0 || g.EndsAt > nowMs)
 }
 
 // isClaudeResetClaim reports whether a management api-call request spends a banked reset.
@@ -271,8 +297,8 @@ func isCodexUsageRead(method string, target *url.URL) bool {
 }
 
 // quotaHistoryResetStore keeps the banked resets of each Claude account in one JSON
-// file next to the quota history. A credential is read when it has no record or after
-// Invalidate, which a reset claim through the management API triggers.
+// file next to the quota history. A credential is read when it has no record, when the
+// record is older than quotaHistoryResetGrantsRefresh, or after Invalidate, which a reset claim through the management API triggers.
 type quotaHistoryResetStore struct {
 	path    string
 	mu      sync.Mutex
@@ -322,10 +348,10 @@ func (s *quotaHistoryResetStore) Get(authID string) (claudeResetGrants, bool, bo
 	return record, ok, record.Stale
 }
 
-// NeedsRead reports whether authID has no record or an out-of-date one.
-func (s *quotaHistoryResetStore) NeedsRead(authID string) bool {
-	_, ok, stale := s.Get(authID)
-	return !ok || stale
+// NeedsRead reports whether at now authID has no record or an out-of-date one.
+func (s *quotaHistoryResetStore) NeedsRead(authID string, now time.Time) bool {
+	record, ok, stale := s.Get(authID)
+	return !ok || stale || now.Sub(time.UnixMilli(record.CheckedAt)) >= quotaHistoryResetGrantsRefresh
 }
 
 // Claims returns how many claims have invalidated authID; pass it to Put.
