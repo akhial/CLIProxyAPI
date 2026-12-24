@@ -223,6 +223,9 @@ routing:
   # with an unknown reset come last; exact ties share by weight. Reset times, usage and 5-hour
   # windows come from response headers and the quota history poller, which also measures each
   # credential's weekly share per 5-hour window and the pool's traffic over the last day.
+  # A Claude credential whose unused general reset expires before its week ends uses that expiry
+  # as its deadline; among resets expiring together, the credential closest to its weekly limit
+  # goes first, and bound sessions move to it (unless session-affinity-rebind-on is never).
   # fable-reset-target (default false, weekly-reset strategy only) sends Fable requests to one
   # Claude credential with an unused Fable reset, the one whose weekly limit resets last, until
   # its Fable limit is used up and the reset can be claimed. Other models skip it once its

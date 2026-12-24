@@ -23,10 +23,11 @@ func (c *weeklyResetTestClock) Advance(d time.Duration) { c.now = c.now.Add(d) }
 func newWeeklyResetTestBoost() (*weeklyResetBoost, *weeklyResetTestClock) {
 	clock := &weeklyResetTestClock{now: weeklyResetTestBase}
 	return &weeklyResetBoost{
-		now:          clock.Now,
-		weeklyHints:  &quotaHintRegistry[WeeklyQuota]{},
-		sessionHints: &quotaHintRegistry[SessionQuota]{},
-		stats:        &quotaHintRegistry[RoutingStats]{},
+		now:           clock.Now,
+		weeklyHints:   &quotaHintRegistry[WeeklyQuota]{},
+		sessionHints:  &quotaHintRegistry[SessionQuota]{},
+		stats:         &quotaHintRegistry[RoutingStats]{},
+		generalResets: &quotaHintRegistry[time.Time]{},
 	}, clock
 }
 
