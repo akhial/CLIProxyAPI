@@ -328,7 +328,7 @@ func (c *CredentialBlockingSummary) RecordCandidate(ctx context.Context, candida
 	if UsesPublishedCredentialModels(candidate.Provider) {
 		model = resolveAuthModelKeys(candidate, model, candidate.ModelStates, identityModelState).Current
 	}
-	if candidate.Disabled || candidate.Status == StatusDisabled {
+	if candidate.Disabled || candidate.Status == StatusDisabled || subscriptionEnded(candidate, now) {
 		return
 	}
 	if codexRefreshMissingAccessForRequest(ctx, candidate, clientHeaders...) {

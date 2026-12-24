@@ -227,6 +227,9 @@ func SubscriptionEndsAt(auth *Auth) (time.Time, bool) {
 func (b *weeklyResetBoost) rank(auth *Auth, now time.Time) routingRank {
 	session, sessionKnown := b.sessionQuota(auth)
 	rank := routingRank{limited: !sessionKnown || session.Limited}
+	if subscriptionEnded(auth, now) {
+		return rank
+	}
 	weekly, ok := b.weeklyQuota(auth)
 	endsAt, hasEnd := SubscriptionEndsAt(auth)
 	expiresAt, hasReset := b.generalResetExpiry(auth, now)

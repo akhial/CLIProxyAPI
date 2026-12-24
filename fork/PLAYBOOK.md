@@ -353,8 +353,8 @@ Older images stay local until pruned, so rolling back the image is instant.
     model and keeps the other models in demand. Otherwise only the missing model fails,
     so mistyped names and disjoint catalogs do not move the active account. Models
     requested in the last 24 hours also steer the other switches: an idle re-rank never
-    moves to an account that lacks one the active account offers (an expired
-    subscription still has the earliest deadline), and an exhausted account's
+    moves to an account that lacks one the active account offers (one in its
+    subscription's grace period still has the earliest deadline), and an exhausted account's
     replacement prefers one that has them all.
   - Disabling an account when its subscription lapses and enabling it again after
     renewal needs no other step: enabling drops the catalog saved while it was lapsed
@@ -411,6 +411,15 @@ Older images stay local until pruned, so rolling back the image is instant.
     samples and measures the stats before the server accepts connections.
   - `GET /v8/management/quota/history` returns each account's `routing` (deadline,
     session_limited, session_share, drain); the UI's Priority badge and forecast use it.
+  - A cancelled subscription (`subscription_ends_at`) has a state
+    (`subscription.go`, `SubscriptionStateAt`), returned as `subscription_state` with the
+    credentials and in `routing`: `ending` until the end date, which caps the deadline;
+    `grace` while the provider still serves it after that date, first in line; `ended`
+    from the first 402/403 after the date, and at most 24 h after it. An ended account
+    counts as disabled for every strategy (no requests, no deadline, not counted in
+    cooldown errors) and the collector stops reading it, but its token is still
+    refreshed. Clearing or moving the end date brings it back; enabling a disabled
+    account does so only for Antigravity.
   - An exhausted account keeps its deadline on paper, but the proxy benches it after
     its first 429 until the weekly reset (cooldown taken from Anthropic's
     `7d-Reset`), so traffic goes elsewhere.

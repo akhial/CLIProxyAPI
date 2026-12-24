@@ -449,7 +449,8 @@ func (c *quotaHistoryCollector) tick(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if !quotaHistoryEligible(auth) {
+		// An ended subscription has no quota left to record.
+		if !quotaHistoryEligible(auth) || coreauth.SubscriptionStateAt(auth, now) == coreauth.SubscriptionEnded {
 			continue
 		}
 		c.collect(ctx, auth)
