@@ -1150,3 +1150,31 @@ func TestAntigravitySingleAccount_EarliestResetDropsActiveAccountsResetText(t *t
 		})
 	}
 }
+
+func TestAntigravitySingleAccount_SideModelReportsActiveAccountsReset(t *testing.T) {
+	// A side model's own quota never switches accounts, so another account's earlier
+	// reset does not bring the model back.
+	manager, exec := newSingleAccountManager(t)
+	registerAntigravityAuth(t, manager, "sa-sidereset-a", singleAccountModel, singleAccountSideModel)
+	registerAntigravityAuth(t, manager, "sa-sidereset-b", singleAccountModel, singleAccountSideModel)
+	active := failSingleAccountModel(t, manager, exec, singleAccountSideModel)
+	putModelInQuotaCooldown(manager, otherID(active, "sa-sidereset-a", "sa-sidereset-b"), singleAccountSideModel, time.Hour)
+
+	got, _ := cooldownReset(t, manager, singleAccountSideModel)
+	assertResetNear(t, singleAccountSideModel, got, 4*time.Hour)
+}
+
+func TestAntigravitySingleAccount_EarliestResetWaitsForSharedPool(t *testing.T) {
+	// The other account's side model resets first, but the account serves nothing
+	// until its shared pool resets too.
+	manager, exec := newSingleAccountManager(t)
+	registerAntigravityAuth(t, manager, "sa-poolreset-a", singleAccountModel, singleAccountSideModel)
+	registerAntigravityAuth(t, manager, "sa-poolreset-b", singleAccountModel, singleAccountSideModel)
+	first := putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
+	other := otherID(first, "sa-poolreset-a", "sa-poolreset-b")
+	putModelInQuotaCooldown(manager, other, singleAccountSideModel, time.Hour)
+	putAuthInQuotaCooldown(manager, other, 3*time.Hour)
+
+	got, _ := cooldownReset(t, manager, singleAccountSideModel)
+	assertResetNear(t, singleAccountSideModel, got, 3*time.Hour)
+}
