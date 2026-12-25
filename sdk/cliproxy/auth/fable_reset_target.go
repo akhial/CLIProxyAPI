@@ -67,6 +67,11 @@ func (b *weeklyResetBoost) weeklyUsedAndReset(auth *Auth, now time.Time) (float6
 	if !ok {
 		return 0, time.Time{}, false
 	}
+	used, resetAt := currentWeek(auth, weekly, now)
+	return used, resetAt, true
+}
+
+func currentWeek(auth *Auth, weekly WeeklyQuota, now time.Time) (float64, time.Time) {
 	resetAt, used := weekly.ResetAt, weekly.UsedPercent
 	if !resetAt.After(now) {
 		resetAt = resetAt.Add((now.Sub(resetAt)/weeklyQuotaPeriod + 1) * weeklyQuotaPeriod)
@@ -75,7 +80,7 @@ func (b *weeklyResetBoost) weeklyUsedAndReset(auth *Auth, now time.Time) (float6
 	if endsAt, hasEnd := SubscriptionEndsAt(auth); hasEnd && endsAt.Before(resetAt) {
 		resetAt = endsAt
 	}
-	return max(0, used), resetAt, true
+	return max(0, used), resetAt
 }
 
 // fableTarget picks the one candidate Fable is concentrated on so its Fable reset can be
@@ -108,23 +113,8 @@ func (b *weeklyResetBoost) fableTarget(weights map[string]int64, auths []*Auth, 
 	return target
 }
 
-// applyFableTarget narrows the candidates for the Fable-reset target. A Fable request
-// goes to the target alone. Other models skip the target once its weekly limit has no
-// room left beyond what its remaining Fable needs (Fable 100 % is 50 % of the week), as
-// long as another candidate remains. It reports whether the choice is final.
-func (b *weeklyResetBoost) applyFableTarget(weights map[string]int64, auths []*Auth, model string, now time.Time) bool {
-	target := b.fableTarget(weights, auths, now)
-	if target == nil {
-		return false
-	}
-	for authID := range b.fableExcluded(target, weights, model, now) {
-		delete(weights, authID)
-	}
-	return isFableModel(model)
-}
-
 // fableExcluded returns the candidates in weights that a request for model keeps off
-// given the Fable target; see applyFableTarget.
+// given the Fable target. Other models leave enough weekly room for its remaining Fable.
 func (b *weeklyResetBoost) fableExcluded(target *Auth, weights map[string]int64, model string, now time.Time) map[string]struct{} {
 	excluded := make(map[string]struct{})
 	if isFableModel(model) {
@@ -170,11 +160,20 @@ func withoutResetExcluded(ctx context.Context, fallback Selector, provider, mode
 	if errAvailable != nil || len(available) == 0 {
 		return ctx, auths
 	}
-	ctx = context.WithValue(ctx, fableTargetAppliedKey{}, true)
+	// Preserve the original target decision when affinity narrows the pool.
+	// An unfiltered Opus pool still needs the target to measure its headroom.
+	reserve := boost.reserveOpus(model)
+	if !reserve {
+		ctx = context.WithValue(ctx, fableTargetAppliedKey{}, true)
+	}
 	now := boost.clock()
 	highest := highestPriorityAuths(available)
 	excluded := make(map[string]struct{})
 	if chosen, resetExpiring := boost.earliestDeadline(authWeightVector(highest), highest, model, now); resetExpiring {
+		// Expiry ranks cold Opus sessions but must not move warm ones.
+		if reserve {
+			return ctx, auths
+		}
 		for _, auth := range available {
 			if _, ok := chosen[auth.ID]; !ok {
 				excluded[auth.ID] = struct{}{}
@@ -190,6 +189,9 @@ func withoutResetExcluded(ctx context.Context, fallback Selector, provider, mode
 			scope = available
 		}
 		excluded = boost.fableExcluded(target, authWeightVector(scope), model, now)
+	}
+	if reserve && len(excluded) > 0 {
+		ctx = context.WithValue(ctx, fableTargetAppliedKey{}, true)
 	}
 	if len(excluded) == 0 {
 		return ctx, auths
