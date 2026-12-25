@@ -447,6 +447,16 @@ Older images stay local until pruned, so rolling back the image is instant.
     applies. Always on with this strategy; it outranks the Fable target and session
     affinity (same `never` exception). A used-up account falls back to its weekly
     reset until its reset is claimed; claiming stays manual (UI ⚡).
+  - `routing.opus-session-reserve: true` enables the Claude Opus reserve with
+    weekly-reset routing and session affinity. With the flag off the previous
+    behavior is unchanged. A general reset can change the order of new Opus
+    bindings while existing sessions stay on eligible accounts. Failover and
+    the Fable target's protected capacity still apply. Within the eligible
+    priority tier the router skips accounts with at most five weekly percentage
+    points available to Opus when another has known headroom. In the last five
+    hours it reserves `5 × (hours left / 5)²` points, using the real weekly
+    reset, earlier grant expiry, or subscription end. A ranking adjustment
+    for traffic or a five-hour usage window does not change that deadline.
   - `routing.fable-reset-target: true` (off by default; `fable_reset_target.go`)
     adds a Fable target: among the candidates with a usable Fable reset
     (`reset-grants.json`, `SetFableResetHint`) and Fable left (`seven_day_fable`

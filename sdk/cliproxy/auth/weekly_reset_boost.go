@@ -106,7 +106,8 @@ type weeklyResetBoost struct {
 	// generalResets holds the expiry of each credential's unused general reset.
 	generalResets *quotaHintRegistry[time.Time]
 	// fableResetTarget concentrates Fable on one credential with a Fable reset.
-	fableResetTarget bool
+	fableResetTarget   bool
+	opusSessionReserve bool
 }
 
 // selectorResetBoost returns the weekly-reset boost of a weighted selector, if any.
@@ -118,7 +119,7 @@ func selectorResetBoost(selector Selector) *weeklyResetBoost {
 }
 
 // ReuseWeightedRoundRobinSelector returns the weighted selector inside existing when it
-// ranks like want (both plain, or both weekly-reset with the same Fable target), so a
+// ranks like want (both plain, or both weekly-reset with the same Fable target and Opus reserve), so a
 // routing change that keeps the strategy keeps its credits; otherwise it returns want.
 func ReuseWeightedRoundRobinSelector(existing Selector, want *WeightedRoundRobinSelector) *WeightedRoundRobinSelector {
 	if current := UnwrapWeightedRoundRobinSelector(existing); current != nil && want != nil && sameResetBoost(current.resetBoost, want.resetBoost) {
@@ -132,7 +133,7 @@ func sameResetBoost(left, right *weeklyResetBoost) bool {
 	if left == nil || right == nil {
 		return left == right
 	}
-	return left.fableResetTarget == right.fableResetTarget
+	return left.fableResetTarget == right.fableResetTarget && left.opusSessionReserve == right.opusSessionReserve
 }
 
 func (b *weeklyResetBoost) clock() time.Time {
@@ -321,9 +322,21 @@ func (b *weeklyResetBoost) rankAuthWeights(weights map[string]int64, auths []*Au
 		return
 	}
 	now := b.clock()
+	// Select the Fable target once. Holding it back must not promote and
+	// protect a second account on the same pick.
+	var target *Auth
+	if b.fableResetTarget {
+		target = b.fableTarget(weights, auths, now)
+	}
+	if b.reserveOpus(model) {
+		b.reserveOpusSessions(weights, auths, now, target)
+	}
 	chosen, resetExpiring := b.earliestDeadline(weights, auths, model, now)
-	if b.fableResetTarget && !resetExpiring {
-		if b.applyFableTarget(weights, auths, model, now) {
+	if !resetExpiring && target != nil && weights[target.ID] > 0 {
+		for id := range b.fableExcluded(target, weights, model, now) {
+			delete(weights, id)
+		}
+		if isFableModel(model) {
 			return
 		}
 		chosen, _ = b.earliestDeadline(weights, auths, model, now)

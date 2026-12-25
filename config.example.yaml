@@ -231,6 +231,11 @@ routing:
   # its Fable limit is used up and the reset can be claimed. Other models skip it once its
   # weekly limit only has the room its remaining Fable needs (Fable 100% is 50% of the week).
   # fable-reset-target: false
+  # With weekly-reset routing and affinity, keep the final 5 percentage points
+  # of Claude Opus capacity for existing sessions when another account has room.
+  # Release the reserve gradually over the last five hours. A general reset
+  # changes where new Opus sessions start without moving active sessions.
+  # opus-session-reserve: false
   # For OAuth/file credentials, add a top-level numeric "weight" field to the auth JSON.
   # Enable universal session-sticky routing for all clients.
   # Explicit Claude Code, Codex, OpenCode, pi, and generic (X-Session-ID) session headers
