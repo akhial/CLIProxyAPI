@@ -434,7 +434,7 @@ func (m *Manager) chooseAntigravityAccount(auths []*Auth, g *antigravitySingleAc
 			}
 			return current.ID, nil
 		}
-		if long, _ := antigravitySharedPoolExhausted(current, now); !long && !usesAntigravitySharedPool(current, m.antigravitySingleAccountModel(current, model)) {
+		if m.antigravityOnlySideQuotaOut(current, model, now) {
 			// Only this side model's own quota ran out: report its cooldown. Switching
 			// would move every other model off an account that can still serve them.
 			return current.ID, nil
@@ -551,9 +551,9 @@ func (m *Manager) earliestAntigravityReset(auths []*Auth, current *Auth, lastUse
 			continue
 		}
 		blocked, reason, next := isAuthBlockedForModelWithOptions(nil, auth, m.antigravitySingleAccountModel(auth, model), now, false)
-		if !blocked {
-			blocked, next = m.antigravityAccountExhausted(auth, model, now)
-			reason = blockReasonCooldown
+		if long, poolNext := antigravitySharedPoolExhausted(auth, now); long && (!blocked || reason == blockReasonCooldown && poolNext.After(next)) {
+			// Out of the shared pool, the account serves no model at all.
+			blocked, reason, next = true, blockReasonCooldown, poolNext
 		}
 		if !blocked || reason != blockReasonCooldown || next.IsZero() {
 			// Only a quota reset tells when the account is back.
@@ -585,8 +585,8 @@ func (m *Manager) antigravityEarliestCooldownError(err error, model string, now 
 	if current == nil {
 		return err
 	}
-	if exhausted, _ := m.antigravityAccountExhausted(current, model, now); !exhausted {
-		// A short cooldown is waited out on the active account.
+	if exhausted, _ := m.antigravityAccountExhausted(current, model, now); !exhausted || m.antigravityOnlySideQuotaOut(current, model, now) {
+		// A short cooldown, or a side model's own quota, is waited out on the active account.
 		return err
 	}
 	until := now.Add(cooldown.resetIn)
@@ -629,6 +629,13 @@ func antigravitySharedPoolExhausted(auth *Auth, now time.Time) (bool, time.Time)
 		}
 	}
 	return exhausted, until
+}
+
+// antigravityOnlySideQuotaOut reports whether model has a quota of its own and auth still
+// has the shared pool, so that running out of model never switches accounts.
+func (m *Manager) antigravityOnlySideQuotaOut(auth *Auth, model string, now time.Time) bool {
+	long, _ := antigravitySharedPoolExhausted(auth, now)
+	return !long && !usesAntigravitySharedPool(auth, m.antigravitySingleAccountModel(auth, model))
 }
 
 // usesAntigravitySharedPool reports whether model draws on the shared Gemini pool.
