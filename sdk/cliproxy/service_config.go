@@ -57,6 +57,7 @@ type configCommit struct {
 }
 
 type routingRuntimeState struct {
+	opusSessionReserve            bool
 	strategy                      string
 	fableResetTarget              bool
 	sessionAffinity               bool
@@ -69,6 +70,7 @@ type routingRuntimeState struct {
 func (s routingRuntimeState) sameSelectorConfigExceptRebindOnModels(other routingRuntimeState) bool {
 	return s.strategy == other.strategy &&
 		s.fableResetTarget == other.fableResetTarget &&
+		s.opusSessionReserve == other.opusSessionReserve &&
 		s.sessionAffinity == other.sessionAffinity &&
 		s.sessionAffinityTTL == other.sessionAffinityTTL &&
 		s.sessionAffinitySubagents == other.sessionAffinitySubagents &&
@@ -101,6 +103,7 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
 	}
 	state.fableResetTarget = cfg.Routing.FableResetTarget && state.strategy == "weekly-reset-weighted-round-robin"
 	state.sessionAffinity = cfg.Routing.SessionAffinity
+	state.opusSessionReserve = cfg.Routing.OpusSessionReserve && state.sessionAffinity && state.strategy == "weekly-reset-weighted-round-robin"
 	if ttl := strings.TrimSpace(cfg.Routing.SessionAffinityTTL); ttl != "" {
 		if parsed, errParse := time.ParseDuration(ttl); errParse == nil && parsed > 0 {
 			if parsed < time.Second {
@@ -135,7 +138,9 @@ func newRoutingSelectorWithExisting(state routingRuntimeState, existing coreauth
 		selector = coreauth.ReuseWeightedRoundRobinSelector(existing, &coreauth.WeightedRoundRobinSelector{})
 	case "weekly-reset-weighted-round-robin":
 		want := coreauth.NewWeeklyResetWeightedRoundRobinSelector()
-		if state.fableResetTarget {
+		if state.opusSessionReserve {
+			want = coreauth.NewOpusReserveSelector(state.fableResetTarget)
+		} else if state.fableResetTarget {
 			want = coreauth.NewFableResetWeightedRoundRobinSelector()
 		}
 		selector = coreauth.ReuseWeightedRoundRobinSelector(existing, want)

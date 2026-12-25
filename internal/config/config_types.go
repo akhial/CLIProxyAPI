@@ -913,6 +913,10 @@ type RoutingConfig struct {
 	// pool's daily traffic. Session-limited credentials win near-ties (within an hour).
 	Strategy string `yaml:"strategy,omitempty" json:"strategy,omitempty"`
 
+	// OpusSessionReserve keeps the last 5% of weekly capacity for warm Claude
+	// Opus sessions with weekly-reset routing and affinity. Off by default.
+	OpusSessionReserve bool `yaml:"opus-session-reserve,omitempty" json:"opus-session-reserve,omitempty"`
+
 	// FableResetTarget, with the "weekly-reset-weighted-round-robin" strategy, sends
 	// Fable requests to one credential with an unused Fable reset (the one whose weekly
 	// limit resets last) until its Fable limit is used up, so the reset can be claimed

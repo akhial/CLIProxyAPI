@@ -1952,8 +1952,8 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	}
 	opts.Metadata[cliproxyexecutor.SessionAffinityProviderMetadataKey] = provider
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
-	// An expiring general reset and the Fable target outrank an established binding: a
-	// session bound to a credential they keep this request off is rebound. "never"
+	// The Opus reserve lets warm sessions stay through a general reset priority change.
+	// Otherwise reset exclusions can force a new binding. "never"
 	// (globally or for this model) keeps every binding as configured.
 	if !s.rebindNeverForModel(model) {
 		ctx, auths = withoutResetExcluded(ctx, s.fallback, provider, model, auths)

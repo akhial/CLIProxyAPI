@@ -170,3 +170,41 @@ func TestFableResetTargetNeedsWeeklyResetStrategy(t *testing.T) {
 		}
 	}
 }
+
+func TestOpusReserveConfigAndReload(t *testing.T) {
+	cfg := &internalconfig.Config{Routing: internalconfig.RoutingConfig{Strategy: "weekly-reset-wrr", SessionAffinity: true, FableResetTarget: true}}
+	off := normalizedRoutingRuntimeState(cfg)
+	cfg.Routing.OpusSessionReserve = true
+	on := normalizedRoutingRuntimeState(cfg)
+	if off.equal(on) || !on.opusSessionReserve {
+		t.Fatal("reserve toggle was ignored")
+	}
+	a := newRoutingSelector(off)
+	b := newRoutingSelectorWithExisting(on, a)
+	defer a.(coreauth.StoppableSelector).Stop()
+	defer b.(coreauth.StoppableSelector).Stop()
+	if coreauth.UnwrapWeightedRoundRobinSelector(a) == coreauth.UnwrapWeightedRoundRobinSelector(b) {
+		t.Fatal("obsolete selector reused")
+	}
+	pool := weeklyResetRoutingAuths(t)
+	now := time.Now().Add(time.Second)
+	for i, p := range []float64{96, 20} {
+		coreauth.SetWeeklyQuotaHint(pool[i].ID, coreauth.WeeklyQuota{ResetAt: now.Add(time.Duration(i+1) * 24 * time.Hour), UsedPercent: p}, now)
+	}
+	for i, s := range []coreauth.Selector{a, b} {
+		opts := cliproxyexecutor.Options{OriginalRequest: []byte(`{"session_id":"reserve-check"}`)}
+		got, err := s.Pick(context.Background(), "claude", "claude-opus-5-6", opts, pool)
+		if err != nil || got == nil || got.ID != pool[i].ID {
+			t.Fatalf("reserve=%d, got %v, %v", i, got, err)
+		}
+	}
+	cfg.Routing.SessionAffinity = false
+	if normalizedRoutingRuntimeState(cfg).opusSessionReserve {
+		t.Fatal("reserve without affinity")
+	}
+	cfg.Routing.SessionAffinity = true
+	cfg.Routing.Strategy = "weighted-round-robin"
+	if normalizedRoutingRuntimeState(cfg).opusSessionReserve {
+		t.Fatal("reserve without weekly strategy")
+	}
+}
