@@ -439,3 +439,61 @@ func TestQuotaHistoryCollector_StopsOnceSubscriptionEnded(t *testing.T) {
 		t.Fatalf("usage polls after renewal = %d, want 2", got)
 	}
 }
+
+func TestBuildQuotaHistoryAccounts_AntigravityTransientRefill(t *testing.T) {
+	minute := time.Minute.Milliseconds()
+	reset := 3 * 24 * 60 * minute
+	next := reset + 7*24*60*minute
+	for _, tc := range []struct {
+		name      string
+		provider  string
+		points    []quotaHistoryPoint
+		removeDip bool
+	}{
+		{"temporary 30 point refill", "antigravity", []quotaHistoryPoint{
+			{10 * minute, 30, reset}, {20 * minute, 0, next}, {30 * minute, 30.4, reset},
+		}, true},
+		{"two polls then recovery", "antigravity", []quotaHistoryPoint{
+			{10 * minute, 30, reset}, {20 * minute, 0, reset}, {30 * minute, 1, reset}, {40 * minute, 31, reset + minute},
+		}, true},
+		{"unconfirmed latest poll", "antigravity", []quotaHistoryPoint{
+			{10 * minute, 30, reset}, {20 * minute, 0, next},
+		}, false},
+		{"sustained manual refill", "antigravity", []quotaHistoryPoint{
+			{10 * minute, 30, reset}, {20 * minute, 0, reset}, {30 * minute, 2, reset},
+		}, false},
+		{"new window", "antigravity", []quotaHistoryPoint{
+			{10 * minute, 30, reset}, {20 * minute, 0, next}, {30 * minute, 31, next},
+		}, false},
+		{"late recovery", "antigravity", []quotaHistoryPoint{
+			{10 * minute, 30, reset}, {20 * minute, 0, reset}, {80 * minute, 31, reset},
+		}, false},
+		{"other provider", "claude", []quotaHistoryPoint{
+			{10 * minute, 30, reset}, {20 * minute, 0, next}, {30 * minute, 31, reset},
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var samples []quotaHistorySample
+			for _, p := range tc.points {
+				samples = append(samples, quotaHistorySample{
+					AuthID: "account", Provider: tc.provider, T: p.T,
+					Windows: []quotaHistoryWindow{
+						{ID: quotaHistoryWindowFiveHour, Used: p.Used, ResetAt: p.ResetAt},
+						{ID: quotaHistoryWindowSevenDay, Used: p.Used, ResetAt: p.ResetAt},
+					},
+				})
+			}
+			windows := buildQuotaHistoryAccounts(samples)[0].Windows
+			if !reflect.DeepEqual(windows[0].Points, tc.points) {
+				t.Errorf("five-hour history changed: %v", windows[0].Points)
+			}
+			want := tc.points
+			if tc.removeDip {
+				want = []quotaHistoryPoint{tc.points[0], tc.points[len(tc.points)-1]}
+			}
+			if !reflect.DeepEqual(windows[1].Points, want) {
+				t.Errorf("weekly points = %v, want %v", windows[1].Points, want)
+			}
+		})
+	}
+}
