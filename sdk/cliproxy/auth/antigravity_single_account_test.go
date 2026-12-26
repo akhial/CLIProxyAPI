@@ -1048,3 +1048,133 @@ func TestAntigravitySingleAccount_SharedPoolExhaustionBlocksSideModels(t *testin
 		assertCalls(t, exec)
 	}
 }
+
+// cooldownReset returns the reset and message a client sees for a request on model.
+func cooldownReset(t *testing.T, manager *Manager, model string) (time.Duration, string) {
+	t.Helper()
+	err := executeSingleAccountModel(manager, model)
+	var cooldown *modelCooldownError
+	if !errors.As(err, &cooldown) {
+		t.Fatalf("%s request error = %v, want a model cooldown", model, err)
+	}
+	return cooldown.resetIn, err.Error()
+}
+
+func assertResetNear(t *testing.T, model string, got, want time.Duration) {
+	t.Helper()
+	if got > want || got < want-time.Minute {
+		t.Fatalf("%s reset = %s, want about %s", model, got, want)
+	}
+}
+
+func TestAntigravitySingleAccount_AllExhaustedReportsEarliestReset(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		active, other, want time.Duration
+	}{
+		{"other account first", 5 * time.Hour, time.Hour, time.Hour},
+		{"active account first", time.Hour, 5 * time.Hour, time.Hour},
+		{"other account within the reset wait", 5 * time.Hour, 20 * time.Minute, 20 * time.Minute},
+		{"other account within the idle gap", 5 * time.Hour, 2 * time.Minute, antigravitySingleAccountIdle},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager, exec := newSingleAccountManager(t)
+			registerAntigravityAuth(t, manager, "sa-soon-a", singleAccountModel, singleAccountSideModel)
+			registerAntigravityAuth(t, manager, "sa-soon-b", singleAccountModel, singleAccountSideModel)
+			first := putActiveInCooldown(t, manager, exec, quotaErr(tc.active))
+			putAuthInQuotaCooldown(manager, otherID(first, "sa-soon-a", "sa-soon-b"), tc.other)
+
+			models := []string{singleAccountModel}
+			if tc.other > antigravitySingleAccountWaitForReset {
+				// Otherwise side models already wait for the switch to the other account.
+				models = append(models, singleAccountSideModel)
+			}
+			for _, model := range models {
+				got, _ := cooldownReset(t, manager, model)
+				assertResetNear(t, model, got, tc.want)
+			}
+			assertCalls(t, exec)
+
+			manager.antigravityGuard.mu.Lock()
+			active, lastRequest := manager.antigravityGuard.active, manager.antigravityGuard.lastRequest
+			manager.antigravityGuard.mu.Unlock()
+			if active != first || lastRequest.IsZero() {
+				t.Fatalf("active = %s, lastRequest = %s; want %s with the refused request recorded", active, lastRequest, first)
+			}
+		})
+	}
+}
+
+func TestAntigravitySingleAccount_EarliestResetIgnoresUnusableAccounts(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-unusable-a", "sa-unusable-b")
+	first := putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
+	other := otherID(first, "sa-unusable-a", "sa-unusable-b")
+	putAuthInQuotaCooldown(manager, other, time.Hour)
+
+	auth, _ := manager.GetByID(other)
+	auth.Disabled = true
+	if _, err := manager.Update(context.Background(), auth); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	// This account cannot serve the model, so its reset does not matter.
+	registerAntigravityAuth(t, manager, "sa-unusable-c", singleAccountSideModel)
+	putAuthInQuotaCooldown(manager, "sa-unusable-c", 2*time.Hour)
+
+	got, _ := cooldownReset(t, manager, singleAccountModel)
+	assertResetNear(t, singleAccountModel, got, 5*time.Hour)
+}
+
+func TestAntigravitySingleAccount_EarliestResetDropsActiveAccountsResetText(t *testing.T) {
+	const upstream = `{"error":{"code":429,"message":"Individual quota reached. Resets in 4h59m59s.","status":"RESOURCE_EXHAUSTED"}}`
+	for _, tc := range []struct {
+		name     string
+		other    time.Duration
+		wantText bool
+	}{
+		{"active account first", 6 * time.Hour, true},
+		{"other account first", time.Hour, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager, exec := newSingleAccountManager(t, "sa-text-a", "sa-text-b")
+			reset := 5 * time.Hour
+			first := putActiveInCooldown(t, manager, exec, singleAccountStatusErr{status: http.StatusTooManyRequests, code: upstream, retryAfter: &reset})
+			putAuthInQuotaCooldown(manager, otherID(first, "sa-text-a", "sa-text-b"), tc.other)
+
+			_, message := cooldownReset(t, manager, singleAccountModel)
+			if !strings.Contains(message, "Individual quota reached.") {
+				t.Fatalf("message = %s, want the upstream quota text", message)
+			}
+			if got := strings.Contains(message, "4h59m59s"); got != tc.wantText {
+				t.Fatalf("message = %s, contains the active account's reset = %t, want %t", message, got, tc.wantText)
+			}
+		})
+	}
+}
+
+func TestAntigravitySingleAccount_SideModelReportsActiveAccountsReset(t *testing.T) {
+	// A side model's own quota never switches accounts, so another account's earlier
+	// reset does not bring the model back.
+	manager, exec := newSingleAccountManager(t)
+	registerAntigravityAuth(t, manager, "sa-sidereset-a", singleAccountModel, singleAccountSideModel)
+	registerAntigravityAuth(t, manager, "sa-sidereset-b", singleAccountModel, singleAccountSideModel)
+	active := failSingleAccountModel(t, manager, exec, singleAccountSideModel)
+	putModelInQuotaCooldown(manager, otherID(active, "sa-sidereset-a", "sa-sidereset-b"), singleAccountSideModel, time.Hour)
+
+	got, _ := cooldownReset(t, manager, singleAccountSideModel)
+	assertResetNear(t, singleAccountSideModel, got, 4*time.Hour)
+}
+
+func TestAntigravitySingleAccount_EarliestResetWaitsForSharedPool(t *testing.T) {
+	// The other account's side model resets first, but the account serves nothing
+	// until its shared pool resets too.
+	manager, exec := newSingleAccountManager(t)
+	registerAntigravityAuth(t, manager, "sa-poolreset-a", singleAccountModel, singleAccountSideModel)
+	registerAntigravityAuth(t, manager, "sa-poolreset-b", singleAccountModel, singleAccountSideModel)
+	first := putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
+	other := otherID(first, "sa-poolreset-a", "sa-poolreset-b")
+	putModelInQuotaCooldown(manager, other, singleAccountSideModel, time.Hour)
+	putAuthInQuotaCooldown(manager, other, 3*time.Hour)
+
+	got, _ := cooldownReset(t, manager, singleAccountSideModel)
+	assertResetNear(t, singleAccountSideModel, got, 3*time.Hour)
+}

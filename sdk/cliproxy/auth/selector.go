@@ -115,6 +115,20 @@ type modelCooldownError struct {
 	cause          error
 	claudeCooldown bool
 	claudeSignals  map[string]string
+	// hideCauseReset drops the reset time from the cause's text: resetIn comes from
+	// another credential, so the two would contradict each other.
+	hideCauseReset bool
+}
+
+var upstreamResetTextPattern = regexp.MustCompile(`(?i)\s*\b(?:your quota will )?resets? (?:in|after) [0-9][0-9hms.]*[hms]\b\.?`)
+
+// withEarlierReset returns a copy of e for a credential that resets sooner than the one
+// that caused e.
+func (e *modelCooldownError) withEarlierReset(resetIn time.Duration) *modelCooldownError {
+	earlier := *e
+	earlier.resetIn = max(resetIn, 0)
+	earlier.hideCauseReset = true
+	return &earlier
 }
 
 // NewModelCooldownError creates an error representing model-level cooldown.
@@ -189,7 +203,11 @@ func (e *modelCooldownError) Error() string {
 		errorBody["provider"] = e.provider
 	}
 	if e.cause != nil {
-		if causeText := ExtractUpstreamErrorSummary(e.cause.Error()); causeText != "" {
+		causeText := ExtractUpstreamErrorSummary(e.cause.Error())
+		if e.hideCauseReset {
+			causeText = strings.TrimSpace(upstreamResetTextPattern.ReplaceAllString(causeText, ""))
+		}
+		if causeText != "" {
 			errorBody["last_upstream_error"] = causeText
 			message += fmt.Sprintf(" (last error: %s)", causeText)
 			errorBody["message"] = message
