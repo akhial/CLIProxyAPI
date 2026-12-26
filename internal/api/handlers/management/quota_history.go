@@ -353,6 +353,9 @@ func buildQuotaHistoryAccounts(samples []quotaHistorySample) []quotaHistoryAccou
 			if !reported {
 				windowSeries.DroppedAt = newestT
 			}
+			if account.Provider == "antigravity" && id == quotaHistoryWindowSevenDay {
+				windowSeries.Points = filterAntigravityRefillGlitches(windowSeries.Points)
+			}
 			account.Windows = append(account.Windows, *windowSeries)
 		}
 		sort.Slice(account.Windows, func(i, j int) bool {
@@ -374,6 +377,43 @@ func buildQuotaHistoryAccounts(samples []quotaHistorySample) []quotaHistoryAccou
 		return accounts[i].AuthID < accounts[j].AuthID
 	})
 	return accounts
+}
+
+// filterAntigravityRefillGlitches removes short-lived usage dips from the
+// response only. A poll can briefly report a different pool. Wait for a
+// return to the original usage and reset time before discarding any points.
+func filterAntigravityRefillGlitches(points []quotaHistoryPoint) []quotaHistoryPoint {
+	const (
+		minDrop        = 5
+		usageTolerance = 2
+		maxPolls       = 4
+	)
+	if len(points) < 3 {
+		return points
+	}
+	out := points[:1]
+	for i := 1; i < len(points); i++ {
+		prev := out[len(out)-1]
+		dip := points[i]
+		if prev.Used-dip.Used >= minDrop && prev.ResetAt > dip.T {
+			for j := i + 1; j < len(points) && j <= i+maxPolls; j++ {
+				recovery := points[j]
+				if recovery.T >= prev.ResetAt || recovery.T-dip.T > (45*time.Minute).Milliseconds() {
+					break
+				}
+				if recovery.Used < prev.Used-usageTolerance {
+					continue
+				}
+				resetDrift := time.UnixMilli(recovery.ResetAt).Sub(time.UnixMilli(prev.ResetAt))
+				if recovery.ResetAt > 0 && resetDrift.Abs() <= 10*time.Minute {
+					i = j
+				}
+				break
+			}
+		}
+		out = append(out, points[i])
+	}
+	return out
 }
 
 func quotaHistoryWindowRank(id string) int {
