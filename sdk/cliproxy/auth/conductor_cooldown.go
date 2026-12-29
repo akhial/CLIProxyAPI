@@ -2094,6 +2094,20 @@ func dedupeStrings(values []string) []string {
 	return out
 }
 
+const (
+	defaultAuthFailureCooldown = 30 * time.Minute
+	codexForbiddenCooldown     = 2 * time.Minute
+)
+
+// authFailureCooldown returns how long a 401/402/403 blocks a credential.
+// Codex returns short-lived 403s after request bursts, so those retry sooner.
+func authFailureCooldown(provider string, statusCode int) time.Duration {
+	if statusCode == http.StatusForbidden && strings.EqualFold(strings.TrimSpace(provider), "codex") {
+		return codexForbiddenCooldown
+	}
+	return defaultAuthFailureCooldown
+}
+
 // ResetQuota clears quota/cooldown state for an auth and resumes registry routing.
 func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []string, error) {
 	if m == nil {
@@ -3468,7 +3482,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 						if disableCooling {
 							state.NextRetryAfter = time.Time{}
 						} else {
-							next := now.Add(30 * time.Minute)
+							next := now.Add(authFailureCooldown(auth.Provider, statusCode))
 							state.NextRetryAfter = next
 						}
 					case 404:
@@ -6743,7 +6757,7 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 			if disableCooling {
 				auth.NextRetryAfter = time.Time{}
 			} else {
-				auth.NextRetryAfter = now.Add(30 * time.Minute)
+				auth.NextRetryAfter = now.Add(authFailureCooldown(auth.Provider, statusCode))
 			}
 		case 404:
 			auth.StatusMessage = "not_found"
