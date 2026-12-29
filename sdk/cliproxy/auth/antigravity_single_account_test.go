@@ -1217,6 +1217,7 @@ func TestAntigravitySingleAccount_OtherProviderKeepsItsReset(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			manager, exec := newSingleAccountManager(t, "sa-other-a")
+			registerAntigravityAuth(t, manager, "sa-other-b") // no catalog yet: no reason to switch
 			manager.RegisterExecutor(otherProviderExecutor{exec})
 			if _, err := manager.Register(context.Background(), &Auth{ID: "sa-other-g", Provider: "gemini", Status: StatusActive}); err != nil {
 				t.Fatalf("Register: %v", err)
@@ -1227,6 +1228,7 @@ func TestAntigravitySingleAccount_OtherProviderKeepsItsReset(t *testing.T) {
 			manager.MarkResult(context.Background(), Result{AuthID: "sa-other-g", Provider: "gemini", Model: tc.model, Error: &Error{Code: "RESOURCE_EXHAUSTED", HTTPStatus: http.StatusTooManyRequests}, RetryAfter: &reset})
 			manager.antigravityGuard.mu.Lock()
 			manager.antigravityGuard.active, manager.antigravityGuard.halted = "sa-other-a", tc.halted
+			manager.antigravityGuard.lastUsed = time.Now().Add(-2 * time.Minute)
 			manager.antigravityGuard.mu.Unlock()
 
 			_, err := manager.Execute(context.Background(), []string{"antigravity", "gemini"}, cliproxyexecutor.Request{Model: tc.model}, cliproxyexecutor.Options{})

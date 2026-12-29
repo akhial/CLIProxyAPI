@@ -573,14 +573,13 @@ func (m *Manager) antigravityBackAt(ctx context.Context, model string, now time.
 	if current != nil && (subscriptionEnded(current, now) || excludeZeroWeight && authWeight(current) <= 0) {
 		current = nil // never served, see chooseAntigravityAccount
 	}
-	lacksModel := current != nil && m.antigravityLacksModel(current, strings.TrimSpace(model))
 	var backAt, switchUntil time.Time
 	if current != nil {
 		backAt, switchUntil = m.antigravityAccountBackAt(current, model, now)
 		if long, next := m.hasLongQuotaCooldown(current, model, now); long && usesAntigravitySharedPool(current, m.antigravitySingleAccountModel(current, model)) {
 			switchUntil = laterTime(switchUntil, next.Add(-antigravitySingleAccountWaitForReset))
 		}
-		if lacksModel || subscriptionEnded(current, backAt) {
+		if m.antigravityLacksModel(current, strings.TrimSpace(model)) {
 			backAt = time.Time{}
 		}
 	}
@@ -595,7 +594,7 @@ func (m *Manager) antigravityBackAt(ctx context.Context, model string, now time.
 		at = laterTime(at, lastUsed.Add(antigravitySingleAccountIdle))
 		// Once the active account's cooldown is short enough to wait out, it is kept. Clients
 		// get whole seconds, rounded up.
-		canSwitch := current == nil || lacksModel || at.Add(time.Second).Before(switchUntil) || subscriptionEnded(current, at)
+		canSwitch := current == nil || at.Add(time.Second).Before(switchUntil)
 		if canSwitch && !subscriptionEnded(auth, at) && (backAt.IsZero() || at.Before(backAt)) {
 			backAt = at
 		}
