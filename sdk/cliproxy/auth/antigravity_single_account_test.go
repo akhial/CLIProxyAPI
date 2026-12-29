@@ -1076,23 +1076,19 @@ func TestAntigravitySingleAccount_AllExhaustedReportsEarliestReset(t *testing.T)
 		{"active account first", time.Hour, 5 * time.Hour, time.Hour},
 		{"other account within the reset wait", 5 * time.Hour, 20 * time.Minute, 20 * time.Minute},
 		{"other account within the idle gap", 5 * time.Hour, 2 * time.Minute, antigravitySingleAccountIdle},
+		// By then the active account's reset is close enough to wait out, so it is kept.
+		{"other account shortly before the active one", time.Hour, 45 * time.Minute, time.Hour},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			manager, exec := newSingleAccountManager(t)
-			registerAntigravityAuth(t, manager, "sa-soon-a", singleAccountModel, singleAccountSideModel)
-			registerAntigravityAuth(t, manager, "sa-soon-b", singleAccountModel, singleAccountSideModel)
+			manager, exec := newSingleAccountManager(t, "sa-soon-a", "sa-soon-b")
 			first := putActiveInCooldown(t, manager, exec, quotaErr(tc.active))
 			putAuthInQuotaCooldown(manager, otherID(first, "sa-soon-a", "sa-soon-b"), tc.other)
+			manager.antigravityGuard.mu.Lock()
+			manager.antigravityGuard.lastRequest = time.Time{}
+			manager.antigravityGuard.mu.Unlock()
 
-			models := []string{singleAccountModel}
-			if tc.other > antigravitySingleAccountWaitForReset {
-				// Otherwise side models already wait for the switch to the other account.
-				models = append(models, singleAccountSideModel)
-			}
-			for _, model := range models {
-				got, _ := cooldownReset(t, manager, model)
-				assertResetNear(t, model, got, tc.want)
-			}
+			got, _ := cooldownReset(t, manager, singleAccountModel)
+			assertResetNear(t, singleAccountModel, got, tc.want)
 			assertCalls(t, exec)
 
 			manager.antigravityGuard.mu.Lock()
@@ -1166,13 +1162,13 @@ func TestAntigravitySingleAccount_SideModelReportsActiveAccountsReset(t *testing
 
 func TestAntigravitySingleAccount_EarliestResetWaitsForSharedPool(t *testing.T) {
 	// The side model's own quota resets first on both accounts, but an account serves
-	// nothing until its shared pool resets too.
+	// nothing until its shared pool is within the reset wait.
 	for _, tc := range []struct {
 		name        string
 		other, want time.Duration
 	}{
-		{"other account first", 3 * time.Hour, 3 * time.Hour},
-		{"active account first", 6 * time.Hour, 5 * time.Hour},
+		{"other account first", 3 * time.Hour, 3*time.Hour - antigravitySingleAccountWaitForReset},
+		{"active account first", 6 * time.Hour, 5*time.Hour - antigravitySingleAccountWaitForReset},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			manager, exec := newSingleAccountManager(t)
@@ -1188,4 +1184,18 @@ func TestAntigravitySingleAccount_EarliestResetWaitsForSharedPool(t *testing.T) 
 			assertResetNear(t, singleAccountSideModel, got, tc.want)
 		})
 	}
+}
+
+func TestAntigravitySingleAccount_PinnedRequestReportsOwnReset(t *testing.T) {
+	manager, exec := newSingleAccountManager(t, "sa-pinned-a", "sa-pinned-b")
+	first := putActiveInCooldown(t, manager, exec, quotaErr(5*time.Hour))
+	putAuthInQuotaCooldown(manager, otherID(first, "sa-pinned-a", "sa-pinned-b"), time.Hour)
+
+	_, err := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: singleAccountModel},
+		cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.PinnedAuthMetadataKey: first}})
+	var cooldown *modelCooldownError
+	if !errors.As(err, &cooldown) {
+		t.Fatalf("pinned request error = %v, want a model cooldown", err)
+	}
+	assertResetNear(t, singleAccountModel, cooldown.resetIn, 5*time.Hour)
 }

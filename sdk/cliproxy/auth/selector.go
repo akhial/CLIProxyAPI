@@ -114,20 +114,22 @@ type modelCooldownError struct {
 	cause          error
 	claudeCooldown bool
 	claudeSignals  map[string]string
-	// hideCauseReset drops the reset time from the cause's text: resetIn comes from
-	// another credential, so the two would contradict each other.
+	// hideCauseReset drops the reset time from the cause's text, which would contradict
+	// a resetIn that comes from somewhere else.
 	hideCauseReset bool
 }
 
-var upstreamResetTextPattern = regexp.MustCompile(`(?i)\s*\b(?:your quota will )?resets? (?:in|after) [0-9][0-9hms.]*[hms]\b\.?`)
+var upstreamResetTextPattern = regexp.MustCompile(`(?i)\s*\b(?:(?:(?:your )?quota will )?resets?|(?:please )?retry) (?:in|after) [0-9][0-9hms.]*[hms]\b\.?`)
 
-// withEarlierReset returns a copy of e for a credential that resets sooner than the one
-// that caused e.
-func (e *modelCooldownError) withEarlierReset(resetIn time.Duration) *modelCooldownError {
-	earlier := *e
-	earlier.resetIn = max(resetIn, 0)
-	earlier.hideCauseReset = true
-	return &earlier
+// withAntigravityReset returns a copy of e that resets when Antigravity is back.
+func (e *modelCooldownError) withAntigravityReset(resetIn time.Duration) *modelCooldownError {
+	corrected := *e
+	corrected.resetIn, corrected.hideCauseReset = max(resetIn, 0), true
+	corrected.claudeCooldown, corrected.claudeSignals = false, nil
+	if corrected.provider != "antigravity" {
+		corrected.provider = ""
+	}
+	return &corrected
 }
 
 // NewModelCooldownError creates an error representing model-level cooldown.
@@ -204,7 +206,7 @@ func (e *modelCooldownError) Error() string {
 	if e.cause != nil {
 		causeText := ExtractUpstreamErrorSummary(e.cause.Error())
 		if e.hideCauseReset {
-			causeText = strings.TrimSpace(upstreamResetTextPattern.ReplaceAllString(causeText, ""))
+			causeText = strings.TrimRight(upstreamResetTextPattern.ReplaceAllString(causeText, ""), " :")
 		}
 		if causeText != "" {
 			errorBody["last_upstream_error"] = causeText
