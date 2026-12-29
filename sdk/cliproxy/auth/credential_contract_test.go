@@ -96,7 +96,7 @@ func TestReleaseCredentialQuotaAfterRestoringPublicProjection(t *testing.T) {
 	}
 	blocked, _, next := auth.ModelAvailability(&restored, "model", at.Add(4*time.Second))
 	state := restored.ModelStates["model"]
-	if !blocked || !next.Equal(at.Add(30*time.Minute)) || state.LastError == nil || state.LastError.HTTPStatus != 403 || state.Quota.Exceeded {
+	if !blocked || !next.Equal(at.Add(2*time.Minute)) || state.LastError == nil || state.LastError.HTTPStatus != 403 || state.Quota.Exceeded {
 		t.Fatalf("restored independent failure = %+v, blocked=%v, next=%v", state, blocked, next)
 	}
 }
