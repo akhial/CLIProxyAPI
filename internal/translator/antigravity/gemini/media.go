@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 )
@@ -83,12 +84,91 @@ func antigravityMediaMIMEType(media ojson.Result) string {
 	return media.Get("mime_type").String()
 }
 
+func isPlainAntigravityJSONString(value string) bool {
+	for i := 0; i < len(value); i++ {
+		b := value[i]
+		if b < 0x20 || b >= 0x80 || b == '"' || b == '\\' || b == '<' || b == '>' || b == '&' {
+			return false
+		}
+	}
+	return true
+}
+
+// isCanonicalAntigravityInlineDataPart reports whether part is already in the
+// canonical `{"inlineData":{"mimeType":"...","data":"..."}}` shape with a valid
+// MIME type and no snake_case aliases or extra fields that require rewriting.
+func isCanonicalAntigravityInlineDataPart(part ojson.Result) (string, bool) {
+	if !part.IsObject() {
+		return "", false
+	}
+	var inline ojson.Result
+	topKeys := 0
+	topValid := true
+	part.ForEach(func(key, val ojson.Result) bool {
+		topKeys++
+		if topKeys > 1 || key.Str != "inlineData" || !val.IsObject() {
+			topValid = false
+			return false
+		}
+		inline = val
+		return true
+	})
+	if !topValid || topKeys != 1 {
+		return "", false
+	}
+	var (
+		mimeType  string
+		mimeCount int
+		dataCount int
+		valid     = true
+	)
+	inline.ForEach(func(key, val ojson.Result) bool {
+		switch key.Str {
+		case "mimeType":
+			mimeCount++
+			if mimeCount > 1 || val.Type != ojson.String {
+				valid = false
+				return false
+			}
+			mimeType = val.Str
+		case "data":
+			dataCount++
+			if dataCount > 1 || val.Type != ojson.String || val.Str == "" {
+				valid = false
+				return false
+			}
+		default:
+			valid = false
+			return false
+		}
+		return true
+	})
+	if !valid || mimeCount != 1 || dataCount != 1 {
+		return "", false
+	}
+	if ValidateAntigravityMediaMIMEType(mimeType) != nil {
+		return "", false
+	}
+	return mimeType, true
+}
+
 // AntigravityInlineDataPart constructs an attachment without re-parsing its body.
 // MIME validation is separate so callers can distinguish invalid attachments
 // from content their source protocol cannot represent as inline data.
 func AntigravityInlineDataPart(mimeType, data string) []byte {
 	if data == "" {
 		return nil
+	}
+	if isPlainAntigravityJSONString(data) {
+		if mimeJSON, errMarshal := json.Marshal(mimeType); errMarshal == nil {
+			out := make([]byte, 0, len(`{"inlineData":{"mimeType":,"data":""}}`)+len(mimeJSON)+len(data))
+			out = append(out, `{"inlineData":{"mimeType":`...)
+			out = append(out, mimeJSON...)
+			out = append(out, `,"data":"`...)
+			out = append(out, data...)
+			out = append(out, `"}}`...)
+			return out
+		}
 	}
 	partDoc := ojson.NewDocString(`{"inlineData":{"mimeType":"","data":""}}`)
 	_ = partDoc.Set("inlineData.mimeType", mimeType)

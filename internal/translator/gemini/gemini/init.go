@@ -1,19 +1,17 @@
 package gemini
 
 import (
-	. "github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/translator"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
-// Register a no-op response translator and a request normalizer for Gemini→Gemini.
+// Register a model-only response translator and a request normalizer for Gemini→Gemini.
 // The request converter ensures missing or invalid roles are normalized to valid values.
 func init() {
-	translator.Register(
-		Gemini,
-		Gemini,
+	sdktranslator.Default().RegisterModelOnlyResponse(
+		sdktranslator.FormatGemini,
+		sdktranslator.FormatGemini,
 		ConvertGeminiRequestToGemini,
-		interfaces.TranslateResponse{
+		sdktranslator.ResponseTransform{
 			Stream:     PassthroughGeminiResponseStream,
 			NonStream:  PassthroughGeminiResponseNonStream,
 			TokenCount: GeminiTokenCount,

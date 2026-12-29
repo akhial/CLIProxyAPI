@@ -235,8 +235,40 @@ func antigravityDocEffectiveTargetIsClaude(doc *ojson.Doc, fallbackModel string)
 	if doc == nil {
 		return IsAntigravityAnthropicModel(fallbackModel)
 	}
+	return antigravityDocEffectiveTargetIsClaudeWithInfo(doc, fallbackModel, inspectAntigravityDocStructure(doc, false))
+}
+
+func antigravityDocEffectiveTargetIsClaudeWithInfo(doc *ojson.Doc, fallbackModel string, info antigravityDocStructure) bool {
+	if doc == nil {
+		return IsAntigravityAnthropicModel(fallbackModel)
+	}
 	hasDocModel := false
 	docHasClaude := false
+	if !info.malformed && !info.hasEscaped && info.topModelCount <= 1 && info.requestCount <= 1 && info.reqModelCount <= 1 {
+		if !info.rootIsObject {
+			return IsAntigravityAnthropicModel(fallbackModel)
+		}
+		if info.topModelCount == 1 {
+			if val := doc.Get("model"); val.Type == ojson.String && strings.TrimSpace(val.Str) != "" {
+				hasDocModel = true
+				if IsAntigravityAnthropicModel(val.Str) {
+					docHasClaude = true
+				}
+			}
+		}
+		if info.requestCount == 1 && info.firstRequestIsObj && info.reqModelCount == 1 {
+			if val := doc.Get("request.model"); val.Type == ojson.String && strings.TrimSpace(val.Str) != "" {
+				hasDocModel = true
+				if IsAntigravityAnthropicModel(val.Str) {
+					docHasClaude = true
+				}
+			}
+		}
+		if hasDocModel {
+			return docHasClaude
+		}
+		return IsAntigravityAnthropicModel(fallbackModel)
+	}
 	doc.Get("@this").ForEach(func(key, val ojson.Result) bool {
 		switch key.Str {
 		case "model":
@@ -280,7 +312,8 @@ func AntigravityRequestSignaturesOwnedForModel(ctx context.Context, doc *ojson.D
 	if doc == nil {
 		return true
 	}
-	isClaude := antigravityDocEffectiveTargetIsClaude(doc, modelName)
+	info := inspectAntigravityDocStructure(doc, false)
+	isClaude := antigravityDocEffectiveTargetIsClaudeWithInfo(doc, modelName, info)
 	seen := make(map[string]struct{})
 	owned := true
 	checkContent := func(content ojson.Result) bool {
@@ -325,6 +358,34 @@ func AntigravityRequestSignaturesOwnedForModel(ctx context.Context, doc *ojson.D
 			return checkContent(value)
 		}
 		return owned
+	}
+	if !info.malformed && !info.hasEscaped && info.requestCount <= 1 &&
+		info.reqContentsCount <= 1 && info.reqSysCamelCount <= 1 && info.reqSysSnakeCount <= 1 &&
+		info.topContentsCount <= 1 && info.topSysCamelCount <= 1 && info.topSysSnakeCount <= 1 {
+		if !info.rootIsObject {
+			return ctx.Err() == nil
+		}
+		if info.requestCount == 1 && info.firstRequestIsObj {
+			if owned && info.reqContentsCount == 1 && info.reqContentsIsArr {
+				checkField(ojson.Result{Str: "contents"}, doc.Get("request.contents"))
+			}
+			if owned && info.reqSysCamelCount == 1 && info.reqSysCamelIsObj {
+				checkField(ojson.Result{Str: "systemInstruction"}, doc.Get("request.systemInstruction"))
+			}
+			if owned && info.reqSysSnakeCount == 1 && info.reqSysSnakeIsObj {
+				checkField(ojson.Result{Str: "system_instruction"}, doc.Get("request.system_instruction"))
+			}
+		}
+		if owned && info.topContentsCount == 1 && info.topContentsIsArr {
+			checkField(ojson.Result{Str: "contents"}, doc.Get("contents"))
+		}
+		if owned && info.topSysCamelCount == 1 && info.topSysCamelIsObj {
+			checkField(ojson.Result{Str: "systemInstruction"}, doc.Get("systemInstruction"))
+		}
+		if owned && info.topSysSnakeCount == 1 && info.topSysSnakeIsObj {
+			checkField(ojson.Result{Str: "system_instruction"}, doc.Get("system_instruction"))
+		}
+		return owned && ctx.Err() == nil
 	}
 	doc.Get("@this").ForEach(func(key, value ojson.Result) bool {
 		if key.Str == "request" && value.IsObject() {
@@ -388,6 +449,36 @@ func ScrubForeignAntigravityThoughtSignaturesForScopeDoc(ctx context.Context, do
 		owned := cache.HasAntigravityCredentialSignatureContext(ctx, scope, sig)
 		ownedCache[sig] = owned
 		return owned
+	}
+
+	info := inspectAntigravityDocStructure(doc, false)
+	if !info.malformed && !info.hasEscaped && info.requestCount <= 1 &&
+		info.reqContentsCount <= 1 && info.reqSysCamelCount <= 1 && info.reqSysSnakeCount <= 1 &&
+		info.topContentsCount <= 1 && info.topSysCamelCount <= 1 && info.topSysSnakeCount <= 1 {
+		if !info.rootIsObject {
+			return
+		}
+		if info.requestCount == 1 && info.firstRequestIsObj {
+			if info.reqContentsCount == 1 && info.reqContentsIsArr {
+				scrubAntigravityContentsArrayDoc(doc, "request.contents", doc.Get("request.contents"), isClaude, forceFailover, isOwned)
+			}
+			if info.reqSysCamelCount == 1 && info.reqSysCamelIsObj {
+				scrubAntigravitySystemInstructionContentDoc(doc, "request.systemInstruction", doc.Get("request.systemInstruction"), isClaude, forceFailover, isOwned)
+			}
+			if info.reqSysSnakeCount == 1 && info.reqSysSnakeIsObj {
+				scrubAntigravitySystemInstructionContentDoc(doc, "request.system_instruction", doc.Get("request.system_instruction"), isClaude, forceFailover, isOwned)
+			}
+		}
+		if info.topContentsCount == 1 && info.topContentsIsArr {
+			scrubAntigravityContentsArrayDoc(doc, "contents", doc.Get("contents"), isClaude, forceFailover, isOwned)
+		}
+		if info.topSysCamelCount == 1 && info.topSysCamelIsObj {
+			scrubAntigravitySystemInstructionContentDoc(doc, "systemInstruction", doc.Get("systemInstruction"), isClaude, forceFailover, isOwned)
+		}
+		if info.topSysSnakeCount == 1 && info.topSysSnakeIsObj {
+			scrubAntigravitySystemInstructionContentDoc(doc, "system_instruction", doc.Get("system_instruction"), isClaude, forceFailover, isOwned)
+		}
+		return
 	}
 
 	root := doc.Get("@this")

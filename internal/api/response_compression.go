@@ -40,8 +40,12 @@ func responseCompressionMiddleware(cfg *config.Config) gin.HandlerFunc {
 		defer func() {
 			if recovered := recover(); recovered != nil {
 				// Discard uncommitted data so outer recovery can send a clean error.
-				if writer != nil && original.Written() {
-					writer.finish()
+				if writer != nil {
+					if original.Written() {
+						writer.finish()
+					} else {
+						writer.discard()
+					}
 				}
 				c.Writer = original
 				panic(recovered)
@@ -388,27 +392,45 @@ func (w *responseCompressionWriter) drain() error {
 	return w.writeErr
 }
 
+func (w *responseCompressionWriter) releaseCompressor() {
+	if w.compressor == nil {
+		return
+	}
+	// Drop the response writer reference before pooling the encoder, and fail later writes
+	// instead of sending them uncompressed under Content-Encoding.
+	compressor := w.compressor
+	w.compressor = nil
+	compressor.Reset(io.Discard)
+	if pool := responseCompressorPools[w.encoding]; pool != nil {
+		pool.Put(compressor)
+	}
+	if w.writeErr == nil {
+		w.writeErr = io.ErrClosedPipe
+	}
+}
+
+func (w *responseCompressionWriter) discard() {
+	w.buffer = bytes.Buffer{}
+	w.releaseCompressor()
+}
+
 func (w *responseCompressionWriter) finish() {
+	defer func() {
+		w.buffer = bytes.Buffer{}
+		w.releaseCompressor()
+	}()
 	w.decide(true, w.buffer.Len())
 	if errDrain := w.drain(); errDrain != nil {
 		log.Debugf("response compression final write failed: %v", errDrain)
 	}
-	if w.compressor != nil {
+	if w.compressor != nil && w.writeErr == nil {
 		if errClose := w.compressor.Close(); errClose != nil {
-			if w.writeErr != nil || errors.Is(errClose, context.Canceled) || errors.Is(errClose, net.ErrClosed) ||
+			if errors.Is(errClose, context.Canceled) || errors.Is(errClose, net.ErrClosed) ||
 				errors.Is(errClose, io.ErrClosedPipe) || errors.Is(errClose, syscall.EPIPE) || errors.Is(errClose, syscall.ECONNRESET) {
 				log.Debugf("response compression client disconnected: %v", errClose)
 			} else {
 				log.Errorf("close response compression encoder: %v", errClose)
 			}
-		}
-		// Drop the response writer reference before pooling the encoder, and fail later writes
-		// instead of sending them uncompressed under Content-Encoding.
-		w.compressor.Reset(io.Discard)
-		responseCompressorPools[w.encoding].Put(w.compressor)
-		w.compressor = nil
-		if w.writeErr == nil {
-			w.writeErr = io.ErrClosedPipe
 		}
 	}
 }

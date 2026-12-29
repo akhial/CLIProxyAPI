@@ -182,10 +182,11 @@ func (h *BaseAPIHandler) ExecuteStreamWithPreFTKeepAlive(
 		errs    <-chan *interfaces.ErrorMessage
 	}
 	bootstrapResult := make(chan streamBootstrapResult, 1)
-	go func() {
-		data, headers, errs := h.ExecuteStreamWithAuthManager(cliCtx, handlerType, modelName, rawJSON, alt)
+	go func(payload []byte) {
+		data, headers, errs := h.ExecuteStreamWithAuthManager(cliCtx, handlerType, modelName, payload, alt)
 		bootstrapResult <- streamBootstrapResult{data: data, headers: headers, errs: errs}
-	}()
+	}(rawJSON)
+	rawJSON = nil
 
 	for {
 		select {

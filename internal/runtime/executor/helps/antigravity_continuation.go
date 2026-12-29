@@ -277,7 +277,40 @@ func HasAntigravityWireContinuationTokenDoc(doc *ojson.Doc) bool {
 	if doc == nil || doc.Len() == 0 {
 		return false
 	}
-	root := util.ParseGJSONBytesNoCopy(doc.Bytes())
+	info := inspectAntigravityDocStructure(doc, false)
+	if !info.malformed && !info.hasEscaped && info.requestCount <= 1 {
+		if !info.rootIsObject {
+			return false
+		}
+		if info.requestCount == 1 && info.firstRequestIsObj {
+			if info.reqContCamelCount <= 1 && info.reqContSnakeCount <= 1 {
+				if info.reqContCamelCount == 1 {
+					if tok := doc.Get("request.continuationToken"); tok.Exists() && tok.Type == ojson.String && strings.TrimSpace(tok.Str) != "" {
+						return true
+					}
+				}
+				if info.reqContSnakeCount == 1 {
+					if tok := doc.Get("request.continuation_token"); tok.Exists() && tok.Type == ojson.String && strings.TrimSpace(tok.Str) != "" {
+						return true
+					}
+				}
+				return false
+			}
+		} else if info.topContCamelCount <= 1 && info.topContSnakeCount <= 1 {
+			if info.topContCamelCount == 1 {
+				if tok := doc.Get("continuationToken"); tok.Exists() && tok.Type == ojson.String && strings.TrimSpace(tok.Str) != "" {
+					return true
+				}
+			}
+			if info.topContSnakeCount == 1 {
+				if tok := doc.Get("continuation_token"); tok.Exists() && tok.Type == ojson.String && strings.TrimSpace(tok.Str) != "" {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	root := doc.Get("@this")
 	if !root.IsObject() {
 		return false
 	}
@@ -833,7 +866,46 @@ func ExtractAntigravityRequestContinuationTokenDoc(doc *ojson.Doc) string {
 	if doc == nil || doc.Len() == 0 {
 		return ""
 	}
-	return extractAntigravityRequestContinuationTokenResult(doc.Get("@this"))
+	info := inspectAntigravityDocStructure(doc, false)
+	if !info.malformed && !info.hasEscaped && info.requestCount <= 1 &&
+		info.reqContCamelCount <= 1 && info.reqContSnakeCount <= 1 &&
+		info.topContCamelCount <= 1 && info.topContSnakeCount <= 1 {
+		if !info.rootIsObject {
+			return ""
+		}
+		if info.requestCount == 1 && info.firstRequestIsObj {
+			if info.reqContCamelCount == 1 {
+				if tok := doc.Get("request.continuationToken"); tok.Exists() && tok.Type == ojson.String {
+					if trimmed := strings.TrimSpace(tok.Str); trimmed != "" {
+						return strings.Clone(trimmed)
+					}
+				}
+			}
+			if info.reqContSnakeCount == 1 {
+				if tok := doc.Get("request.continuation_token"); tok.Exists() && tok.Type == ojson.String {
+					if trimmed := strings.TrimSpace(tok.Str); trimmed != "" {
+						return strings.Clone(trimmed)
+					}
+				}
+			}
+		}
+		if info.topContCamelCount == 1 {
+			if tok := doc.Get("continuationToken"); tok.Exists() && tok.Type == ojson.String {
+				if trimmed := strings.TrimSpace(tok.Str); trimmed != "" {
+					return strings.Clone(trimmed)
+				}
+			}
+		}
+		if info.topContSnakeCount == 1 {
+			if tok := doc.Get("continuation_token"); tok.Exists() && tok.Type == ojson.String {
+				if trimmed := strings.TrimSpace(tok.Str); trimmed != "" {
+					return strings.Clone(trimmed)
+				}
+			}
+		}
+		return ""
+	}
+	return strings.Clone(extractAntigravityRequestContinuationTokenResult(doc.Get("@this")))
 }
 
 // AntigravityDocHasContents reports whether doc carries a non-empty contents
@@ -841,6 +913,20 @@ func ExtractAntigravityRequestContinuationTokenDoc(doc *ojson.Doc) string {
 // level-by-level first-wins lookup.
 func AntigravityDocHasContents(doc *ojson.Doc) bool {
 	if doc == nil || doc.Len() == 0 {
+		return false
+	}
+	info := inspectAntigravityDocStructure(doc, false)
+	if !info.malformed && !info.hasEscaped && info.requestCount <= 1 &&
+		info.reqContentsCount <= 1 && info.topContentsCount <= 1 {
+		if !info.rootIsObject {
+			return false
+		}
+		if info.requestCount == 1 && info.firstRequestIsObj && info.reqContentsCount == 1 && info.reqContentsIsArr && info.reqContentsNonEmpty {
+			return true
+		}
+		if info.topContentsCount == 1 && info.topContentsIsArr && info.topContentsNonEmpty {
+			return true
+		}
 		return false
 	}
 	root := doc.Get("@this")

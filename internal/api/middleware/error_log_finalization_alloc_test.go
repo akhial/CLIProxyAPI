@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -26,7 +27,7 @@ import (
 func TestErrorLogFinalizationAvoidsLargeIntermediateAllocations(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
-	const payloadSize = int(maxDeferredErrorRequestBodyBytes) + (2 << 20) // 34 MiB (> 32 MiB capture cap)
+	const payloadSize = int(maxDeferredErrorRequestBodyBytes) + (2 << 20) // exceeds deferred capture cap
 	const maxExtraErrorLogAlloc = 4 << 20                                 // 4 MiB margin vs ~64-96 MiB before streaming
 
 	payload := bytes.Repeat([]byte("a"), payloadSize)
@@ -151,9 +152,9 @@ func TestErrorLogFinalizationAvoidsLargeIntermediateAllocations(t *testing.T) {
 		"=== REQUEST INFO ===",
 		"Upstream Transport: http",
 		"=== REQUEST BODY ===",
-		"[REQUEST BODY TRUNCATED: captured first 33554432 bytes]",
+		fmt.Sprintf("[REQUEST BODY TRUNCATED: captured first %d bytes]", maxDeferredErrorRequestBodyBytes),
 		"=== API REQUEST 1 ===",
-		"[API REQUEST BODY TRUNCATED: captured first 33554432 bytes]",
+		fmt.Sprintf("[API REQUEST BODY TRUNCATED: captured first %d bytes]", logging.MaxDeferredAPIRequestBodyBytes),
 		"=== API REQUEST 2 ===",
 		"[API REQUEST BODY TRUNCATED: captured first 0 bytes]",
 		"=== API REQUEST 3 ===",

@@ -29,6 +29,7 @@ const (
 	codexResponsesWebsocketBetaHeaderValue = "responses_websockets=2026-02-06"
 	codexResponsesWebsocketIdleTimeout     = 5 * time.Minute
 	codexResponsesWebsocketHandshakeTO     = 30 * time.Second
+	codexResponsesWebsocketReadLimit       = 64 << 20
 )
 
 func (e *CodexWebsocketsExecutor) dialCodexWebsocket(ctx context.Context, auth *cliproxyauth.Auth, wsURL string, headers http.Header) (*websocket.Conn, *websocketConnectionCloser, *http.Response, error) {
@@ -44,6 +45,7 @@ func (e *CodexWebsocketsExecutor) dialCodexWebsocket(ctx context.Context, auth *
 	}
 	closer := newWebsocketConnectionCloser(conn)
 	if conn != nil {
+		conn.SetReadLimit(codexResponsesWebsocketReadLimit)
 		enabled := e.cfg == nil || e.cfg.Codex.WebsocketCompressionEnabled()
 		conn.EnableWriteCompression(enabled)
 		if enabled {
@@ -182,6 +184,21 @@ func codexWebsocketTurnEventID(err error, payload []byte) error {
 	}
 	withID := *turnErr
 	withID.EventID = strings.Clone(ojson.GetBytesNoCopy(payload, "event_id").String())
+	return &withID
+}
+
+// codexWebsocketTurnWithEventID attaches a pre-extracted event_id to a lost turn error
+// so callers do not need to retain the full request payload across a stream.
+func codexWebsocketTurnWithEventID(err error, eventID string) error {
+	if eventID == "" {
+		return err
+	}
+	var turnErr *cliproxyexecutor.UpstreamWebsocketTurnError
+	if !errors.As(err, &turnErr) || turnErr.EventID != "" {
+		return err
+	}
+	withID := *turnErr
+	withID.EventID = eventID
 	return &withID
 }
 

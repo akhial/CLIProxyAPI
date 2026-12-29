@@ -189,33 +189,90 @@ func replacePayloadTextDoc(doc *ojson.Doc, protocol, root string, rule *config.P
 		}
 	}
 	if pathTarget {
-		// Resolve against one pre-write view, with indexes relative to its raw text.
-		source := doc.Get("@this")
-		source.Index = 0
-		seen := make(map[int]struct{})
-		collectPathChange := func(text ojson.Result, steps []payloadReplacePathStep) {
-			// Computed strings can reuse a source offset without being source nodes.
-			if text.Type != ojson.String || !payloadReplaceSourceChild(source, text) {
-				return
-			}
-			// Snapshot offsets identify nodes without constructing write paths.
-			if _, exists := seen[text.Index]; exists {
-				return
-			}
-			original := text.String()
-			updated := replaceText(original)
-			if updated == original {
-				seen[text.Index] = struct{}{}
-				return
-			}
-			if writePath := payloadReplaceWritePath(steps); writePath != "" {
-				// Unwritable selections must not mask a later concrete path.
-				seen[text.Index] = struct{}{}
-				changes = append(changes, textChange{path: writePath, value: updated})
+		// Fast path: when all target paths are plain concrete paths, resolve each
+		// directly on doc without calling doc.Get("@this") (which forces full-doc flat()).
+		allPlain := true
+		for _, path := range rule.Target.Paths {
+			fullPath := buildPayloadPath(root, path)
+			if fullPath != "" && !isPlainPayloadReplacePath(fullPath) {
+				allPlain = false
+				break
 			}
 		}
-		for _, path := range rule.Target.Paths {
-			visitPayloadReplacePath(source, buildPayloadPath(root, path), collectPathChange)
+		if allPlain {
+			var seenPlain map[string]struct{}
+			if len(rule.Target.Paths) > 1 {
+				seenPlain = make(map[string]struct{}, len(rule.Target.Paths))
+			}
+			for _, path := range rule.Target.Paths {
+				fullPath := buildPayloadPath(root, path)
+				if fullPath == "" {
+					continue
+				}
+				if seenPlain != nil {
+					if _, exists := seenPlain[fullPath]; exists {
+						continue
+					}
+					seenPlain[fullPath] = struct{}{}
+				}
+				val := doc.Get(fullPath)
+				if val.Type != ojson.String {
+					continue
+				}
+				original := val.String()
+				updated := replaceText(original)
+				if updated != original {
+					changes = append(changes, textChange{path: fullPath, value: updated})
+				}
+			}
+		} else {
+			// When all target paths share a plain subtree prefix, scope the pre-write
+			// snapshot to that subtree so unrelated large fields are not flattened.
+			commonPrefix, subPaths := payloadReplaceCommonPlainPrefix(root, rule.Target.Paths)
+			var source ojson.Result
+			if commonPrefix != "" {
+				source = doc.Get(commonPrefix)
+				if !source.Exists() {
+					return false
+				}
+			} else {
+				source = doc.Get("@this")
+			}
+			source.Index = 0
+			seen := make(map[int]struct{})
+			collectPathChange := func(text ojson.Result, steps []payloadReplacePathStep) {
+				// Computed strings can reuse a source offset without being source nodes.
+				if text.Type != ojson.String || !payloadReplaceSourceChild(source, text) {
+					return
+				}
+				// Snapshot offsets identify nodes without constructing write paths.
+				if _, exists := seen[text.Index]; exists {
+					return
+				}
+				original := text.String()
+				updated := replaceText(original)
+				if updated == original {
+					seen[text.Index] = struct{}{}
+					return
+				}
+				if writePath := payloadReplaceWritePath(steps); writePath != "" {
+					// Unwritable selections must not mask a later concrete path.
+					seen[text.Index] = struct{}{}
+					if commonPrefix != "" {
+						writePath = commonPrefix + "." + writePath
+					}
+					changes = append(changes, textChange{path: writePath, value: updated})
+				}
+			}
+			if commonPrefix != "" {
+				for _, subPath := range subPaths {
+					visitPayloadReplacePath(source, subPath, collectPathChange)
+				}
+			} else {
+				for _, path := range rule.Target.Paths {
+					visitPayloadReplacePath(source, buildPayloadPath(root, path), collectPathChange)
+				}
+			}
 		}
 	} else {
 		position := 0
@@ -271,4 +328,101 @@ func replacePayloadTextDoc(doc *ojson.Doc, protocol, root string, rule *config.P
 		noteWrite(change.path)
 	}
 	return mutated
+}
+
+// isPlainReplacePathSegment reports whether seg is a literal object key or
+// canonical non-negative integer array index with no query, wildcard, modifier,
+// escape, or special gjson/ojson syntax.
+func isPlainReplacePathSegment(seg string) bool {
+	if seg == "" || seg[0] == '-' {
+		return false
+	}
+	allDigits := true
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if c < '0' || c > '9' {
+			allDigits = false
+		}
+		switch c {
+		case '*', '?', '#', '@', '|', '!', '[', '{', '\\', ':', '(', ')', '~', '=', '<', '>', '%', '"', '\'':
+			return false
+		}
+	}
+	if allDigits && len(seg) > 1 && seg[0] == '0' {
+		return false
+	}
+	return true
+}
+
+// isPlainPayloadReplacePath reports whether fullPath consists solely of plain
+// dot-separated segments that doc.Get and doc.Set can address directly.
+func isPlainPayloadReplacePath(fullPath string) bool {
+	if fullPath == "" {
+		return false
+	}
+	for {
+		dot := strings.IndexByte(fullPath, '.')
+		if dot < 0 {
+			return isPlainReplacePathSegment(fullPath)
+		}
+		if !isPlainReplacePathSegment(fullPath[:dot]) {
+			return false
+		}
+		fullPath = fullPath[dot+1:]
+	}
+}
+
+// payloadReplaceCommonPlainPrefix finds the longest shared leading sequence of
+// plain segments across all non-empty target paths, leaving a non-empty suffix
+// for every path and never splitting before a modifier or pipe expression.
+func payloadReplaceCommonPlainPrefix(root string, paths []string) (string, []string) {
+	var common []string
+	allParts := make([][]string, 0, len(paths))
+	for _, path := range paths {
+		fullPath := buildPayloadPath(root, path)
+		if fullPath == "" {
+			continue
+		}
+		if strings.ContainsRune(fullPath, '|') {
+			return "", nil
+		}
+		parts := splitPayloadRulePath(fullPath)
+		if len(parts) < 2 {
+			return "", nil
+		}
+		plainCount := 0
+		for plainCount < len(parts)-1 && isPlainReplacePathSegment(parts[plainCount]) {
+			plainCount++
+		}
+		// Do not peel a segment immediately preceding a modifier like @this/@keys/@reverse.
+		if plainCount > 0 && strings.HasPrefix(parts[plainCount], "@") {
+			plainCount--
+		}
+		if plainCount == 0 {
+			return "", nil
+		}
+		if common == nil {
+			common = parts[:plainCount]
+		} else {
+			limit := min(len(common), plainCount)
+			matched := 0
+			for matched < limit && common[matched] == parts[matched] {
+				matched++
+			}
+			common = common[:matched]
+			if len(common) == 0 {
+				return "", nil
+			}
+		}
+		allParts = append(allParts, parts)
+	}
+	if len(common) == 0 || len(allParts) == 0 {
+		return "", nil
+	}
+	prefix := strings.Join(common, ".")
+	subPaths := make([]string, len(allParts))
+	for i, parts := range allParts {
+		subPaths[i] = strings.Join(parts[len(common):], ".")
+	}
+	return prefix, subPaths
 }

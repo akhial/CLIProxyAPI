@@ -72,6 +72,14 @@ func withAntigravityRequestOptions(ctx context.Context, opts cliproxyexecutor.Op
 	})
 }
 
+func withAntigravityRequestOptionsWithoutPayload(ctx context.Context, reqOpts antigravityRequestOptions) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqOpts.executorOptions = cliproxyexecutor.Options{}
+	return context.WithValue(ctx, antigravityRequestOptionsContextKey{}, reqOpts)
+}
+
 func antigravityRequestOptionsFromContext(ctx context.Context) antigravityRequestOptions {
 	if ctx == nil {
 		return antigravityRequestOptions{}
@@ -231,22 +239,31 @@ func (e *AntigravityExecutor) prepareAntigravityRequest(ctx context.Context, aut
 				return errMedia
 			}
 		}
+		needsOriginalTranslated, _ := helps.NeedsOriginalPayloadSnapshot(e.cfg, e.Identifier(), model.ID, to.String(), req, opts, credential, baseModel)
 		if !countTokens && (from == sdktranslator.FormatGemini || from == sdktranslator.FormatAntigravity) {
 			if compact, ok := helps.BuildCompactAntigravityContinuationPayload(original, model.ID); ok {
 				prepared.translated = compact
-				prepared.originalTranslated = append([]byte(nil), compact...)
+				if needsOriginalTranslated {
+					prepared.originalTranslated = append([]byte(nil), compact...)
+				} else {
+					prepared.originalTranslated = nil
+				}
 				return nil
 			}
 		}
 		translateCtx = helps.WithPayloadRequestPath(translateCtx, helps.PayloadRequestPath(opts))
 		envelope := sdktranslator.RequestEnvelope{Format: from, Model: model.ID, Body: original, Stream: stream, ModelInfo: model.TranslationModelInfo(req, baseModel, from)}
-		if countTokens {
+		if countTokens || !needsOriginalTranslated {
 			translated := helps.TranslateRequestEnvelopeWithCodexMultiAgentV2(translateCtx, opts.Headers, e.cfg, from, to, envelope)
 			if translated.Err != nil {
 				return translated.Err
 			}
 			prepared.translated = translated.Body
-			prepared.originalTranslated = append([]byte(nil), translated.Body...)
+			if needsOriginalTranslated {
+				prepared.originalTranslated = append([]byte(nil), translated.Body...)
+			} else {
+				prepared.originalTranslated = nil
+			}
 			return nil
 		}
 		var errTranslate error
@@ -809,7 +826,7 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 			modelName = selection.ID
 		}
 	}
-	isAgent := geminiToAntigravityDocForAuthWithACP(doc, selection, projectID, auth, reqOpts.preserveSafetySettings, reqOpts.crossAccountFailover, e.cfg != nil && e.cfg.Antigravity.StrictHubEnvelope, acpMeta, derivedSessionIDs...)
+	isAgent := geminiToAntigravityDocForAuthWithACPOptions(doc, selection, projectID, auth, reqOpts.preserveSafetySettings, reqOpts.crossAccountFailover, e.cfg != nil && e.cfg.Antigravity.StrictHubEnvelope, acpMeta, false, derivedSessionIDs...)
 	// Native agy serializes its checkpoint (title) and image_gen requests in
 	// the agent key order.
 	isAgent = isAgent || acpMeta.IsTitle || acpMeta.IsImage
@@ -927,15 +944,19 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		helps.CanonicalizeAntigravityAICodeRequestDoc(doc)
 	}
 	var unfinalizedBase []byte
-	if captureUnfinalizedBase || useAICode {
+	if useAICode {
 		// Snapshot the pure v1internal payload BEFORE staging v1alpha-only fields
 		// and BEFORE FinalizePayloadDoc so continuation leg 2+ and same-request
 		// v1internal fallback never leak v1alpha fields (parent, entitlement,
 		// aicode) and apply user payload rules exactly once as their final barrier.
-		baseDoc := ojson.NewDoc(doc.Bytes())
-		helps.HoistAntigravityAICodeInitialCreditsDoc(baseDoc)
-		helps.StripAntigravityAICodeOnlyFieldsDoc(baseDoc)
-		unfinalizedBase = baseDoc.Bytes()
+		if docHasAntigravityAICodeOnlyFields(doc) {
+			baseDoc := ojson.NewDoc(doc.Bytes())
+			helps.HoistAntigravityAICodeInitialCreditsDoc(baseDoc)
+			helps.StripAntigravityAICodeOnlyFieldsDoc(baseDoc)
+			unfinalizedBase = baseDoc.Bytes()
+		} else {
+			unfinalizedBase = doc.Bytes()
+		}
 	}
 
 	var (
@@ -985,6 +1006,12 @@ func (e *AntigravityExecutor) buildRequestForModelDocRouted(
 		// request.aicode.
 		helps.HoistAntigravityAICodeInitialCreditsDoc(doc)
 		helps.StripAntigravityAICodeOnlyFieldsDoc(doc)
+		if captureUnfinalizedBase {
+			// Snapshot the pure v1internal payload once directly from doc after
+			// hoisting/stripping v1alpha-only fields and before staging credits or
+			// running FinalizePayloadDoc.
+			unfinalizedBase = doc.Bytes()
+		}
 		if resolvedV1Exp == "" && helps.AntigravityDocHasInitialPaidCredits(doc) {
 			if defaultExp != "" {
 				resolvedV1Exp = defaultExp
@@ -2057,11 +2084,29 @@ func geminiToAntigravityDocForAuthWithFailover(doc *ojson.Doc, selection cliprox
 	return geminiToAntigravityDocForAuthWithACP(doc, selection, projectID, auth, preserveSafetySettings, crossAccountFailover, strict, helps.AntigravityACPRequestMeta{}, derivedSessionIDs...)
 }
 
-func geminiToAntigravityDocForAuthWithACP(doc *ojson.Doc, selection cliproxyauth.AntigravityModelSelection, projectID string, auth *cliproxyauth.Auth, preserveSafetySettings, crossAccountFailover, strict bool, acpMeta helps.AntigravityACPRequestMeta, derivedSessionIDs ...string) bool {
+func docHasAntigravityAICodeOnlyFields(doc *ojson.Doc) bool {
 	if doc == nil {
 		return false
 	}
-	helps.DeduplicateAntigravityPayloadObjectKeysDoc(doc)
+	for _, path := range []string{"parent", "request.parent", "entitlement", "request.entitlement", "aicode", "request.aicode"} {
+		if doc.Get(path).Exists() {
+			return true
+		}
+	}
+	return false
+}
+
+func geminiToAntigravityDocForAuthWithACP(doc *ojson.Doc, selection cliproxyauth.AntigravityModelSelection, projectID string, auth *cliproxyauth.Auth, preserveSafetySettings, crossAccountFailover, strict bool, acpMeta helps.AntigravityACPRequestMeta, derivedSessionIDs ...string) bool {
+	return geminiToAntigravityDocForAuthWithACPOptions(doc, selection, projectID, auth, preserveSafetySettings, crossAccountFailover, strict, acpMeta, true, derivedSessionIDs...)
+}
+
+func geminiToAntigravityDocForAuthWithACPOptions(doc *ojson.Doc, selection cliproxyauth.AntigravityModelSelection, projectID string, auth *cliproxyauth.Auth, preserveSafetySettings, crossAccountFailover, strict bool, acpMeta helps.AntigravityACPRequestMeta, deduplicateKeys bool, derivedSessionIDs ...string) bool {
+	if doc == nil {
+		return false
+	}
+	if deduplicateKeys {
+		helps.DeduplicateAntigravityPayloadObjectKeysDoc(doc)
+	}
 	modelName := selection.ID
 	helps.SetStringIfDifferentDoc(doc, "model", modelName)
 	helps.SetStringIfDifferentDoc(doc, "userAgent", "antigravity")

@@ -19,7 +19,7 @@ import (
 
 const (
 	// MaxDeferredAPIRequestBodyBytes bounds total deferred upstream request bodies per HTTP request.
-	MaxDeferredAPIRequestBodyBytes = 32 << 20 // 32 MiB
+	MaxDeferredAPIRequestBodyBytes = 512 << 10 // 512 KiB
 	// MaxDeferredAPIResponseBodyBytes bounds each upstream attempt's deferred response body.
 	MaxDeferredAPIResponseBodyBytes = 64 << 10 // 64 KiB
 	// MaxDeferredAPIResponseHeaderBytes bounds cloned response headers per upstream attempt.

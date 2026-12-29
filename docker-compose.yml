@@ -15,6 +15,9 @@ services:
     environment:
       DEPLOY: ${DEPLOY:-}
       TZ: ${TZ:-Asia/Shanghai}
+      GOGC: ${GOGC:-60}
+      GOMEMLIMIT: ${GOMEMLIMIT:-}
+      MALLOC_ARENA_MAX: ${MALLOC_ARENA_MAX:-2}
     ports:
       - "8317:8317"
       - "8085:8085"

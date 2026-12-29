@@ -22,6 +22,8 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+const codexDuplexMaxPendingCreateBytes = 32 << 20
+
 // codexDuplexConnectionError keeps a connection failure from cooling the shared
 // credential. The socket still fails visibly; no reconnect or replay is attempted.
 // Auth/quota failures from the initial handshake retain the normal policy.
@@ -43,6 +45,13 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	initialReporter *helps.UsageReporter, effortUpdate string, headers http.Header, unlock func(),
 ) *cliproxyexecutor.StreamResult {
 	streamCtx, cancel := context.WithCancel(ctx)
+	req.Payload = nil
+	opts.OriginalRequest = nil
+	initialModel := ""
+	if initial != nil {
+		initialModel = strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(initial.originalPayload, "model").String()))
+		initial.compactForDuplexAfterWrite()
+	}
 	// Duplex successors bypass dispatch, including automatic steering responses.
 	// Reader usage reporting uses ctx so post-cancel failure publishing still has
 	// request metadata; writer-side local HTTP calls derive from streamCtx so an
@@ -96,6 +105,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 		responseOrder = append(responseOrder, id)
 		if len(responseOrder) > 16 {
 			delete(responseSettings, responseOrder[0])
+			responseOrder[0] = ""
 			responseOrder = responseOrder[1:]
 		}
 	}
@@ -146,6 +156,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	inputReady := make(chan struct{})
 	writerDone := make(chan struct{})
 	var pendingCreates [][]byte
+	pendingCreateBytes := 0
 	// Only the writer mutates this; the loss path reads it after joining writerDone.
 	// A message the writer took from input but neither sent nor queued was never written.
 	var consumedPayload []byte
@@ -213,10 +224,6 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				"Previous response is not available on this websocket; resend the full conversation input without previous_response_id",
 				eventID,
 			)
-		}
-		initialModel := ""
-		if initial != nil {
-			initialModel = strings.TrimSpace(ojson.GetBytesNoCopy(initial.originalPayload, "model").String())
 		}
 		boundModel := helps.PayloadRequestedModel(opts, initialModel)
 		if boundModel == "" {
@@ -616,6 +623,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				return false
 			}
 			payload = frameCodexWebsocketRequestBody(prepared.clientBody)
+			prepared.compactForDuplexAfterWrite()
 			metadataMu.Lock()
 			if len(pending) >= 16 {
 				metadataMu.Unlock()
@@ -649,7 +657,12 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 		flushPendingCreates := func() bool {
 			for len(pendingCreates) > 0 && readyForCreate() {
 				item := pendingCreates[0]
+				pendingCreates[0] = nil
 				pendingCreates = pendingCreates[1:]
+				pendingCreateBytes -= len(item)
+				if pendingCreateBytes < 0 {
+					pendingCreateBytes = 0
+				}
 				consumedPayload = item
 				if !processCreatePayload(item) {
 					return false
@@ -813,11 +826,12 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 							return
 						}
 					} else {
-						if len(pendingCreates) >= 16 {
+						if len(pendingCreates) >= 16 || pendingCreateBytes+len(payload) > codexDuplexMaxPendingCreateBytes {
 							fail(fmt.Errorf("too many outstanding response.create requests"))
 							return
 						}
 						pendingCreates = append(pendingCreates, payload)
+						pendingCreateBytes += len(payload)
 						consumedPayload = nil
 					}
 					continue
@@ -880,7 +894,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 						idle := !firstResponse && !responseActive && len(pending) == 0 && len(unacknowledgedSteers) == 0 && len(acceptedSteers) == 0 && len(pendingCreates) == 0 && len(consumedPayload) == 0
 						turnErr := &cliproxyexecutor.UpstreamWebsocketTurnError{Cause: errRead, Idle: idle}
 						if firstResponse || responseActive {
-							turnErr.EventID = strings.Clone(ojson.GetBytesNoCopy(current.originalPayload, "event_id").String())
+							turnErr.EventID = current.turnEventID()
 						}
 						abandon := func(payload []byte, notSent bool) {
 							if eventID := strings.Clone(ojson.GetBytesNoCopy(payload, "event_id").String()); eventID != "" {
@@ -889,7 +903,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 						}
 						for _, prepared := range pending {
 							if !(firstResponse && prepared == initial) { // the initial create owns the turn error
-								abandon(prepared.originalPayload, false)
+								if eventID := prepared.turnEventID(); eventID != "" {
+									turnErr.Abandoned = append(turnErr.Abandoned, &cliproxyexecutor.UpstreamWebsocketTurnError{EventID: eventID})
+								}
 							}
 						}
 						for _, steer := range unacknowledgedSteers {
@@ -985,7 +1001,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				automatic := !firstResponse && len(pending) == 0
 				automaticActive = automatic
 				if len(pending) > 0 {
-					current, pending = pending[0], pending[1:]
+					current = pending[0]
+					pending[0] = nil
+					pending = pending[1:]
 				}
 				responseID = createdResponseID
 				latestTurnResponseID = createdResponseID
@@ -993,7 +1011,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				// unconfigured instructions for explicit rebuilds. Drop history and credentials.
 				// In-flight steering pins its parent's settings independently of this window.
 				snapshot := *current
-				snapshot.originalPayload, snapshot.wsHeaders = nil, nil
+				snapshot.originalPayload, snapshot.wsHeaders, snapshot.eventID = nil, nil, ""
 				snapshotDoc := ojson.NewDoc([]byte("{}"))
 				if reasoning := ojson.GetBytesNoCopy(current.clientBody, "reasoning"); reasoning.Exists() {
 					_ = snapshotDoc.SetRawBytes("reasoning", []byte(reasoning.Raw))
@@ -1103,7 +1121,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				currentFailure := failedID != "" && failedID == responseID
 				ambiguous := failedID == "" && ((len(pending) > 0 && responseActive) || len(unacknowledgedSteers) > 0)
 				if len(pending) > 0 && !currentFailure && !ambiguous {
-					eventPrepared, pending = pending[0], pending[1:]
+					eventPrepared = pending[0]
+					pending[0] = nil
+					pending = pending[1:]
 					eventReporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
 					eventReporter.Upstream.ObserveWebsocket(initial.wsURL)
 					eventReporter.SetCodexWebsocketMetadata(eventPrepared.clientBody)
@@ -1158,6 +1178,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				}
 			}
 			if eventType == "response.output_item.done" {
+				if outputItems == nil {
+					outputItems = make(map[int64][]byte)
+				}
 				collectCodexOutputItemDone(payload, outputItems, &outputFallback)
 			}
 			if isCodexTerminalEventType(eventType) {
@@ -1201,7 +1224,17 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				} else {
 					reporter.EnsurePublished(ctx)
 				}
-				publishCodexImageToolUsageWithOutputItems(ctx, reporter, current.clientBody, payload, outputItems, outputFallback)
+				if current.hasImageMetadata {
+					if detail, ok := helps.ParseCodexImageToolUsageWithOutputItems(nil, payload, outputItems, outputFallback); ok {
+						detail.RequestedImageDetails = current.imageDetails
+						reporter.EnsurePublished(ctx)
+						reporter.PublishAdditionalModel(ctx, current.imageModel, detail)
+					}
+				} else {
+					publishCodexImageToolUsageWithOutputItems(ctx, reporter, current.clientBody, payload, outputItems, outputFallback)
+				}
+				outputItems = nil
+				outputFallback = nil
 				if e.duplexStateObserver != nil {
 					e.duplexStateObserver("terminal_pending", false)
 				}

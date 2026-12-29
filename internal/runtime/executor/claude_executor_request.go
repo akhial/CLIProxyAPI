@@ -2079,11 +2079,12 @@ func applyClaudeHeadersWithDeviceProfile(
 func doClaudeUpstreamRequest(client *http.Client, req *http.Request, body []byte, cfg *config.Config) (*http.Response, error) {
 	applyClaudeWireHeaderCasing(req)
 	cliproxyexecutor.MarkUpstreamAttempt(req.Context())
+	streamClient := helps.StreamRequestClient{Client: client}
 	compressedReq := helps.CompressClaudeRequest(req, body, cfg)
 	if compressedReq == nil {
-		return client.Do(req)
+		return streamClient.Do(req)
 	}
-	resp, errDo := client.Do(compressedReq)
+	resp, errDo := streamClient.Do(compressedReq)
 	if errDo != nil || !helps.ClaudeRejectedRequestEncoding(resp) {
 		return resp, errDo
 	}
@@ -2092,7 +2093,7 @@ func doClaudeUpstreamRequest(client *http.Client, req *http.Request, body []byte
 			log.Errorf("claude executor: close rejected compressed response body error: %v", errClose)
 		}
 	}
-	return client.Do(req)
+	return streamClient.Do(req)
 }
 
 // claudeWireHeaderCasing maps Go's canonical header name to the exact casing

@@ -189,15 +189,22 @@ func (s *Store) Upload(c *gin.Context) {
 		return
 	}
 	// Trim the read buffer to its exact size when the transient copy fits the
-	// budget; otherwise keep it and account its full capacity.
-	if cap(data) > len(data) && s.reserveExtra(owner, int64(len(data))) {
-		exact := make([]byte, len(data))
-		copy(exact, data)
-		data = exact
-		s.releaseExtra(owner, int64(len(data)))
+	// budget; otherwise keep the read buffer and preserve the full reservation
+	// in quota accounting so callers cannot exceed memory limits.
+	accountedSize := int64(cap(data))
+	if cap(data) > len(data) {
+		if s.reserveExtra(owner, int64(len(data))) {
+			exact := make([]byte, len(data))
+			copy(exact, data)
+			data = exact
+			accountedSize = int64(len(data))
+			s.releaseExtra(owner, int64(len(data)))
+		} else if reserved > accountedSize {
+			accountedSize = reserved
+		}
 	}
 
-	id, entry, ok := s.commit(owner, data, sanitizeFilename(filename), reserved)
+	id, entry, ok := s.commit(owner, data, sanitizeFilename(filename), reserved, accountedSize)
 	if !ok {
 		writeError(c, http.StatusServiceUnavailable, "server_error", "video_storage_full", "", "Temporary video storage is full; retry later")
 		return
@@ -286,10 +293,19 @@ func readUpload(mr *multipart.Reader, reserved, maxFile int64) (data []byte, fil
 	return data, filename, purpose, 0, ""
 }
 
-// readPartLimited reads at most limit bytes into a single pre-sized buffer, so
-// memory never exceeds the reservation made for it.
+const readPartInitialCap int64 = 64 << 10
+
+// readPartLimited reads at most limit bytes into a growing buffer capped at
+// limit, avoiding eager maxFile-sized allocations for small unknown-length uploads.
 func readPartLimited(r io.Reader, limit int64) ([]byte, error) {
-	buf := make([]byte, 0, limit)
+	if limit < 0 {
+		return nil, errTooLarge
+	}
+	initCap := limit
+	if initCap > readPartInitialCap {
+		initCap = readPartInitialCap
+	}
+	buf := make([]byte, 0, initCap)
 	for {
 		if int64(len(buf)) == limit {
 			// Probe for one more byte without growing the buffer.
@@ -302,6 +318,18 @@ func readPartLimited(r io.Reader, limit int64) ([]byte, error) {
 				return buf, nil
 			}
 			return nil, err
+		}
+		if len(buf) == cap(buf) {
+			nextCap := int64(cap(buf)) * 2
+			if nextCap < readPartInitialCap {
+				nextCap = readPartInitialCap
+			}
+			if nextCap > limit {
+				nextCap = limit
+			}
+			grown := make([]byte, len(buf), nextCap)
+			copy(grown, buf)
+			buf = grown
 		}
 		n, err := r.Read(buf[len(buf):cap(buf)])
 		buf = buf[:len(buf)+n]
@@ -417,8 +445,8 @@ func (s *Store) chargeLocked(owner [sha256.Size]byte, bytes int64, files int) {
 	}
 }
 
-// commit converts a reservation into a stored file of the exact size.
-func (s *Store) commit(owner [sha256.Size]byte, data []byte, filename string, reserved int64) (string, *storedFile, bool) {
+// commit converts a reservation into a stored file with the accounted byte size.
+func (s *Store) commit(owner [sha256.Size]byte, data []byte, filename string, reserved, accountedSize int64) (string, *storedFile, bool) {
 	id, errID := newFileID()
 	if errID != nil {
 		log.Errorf("codexvideo: generate file id: %v", errID)
@@ -434,7 +462,10 @@ func (s *Store) commit(owner [sha256.Size]byte, data []byte, filename string, re
 	if _, exists := s.files[id]; exists {
 		return "", nil, false
 	}
-	entry := &storedFile{owner: owner, data: data, size: int64(cap(data)), filename: filename, created: now, expires: now.Add(s.ttl)}
+	if accountedSize < int64(cap(data)) {
+		accountedSize = int64(cap(data))
+	}
+	entry := &storedFile{owner: owner, data: data, size: accountedSize, filename: filename, created: now, expires: now.Add(s.ttl)}
 	s.files[id] = entry
 	// The reservation's file slot becomes the stored file's slot.
 	s.pending--

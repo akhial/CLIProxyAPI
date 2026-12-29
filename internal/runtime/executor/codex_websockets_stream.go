@@ -13,8 +13,10 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 )
@@ -337,6 +339,20 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 		return e.streamCodexDuplex(ctx, auth, req, opts, sess, conn, readCh, input, prepared, reporter, effortUpdate, upstreamHeaders, unlockStreamSession), nil
 	}
 
+	downstreamWS := cliproxyexecutor.DownstreamWebsocket(ctx)
+	reqModel := req.Model
+	requestEventID := prepared.turnEventID()
+	sessionReceipt := prepared.sessionReceipt
+	prepared.originalPayload = nil
+	prepared.clientBody = nil
+	prepared.wsHeaders = nil
+	prepared = nil
+	wsReqBody = nil
+	wsReqLog = helps.UpstreamRequestLog{}
+	wsHeaders = nil
+	req.Payload = nil
+	opts.OriginalRequest = nil
+
 	buffering := e.cfg != nil && e.cfg.Codex.StreamBootstrapBuffering
 	var bootstrapTimeout time.Duration
 	var bootstrapStart time.Time
@@ -346,8 +362,46 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 		bootstrapStart = nowCodexBootstrap()
 	}
 
-	claudeInputTokens := helps.NewClaudeInputTokenState(from, to, responseFormat, originalPayload)
+	var claudeInputTokens *helps.ClaudeInputTokenState
+	if responseFormat == sdktranslator.FormatClaude {
+		claudeInputTokens = helps.NewClaudeInputTokenState(from, to, responseFormat, originalPayload)
+	}
+	streamModel := reqModel
+	var modelOnly sdktranslator.ResponseStreamTransform
+	if !downstreamWS && from == sdktranslator.FormatOpenAIResponse && responseFormat == from {
+		modelOnly = sdktranslator.Default().ModelOnlyStream(to, responseFormat)
+	}
+	var imageModel string
+	var imageDetails *usage.ImageDetails
+	usePrecomputedImageMeta := downstreamWS || modelOnly != nil
+	if usePrecomputedImageMeta {
+		if requested := translatorcommon.RequestModelName(originalPayload, clientBody); requested != "" {
+			streamModel = requested
+		}
+		imageModel = codexImageGenerationToolModel(clientBody)
+		imageDetails = helps.ParseRequestImageDetails(clientBody)
+		originalPayload = nil
+		clientBody = nil
+	}
 	var param any
+	translate := func(line []byte) [][]byte {
+		if modelOnly != nil {
+			chunks := modelOnly(ctx, streamModel, nil, nil, line, &param)
+			return claudeInputTokens.FinalizeTranslatedUsage(ctx, responseFormat, chunks, &param)
+		}
+		return helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, streamModel, originalPayload, clientBody, line, &param, claudeInputTokens)
+	}
+	publishImageUsage := func(completedPayload []byte, itemsByIndex map[int64][]byte, fallback [][]byte) {
+		if !usePrecomputedImageMeta {
+			publishCodexImageToolUsageWithOutputItems(ctx, reporter, clientBody, completedPayload, itemsByIndex, fallback)
+			return
+		}
+		if detail, ok := helps.ParseCodexImageToolUsageWithOutputItems(nil, completedPayload, itemsByIndex, fallback); ok {
+			detail.RequestedImageDetails = imageDetails
+			reporter.EnsurePublished(ctx)
+			reporter.PublishAdditionalModel(ctx, imageModel, detail)
+		}
+	}
 	outputItemsByIndex := make(map[int64][]byte)
 	var outputItemsFallback [][]byte
 
@@ -382,7 +436,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			}
 			msgType, payload, errRead := readCodexWebsocketMessage(ctx, sess, conn, readCh)
 			if errRead != nil {
-				mappedErr := codexWebsocketTurnEventID(mapCodexWebsocketReadError(errRead), originalPayload)
+				mappedErr := codexWebsocketTurnWithEventID(mapCodexWebsocketReadError(errRead), requestEventID)
 				if sess != nil {
 					e.invalidateUpstreamConn(sess, conn, "read_error", mappedErr)
 					sess.clearActive(conn, readCh)
@@ -450,7 +504,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			}
 			observeCodexTokenEvent(reporter, payload)
 			helps.AppendCodexAPIWebsocketResponse(ctx, e.cfg, payload)
-			helps.EmitWebSocketResponseEvent(ctx, opts, auth, e.Identifier(), req.Model, payload)
+			helps.EmitWebSocketResponseEvent(ctx, opts, auth, e.Identifier(), reqModel, payload)
 			payload = helps.RestoreCodexMultiAgentV2Response(payload, restoreMultiAgentV2)
 
 			if wsErr, ok := parseCodexWebsocketErrorWithCooling(payload, e.modelLevelCooling()); ok {
@@ -549,7 +603,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				break
 			}
 
-			prepared.sessionReceipt.Observe(payload)
+			sessionReceipt.Observe(payload)
 			eventType := ojson.GetBytesNoCopy(payload, "type").String()
 			isTerminalEvent := eventType == "response.completed" || eventType == "response.done" || eventType == "response.incomplete" || eventType == "response.failed" || eventType == "error"
 			if helps.HasMeaningfulCodexOutputDelta(payload) {
@@ -587,11 +641,13 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				} else {
 					reporter.EnsurePublished(ctx)
 				}
-				publishCodexImageToolUsageWithOutputItems(ctx, reporter, clientBody, completedPayload, outputItemsByIndex, outputItemsFallback)
+				publishImageUsage(completedPayload, outputItemsByIndex, outputItemsFallback)
+				outputItemsByIndex = nil
+				outputItemsFallback = nil
 			}
 
 			var currentChunks [][]byte
-			if cliproxyexecutor.DownstreamWebsocket(ctx) {
+			if downstreamWS {
 				if eventType == "response.completed" || eventType == "response.done" || eventType == "response.incomplete" {
 					payload = completedPayload
 				}
@@ -603,7 +659,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 					payload = completedPayload
 				}
 				line := encodeCodexWebsocketAsSSE(payload)
-				currentChunks = helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, originalPayload, clientBody, line, &param, claudeInputTokens)
+				currentChunks = translate(line)
 			}
 
 			// !isTerminalEvent is redundant against the closed allow-list, which admits no terminal
@@ -752,7 +808,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 					_ = send(cliproxyexecutor.StreamChunk{Err: ctx.Err()})
 					return
 				}
-				mappedErr := codexWebsocketTurnEventID(mapCodexWebsocketReadError(errRead), originalPayload)
+				mappedErr := codexWebsocketTurnWithEventID(mapCodexWebsocketReadError(errRead), requestEventID)
 				terminateReason = "read_error"
 				terminateErr = mappedErr
 				helps.RecordAPIWebsocketError(ctx, e.cfg, "read", mappedErr)
@@ -782,7 +838,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			}
 			observeCodexTokenEvent(reporter, payload)
 			helps.AppendCodexAPIWebsocketResponse(ctx, e.cfg, payload)
-			helps.EmitWebSocketResponseEvent(ctx, opts, auth, e.Identifier(), req.Model, payload)
+			helps.EmitWebSocketResponseEvent(ctx, opts, auth, e.Identifier(), reqModel, payload)
 			payload = helps.RestoreCodexMultiAgentV2Response(payload, restoreMultiAgentV2)
 
 			if wsErr, ok := parseCodexWebsocketErrorWithCooling(payload, e.modelLevelCooling()); ok {
@@ -845,7 +901,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				return
 			}
 
-			prepared.sessionReceipt.Observe(payload)
+			sessionReceipt.Observe(payload)
 			eventType := ojson.GetBytesNoCopy(payload, "type").String()
 			isTerminalEvent := eventType == "response.completed" || eventType == "response.done" || eventType == "response.incomplete" || eventType == "response.failed" || eventType == "error"
 			if helps.HasMeaningfulCodexOutputDelta(payload) {
@@ -865,6 +921,9 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				return
 			}
 			if eventType == "response.output_item.done" {
+				if outputItemsByIndex == nil {
+					outputItemsByIndex = make(map[int64][]byte)
+				}
 				collectCodexOutputItemDone(payload, outputItemsByIndex, &outputItemsFallback)
 			}
 			completedPayload := payload
@@ -882,10 +941,12 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				} else {
 					reporter.EnsurePublished(ctx)
 				}
-				publishCodexImageToolUsageWithOutputItems(ctx, reporter, clientBody, completedPayload, outputItemsByIndex, outputItemsFallback)
+				publishImageUsage(completedPayload, outputItemsByIndex, outputItemsFallback)
+				outputItemsByIndex = nil
+				outputItemsFallback = nil
 			}
 
-			if cliproxyexecutor.DownstreamWebsocket(ctx) {
+			if downstreamWS {
 				if eventType == "response.completed" || eventType == "response.done" || eventType == "response.incomplete" {
 					payload = completedPayload
 				}
@@ -909,7 +970,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			eventType = ojson.GetBytesNoCopy(payload, "type").String()
 			isIncomplete := eventType == "response.incomplete"
 			line := encodeCodexWebsocketAsSSE(payload)
-			chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, originalPayload, clientBody, line, &param, claudeInputTokens)
+			chunks := translate(line)
 			for i := range chunks {
 				if !send(cliproxyexecutor.StreamChunk{Payload: chunks[i], Incomplete: isIncomplete}) {
 					terminateReason = "context_done"
@@ -943,6 +1004,10 @@ type codexWebsocketPrepared struct {
 	preserveNativeOutput bool
 	originalPayload      []byte
 	clientBody           []byte
+	eventID              string
+	imageModel           string
+	imageDetails         *usage.ImageDetails
+	hasImageMetadata     bool
 	upstreamModel        string
 	wsURL                string
 	wsHeaders            http.Header
@@ -956,6 +1021,58 @@ type codexWebsocketPrepared struct {
 	// Immutable pre-payload JSON value for duplex inheritance; never rebuild from clientBody.
 	// An empty Go string means absent, not an explicitly empty JSON string.
 	unconfiguredInstructions string
+}
+
+func (p *codexWebsocketPrepared) turnEventID() string {
+	if p == nil {
+		return ""
+	}
+	if p.eventID != "" {
+		return p.eventID
+	}
+	return strings.Clone(ojson.GetBytesNoCopy(p.originalPayload, "event_id").String())
+}
+
+// compactForDuplexAfterWrite releases full request payloads and headers once the
+// upstream frame has been prepared, retaining only small metadata fields needed
+// for usage reporting, effort inheritance, and automatic successor snapshots.
+func (p *codexWebsocketPrepared) compactForDuplexAfterWrite() {
+	if p == nil {
+		return
+	}
+	if p.eventID == "" && len(p.originalPayload) > 0 {
+		p.eventID = strings.Clone(ojson.GetBytesNoCopy(p.originalPayload, "event_id").String())
+	}
+	if !p.hasImageMetadata && len(p.clientBody) > 0 {
+		p.imageModel = codexImageGenerationToolModel(p.clientBody)
+		p.imageDetails = helps.ParseRequestImageDetails(p.clientBody)
+		p.hasImageMetadata = true
+	}
+	if len(p.clientBody) > 0 {
+		compactDoc := ojson.NewDoc([]byte("{}"))
+		if reasoning := ojson.GetBytesNoCopy(p.clientBody, "reasoning"); reasoning.Exists() {
+			_ = compactDoc.SetRawBytes("reasoning", []byte(reasoning.Raw))
+		}
+		if inst := ojson.GetBytesNoCopy(p.clientBody, "instructions"); inst.Exists() {
+			_ = compactDoc.SetRawBytes("instructions", []byte(inst.Raw))
+		}
+		if serviceTier := ojson.GetBytesNoCopy(p.clientBody, "service_tier"); serviceTier.Exists() {
+			_ = compactDoc.SetRawBytes("service_tier", []byte(serviceTier.Raw))
+		}
+		if prevID := ojson.GetBytesNoCopy(p.clientBody, "previous_response_id"); prevID.Exists() {
+			_ = compactDoc.SetRawBytes("previous_response_id", []byte(prevID.Raw))
+		}
+		if effort, updated := thinking.ExtractCodexUsageEffort(p.clientBody); updated {
+			entryDoc := ojson.NewDoc([]byte(`{"type":"configuration_update"}`))
+			if effort != "" {
+				_ = entryDoc.Set("reasoning.effort", effort)
+			}
+			_ = compactDoc.SetRawBytes("input", append(append([]byte{'['}, entryDoc.Bytes()...), ']'))
+		}
+		p.clientBody = compactDoc.Bytes()
+	}
+	p.originalPayload = nil
+	p.wsHeaders = nil
 }
 
 func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, sessions ...*codexWebsocketSession) (*codexWebsocketPrepared, error) {
@@ -1109,7 +1226,7 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 	if errFinal := sessionInstructions.CheckFinal(body); errFinal != nil {
 		return nil, errFinal
 	}
-	upstreamModel := strings.TrimSpace(doc.Get("model").String())
+	upstreamModel := strings.Clone(strings.TrimSpace(doc.Get("model").String()))
 	wsHeaders = applyCodexWebsocketHeaders(ctx, wsHeaders, auth, apiKey, e.cfg, preserveNativeOutput, opts.Headers)
 	applyCodexRoutingHint(ctx, wsHeaders, auth, upstreamModel, body, opts.Headers)
 	applyModelHeaderOverrides(wsHeaders, upstreamModel)
@@ -1124,6 +1241,7 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 		preserveNativeOutput: preserveNativeOutput,
 		originalPayload:      originalPayload,
 		clientBody:           body,
+		eventID:              strings.Clone(ojson.GetBytesNoCopy(originalPayload, "event_id").String()),
 		upstreamModel:        upstreamModel,
 		wsURL:                wsURL,
 		wsHeaders:            wsHeaders,

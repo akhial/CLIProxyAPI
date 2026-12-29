@@ -220,8 +220,15 @@ func pooledProxyTransport(proxyURL string, cfg *config.Config, auth *cliproxyaut
 	// Off unless this credential carries a connection-pool block. There is
 	// deliberately no global switch: pooling one api key must never change the
 	// transport lifecycle of another provider or OAuth identity. Without the
-	// block every request keeps the historical behavior of a fresh transport.
-	return buildProxyTransport(proxyURL)
+	// block every request keeps the historical behavior of a fresh transport,
+	// with HTTP/1.1 idle connection retention disabled (MaxIdleConnsPerHost=-1)
+	// so the unowned one-off transport does not retain idle HTTP/1.1 sockets
+	// without emitting "Connection: close".
+	tr = buildProxyTransport(proxyURL)
+	if tr != nil {
+		tr.MaxIdleConnsPerHost = -1
+	}
+	return tr
 }
 
 // pooledTransport resolves one credential's pool for a transport kind. pooled is
@@ -619,7 +626,7 @@ func NewDevinHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxya
 		return base, nil
 	})
 	if err != nil || tr == nil {
-		tr = &http.Transport{DisableCompression: true}
+		tr = &http.Transport{DisableCompression: true, MaxIdleConnsPerHost: -1}
 	}
 
 	return &http.Client{

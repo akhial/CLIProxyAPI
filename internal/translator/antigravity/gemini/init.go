@@ -1,17 +1,15 @@
 package gemini
 
 import (
-	. "github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/translator"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 func init() {
-	translator.Register(
-		Gemini,
-		Antigravity,
+	sdktranslator.Default().RegisterFirstChunkOriginalStream(
+		sdktranslator.FormatGemini,
+		sdktranslator.FormatAntigravity,
 		ConvertGeminiRequestToAntigravity,
-		interfaces.TranslateResponse{
+		sdktranslator.ResponseTransform{
 			Stream:     ConvertAntigravityResponseToGemini,
 			NonStream:  ConvertAntigravityResponseToGeminiNonStream,
 			TokenCount: GeminiTokenCount,

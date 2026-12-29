@@ -32,19 +32,31 @@ const (
 	// CodexReasoningReplayCacheMaxBytesPerEntry bounds cumulative serialized items for one agent.
 	CodexReasoningReplayCacheMaxBytesPerEntry = 16 << 20
 
+	// CodexReasoningReplayCacheMaxTotalBytes bounds aggregate in-memory bytes
+	// across all Codex reasoning replay entries.
+	CodexReasoningReplayCacheMaxTotalBytes = 64 << 20
+
 	// CodexReasoningReplayCacheEvictBatchSize leaves headroom after the cache
 	// reaches capacity so high write volume does not rescan the map every turn.
 	CodexReasoningReplayCacheEvictBatchSize = 128
+
+	// codexReasoningReplayCompactMinPeak is the minimum historical entry count
+	// before rebuilding the backing map after shrinking.
+	codexReasoningReplayCompactMinPeak = 64
 )
 
 type codexReasoningReplayEntry struct {
 	Items     [][]byte
+	Bytes     int64
 	Timestamp time.Time
 }
 
 var (
-	codexReasoningReplayMu      sync.Mutex
-	codexReasoningReplayEntries = make(map[string]codexReasoningReplayEntry)
+	codexReasoningReplayMu            sync.Mutex
+	codexReasoningReplayEntries       = make(map[string]codexReasoningReplayEntry)
+	codexReasoningReplayTotalBytes    int64
+	codexReasoningReplayPeakEntries   int
+	codexReasoningReplayMaxTotalBytes int64 = CodexReasoningReplayCacheMaxTotalBytes
 )
 
 type codexReasoningReplayKVClient interface {
@@ -102,15 +114,25 @@ func CacheCodexReasoningReplayItemsBestEffort(ctx context.Context, modelName, se
 
 	cacheCleanupOnce.Do(startCacheCleanup)
 	now := time.Now()
+	newBytes := codexReasoningReplayItemsBytes(normalized)
 	codexReasoningReplayMu.Lock()
 	defer codexReasoningReplayMu.Unlock()
+	if old, existed := codexReasoningReplayEntries[key]; existed {
+		codexReasoningReplayTotalBytes -= old.Bytes
+		if codexReasoningReplayTotalBytes < 0 {
+			codexReasoningReplayTotalBytes = 0
+		}
+	}
 	codexReasoningReplayEntries[key] = codexReasoningReplayEntry{
 		Items:     normalized,
+		Bytes:     newBytes,
 		Timestamp: now,
 	}
-	if len(codexReasoningReplayEntries) > CodexReasoningReplayCacheMaxEntries {
-		evictOldestCodexReasoningReplayEntries(CodexReasoningReplayCacheEvictBatchSize)
+	codexReasoningReplayTotalBytes += newBytes
+	if len(codexReasoningReplayEntries) > codexReasoningReplayPeakEntries {
+		codexReasoningReplayPeakEntries = len(codexReasoningReplayEntries)
 	}
+	evictCodexReasoningReplayCacheIfNeededLocked(now)
 	return true
 }
 
@@ -174,15 +196,29 @@ func AppendCodexReasoningReplayItemsBestEffort(ctx context.Context, modelName, s
 	cacheCleanupOnce.Do(startCacheCleanup)
 	now := time.Now()
 	codexReasoningReplayMu.Lock()
-	entry := codexReasoningReplayEntries[key]
+	entry, existed := codexReasoningReplayEntries[key]
+	if existed {
+		codexReasoningReplayTotalBytes -= entry.Bytes
+		if codexReasoningReplayTotalBytes < 0 {
+			codexReasoningReplayTotalBytes = 0
+		}
+	}
 	if now.Sub(entry.Timestamp) > CodexReasoningReplayCacheTTL {
 		entry.Items = nil
 	}
 	entry.Items = appendCodexReasoningReplayTurn(entry.Items, normalized)
-	entry.Timestamp = now
-	codexReasoningReplayEntries[key] = entry
-	if len(codexReasoningReplayEntries) > CodexReasoningReplayCacheMaxEntries {
-		evictOldestCodexReasoningReplayEntries(CodexReasoningReplayCacheEvictBatchSize)
+	if len(entry.Items) == 0 {
+		delete(codexReasoningReplayEntries, key)
+		compactCodexReasoningReplayEntriesLocked()
+	} else {
+		entry.Bytes = codexReasoningReplayItemsBytes(entry.Items)
+		entry.Timestamp = now
+		codexReasoningReplayEntries[key] = entry
+		codexReasoningReplayTotalBytes += entry.Bytes
+		if len(codexReasoningReplayEntries) > codexReasoningReplayPeakEntries {
+			codexReasoningReplayPeakEntries = len(codexReasoningReplayEntries)
+		}
+		evictCodexReasoningReplayCacheIfNeededLocked(now)
 	}
 	codexReasoningReplayMu.Unlock()
 	return true
@@ -200,17 +236,20 @@ func appendCodexReasoningReplayTurn(existing, turn [][]byte) [][]byte {
 		for _, item := range existing {
 			if strings.TrimSpace(ojson.GetBytesNoCopy(item, "type").String()) == CodexReasoningReplayTurnType &&
 				strings.TrimSpace(ojson.GetBytesNoCopy(item, "id").String()) == turnID {
-				return trimCodexReasoningReplayItems(cloneCodexReasoningReplayItems(existing))
+				return trimCodexReasoningReplayItems(existing)
 			}
 		}
 	}
+	// Normalized replay item slices are immutable once created and cloned on read,
+	// so appending references avoids O(turns^2) byte copying across turns.
 	combined := make([][]byte, 0, len(existing)+len(turn))
-	combined = append(combined, cloneCodexReasoningReplayItems(existing)...)
-	combined = append(combined, cloneCodexReasoningReplayItems(turn)...)
+	combined = append(combined, existing...)
+	combined = append(combined, turn...)
 	return trimCodexReasoningReplayItems(combined)
 }
 
 func trimCodexReasoningReplayItems(items [][]byte) [][]byte {
+	trimmed := false
 	for {
 		turnStarts := []int{0}
 		totalBytes := 0
@@ -221,12 +260,19 @@ func trimCodexReasoningReplayItems(items [][]byte) [][]byte {
 			}
 		}
 		if len(turnStarts) <= CodexReasoningReplayCacheMaxTurnsPerEntry && totalBytes <= CodexReasoningReplayCacheMaxBytesPerEntry {
+			if trimmed && len(items) > 0 {
+				// Copy into a tight outer slice so dropped prefix items are released for GC.
+				out := make([][]byte, len(items))
+				copy(out, items)
+				return out
+			}
 			return items
 		}
 		if len(turnStarts) <= 1 {
 			return nil
 		}
 		items = items[turnStarts[1]:]
+		trimmed = true
 	}
 }
 
@@ -288,7 +334,12 @@ func GetCodexReasoningReplayItemsRequired(ctx context.Context, modelName, sessio
 		return nil, false, nil
 	}
 	if now.Sub(entry.Timestamp) > CodexReasoningReplayCacheTTL {
+		codexReasoningReplayTotalBytes -= entry.Bytes
+		if codexReasoningReplayTotalBytes < 0 {
+			codexReasoningReplayTotalBytes = 0
+		}
 		delete(codexReasoningReplayEntries, key)
+		compactCodexReasoningReplayEntriesLocked()
 		return nil, false, nil
 	}
 	entry.Timestamp = now
@@ -319,7 +370,14 @@ func DeleteCodexReasoningReplayItemRequired(ctx context.Context, modelName, sess
 		return errDel
 	}
 	codexReasoningReplayMu.Lock()
-	delete(codexReasoningReplayEntries, key)
+	if entry, ok := codexReasoningReplayEntries[key]; ok {
+		codexReasoningReplayTotalBytes -= entry.Bytes
+		if codexReasoningReplayTotalBytes < 0 {
+			codexReasoningReplayTotalBytes = 0
+		}
+		delete(codexReasoningReplayEntries, key)
+		compactCodexReasoningReplayEntriesLocked()
+	}
 	codexReasoningReplayMu.Unlock()
 	return nil
 }
@@ -328,6 +386,8 @@ func DeleteCodexReasoningReplayItemRequired(ctx context.Context, modelName, sess
 func ClearCodexReasoningReplayCache() {
 	codexReasoningReplayMu.Lock()
 	codexReasoningReplayEntries = make(map[string]codexReasoningReplayEntry)
+	codexReasoningReplayTotalBytes = 0
+	codexReasoningReplayPeakEntries = 0
 	codexReasoningReplayMu.Unlock()
 }
 
@@ -461,35 +521,125 @@ func cloneCodexReasoningReplayItems(items [][]byte) [][]byte {
 	return cloned
 }
 
-func evictOldestCodexReasoningReplayEntries(count int) {
-	if count <= 0 || len(codexReasoningReplayEntries) == 0 {
+func codexReasoningReplayItemsBytes(items [][]byte) int64 {
+	var total int64
+	for _, item := range items {
+		total += int64(len(item))
+	}
+	return total
+}
+
+func compactCodexReasoningReplayEntriesLocked() {
+	curLen := len(codexReasoningReplayEntries)
+	if curLen == 0 {
+		if codexReasoningReplayPeakEntries >= codexReasoningReplayCompactMinPeak {
+			codexReasoningReplayEntries = make(map[string]codexReasoningReplayEntry)
+		}
+		codexReasoningReplayPeakEntries = 0
+		codexReasoningReplayTotalBytes = 0
 		return
 	}
+	if codexReasoningReplayPeakEntries >= codexReasoningReplayCompactMinPeak && curLen*4 <= codexReasoningReplayPeakEntries {
+		compacted := make(map[string]codexReasoningReplayEntry, curLen)
+		for k, v := range codexReasoningReplayEntries {
+			compacted[k] = v
+		}
+		codexReasoningReplayEntries = compacted
+		codexReasoningReplayPeakEntries = curLen
+	}
+}
+
+func evictCodexReasoningReplayCacheIfNeededLocked(now time.Time) {
+	maxTotalBytes := codexReasoningReplayMaxTotalBytes
+	overEntries := len(codexReasoningReplayEntries) > CodexReasoningReplayCacheMaxEntries
+	overBytes := maxTotalBytes > 0 && codexReasoningReplayTotalBytes > maxTotalBytes
+	if !overEntries && !overBytes {
+		return
+	}
+
+	// Purge expired entries first before evicting live sessions.
+	removed := false
+	for key, entry := range codexReasoningReplayEntries {
+		if now.Sub(entry.Timestamp) > CodexReasoningReplayCacheTTL {
+			codexReasoningReplayTotalBytes -= entry.Bytes
+			delete(codexReasoningReplayEntries, key)
+			removed = true
+		}
+	}
+	if codexReasoningReplayTotalBytes < 0 {
+		codexReasoningReplayTotalBytes = 0
+	}
+
+	overEntries = len(codexReasoningReplayEntries) > CodexReasoningReplayCacheMaxEntries
+	overBytes = maxTotalBytes > 0 && codexReasoningReplayTotalBytes > maxTotalBytes
+	if !overEntries && !overBytes {
+		if removed {
+			compactCodexReasoningReplayEntriesLocked()
+		}
+		return
+	}
+
+	targetEntries := CodexReasoningReplayCacheMaxEntries
+	if overEntries {
+		targetEntries = CodexReasoningReplayCacheMaxEntries - CodexReasoningReplayCacheEvictBatchSize
+		if targetEntries < 0 {
+			targetEntries = 0
+		}
+	}
+	targetBytes := maxTotalBytes
+	if overBytes {
+		targetBytes = maxTotalBytes - maxTotalBytes/10
+		if targetBytes < 0 {
+			targetBytes = 0
+		}
+	}
+
 	type candidate struct {
 		key       string
 		timestamp time.Time
+		bytes     int64
 	}
 	candidates := make([]candidate, 0, len(codexReasoningReplayEntries))
 	for key, entry := range codexReasoningReplayEntries {
-		candidates = append(candidates, candidate{key: key, timestamp: entry.Timestamp})
+		candidates = append(candidates, candidate{key: key, timestamp: entry.Timestamp, bytes: entry.Bytes})
 	}
 	sort.Slice(candidates, func(i, j int) bool {
 		return candidates[i].timestamp.Before(candidates[j].timestamp)
 	})
-	if count > len(candidates) {
-		count = len(candidates)
+	for _, cand := range candidates {
+		needEntries := len(codexReasoningReplayEntries) > targetEntries
+		needBytes := maxTotalBytes > 0 && codexReasoningReplayTotalBytes > targetBytes
+		if !needEntries && !needBytes {
+			break
+		}
+		// Keep the newest entry when it alone fits within the aggregate byte cap.
+		if len(codexReasoningReplayEntries) <= 1 && (maxTotalBytes <= 0 || codexReasoningReplayTotalBytes <= maxTotalBytes) {
+			break
+		}
+		delete(codexReasoningReplayEntries, cand.key)
+		codexReasoningReplayTotalBytes -= cand.bytes
+		if codexReasoningReplayTotalBytes < 0 {
+			codexReasoningReplayTotalBytes = 0
+		}
 	}
-	for i := 0; i < count; i++ {
-		delete(codexReasoningReplayEntries, candidates[i].key)
-	}
+	compactCodexReasoningReplayEntriesLocked()
 }
 
 func purgeExpiredCodexReasoningReplayCache(now time.Time) {
 	codexReasoningReplayMu.Lock()
+	removed := false
 	for key, entry := range codexReasoningReplayEntries {
 		if now.Sub(entry.Timestamp) > CodexReasoningReplayCacheTTL {
+			codexReasoningReplayTotalBytes -= entry.Bytes
 			delete(codexReasoningReplayEntries, key)
+			removed = true
 		}
+	}
+	if codexReasoningReplayTotalBytes < 0 {
+		codexReasoningReplayTotalBytes = 0
+	}
+	if removed {
+		compactCodexReasoningReplayEntriesLocked()
 	}
 	codexReasoningReplayMu.Unlock()
 }
