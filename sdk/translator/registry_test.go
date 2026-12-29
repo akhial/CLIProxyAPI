@@ -591,14 +591,63 @@ func TestModelOnlyStreamRequiresOptInAndNoHooks(t *testing.T) {
 	if r.ModelOnlyStream(to, from) == nil {
 		t.Fatal("missing model-only transform")
 	}
+	// Same-format identity passthrough works without custom transform or hooks.
+	idFn := r.ModelOnlyStream(from, from)
+	if idFn == nil {
+		t.Fatal("expected identity stream passthrough for same format")
+	}
+	var param any
+	if got := idFn(context.Background(), "m", nil, nil, []byte("ok"), &param); len(got) != 1 || string(got[0]) != "ok" {
+		t.Fatalf("identity stream passthrough returned %q, want [ok]", got)
+	}
 	r.SetPluginHooks(&fakePluginHooks{})
 	if r.ModelOnlyStream(to, from) != nil {
 		t.Fatal("plugin hooks require full request bodies")
+	}
+	if r.ModelOnlyStream(from, from) != nil {
+		t.Fatal("plugin hooks must disable same-format identity stream passthrough")
 	}
 	r.SetPluginHooks(nil)
 	r.Register(from, to, nil, transform)
 	if r.ModelOnlyStream(to, from) != nil {
 		t.Fatal("a replacement transform inherited the previous opt-in")
+	}
+	r.Register(from, from, nil, transform)
+	if r.ModelOnlyStream(from, from) != nil {
+		t.Fatal("a custom same-format stream transform must disable identity passthrough")
+	}
+}
+
+func TestFirstChunkOriginalStreamRequiresOptInAndNoHooks(t *testing.T) {
+	r := NewRegistry()
+	from, to := FormatGemini, FormatAntigravity
+	transform := ResponseTransform{Stream: func(_ context.Context, _ string, _, _, event []byte, _ *any) [][]byte { return [][]byte{event} }}
+
+	// Plain or model-only registration must not grant FirstChunkOriginalStream.
+	r.Register(from, to, nil, transform)
+	if r.FirstChunkOriginalStream(to, from) != nil {
+		t.Fatal("plain Register must not grant FirstChunkOriginalStream")
+	}
+	r.RegisterModelOnlyStream(from, to, nil, transform)
+	if r.FirstChunkOriginalStream(to, from) != nil {
+		t.Fatal("RegisterModelOnlyStream must not grant FirstChunkOriginalStream")
+	}
+
+	r.RegisterFirstChunkOriginalStream(from, to, nil, transform)
+	if r.FirstChunkOriginalStream(to, from) == nil {
+		t.Fatal("missing first-chunk-original stream transform")
+	}
+	if r.ModelOnlyStream(to, from) != nil {
+		t.Fatal("RegisterFirstChunkOriginalStream must not authorize ModelOnlyStream")
+	}
+	r.SetPluginHooks(&fakePluginHooks{})
+	if r.FirstChunkOriginalStream(to, from) != nil {
+		t.Fatal("plugin hooks require full request bodies")
+	}
+	r.SetPluginHooks(nil)
+	r.Register(from, to, nil, transform)
+	if r.FirstChunkOriginalStream(to, from) != nil {
+		t.Fatal("a replacement transform inherited the previous first-chunk-original opt-in")
 	}
 }
 

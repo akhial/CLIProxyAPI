@@ -4,11 +4,13 @@ import (
 	"container/list"
 	"crypto/sha256"
 	"encoding/hex"
+	"hash"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
@@ -455,14 +457,67 @@ func canonicalJSONPart(kind string, value ojson.Result) CanonicalPart {
 }
 
 func canonicalToolJSONPart(kind string, value ojson.Result, stripText bool) CanonicalPart {
-	return canonicalJSONPartRaw(kind, stripVolatileToolFields(value, stripText))
+	if len(value.Raw) <= largePartThreshold {
+		return canonicalJSONPartRaw(kind, stripVolatileToolFields(value, stripText))
+	}
+	h := sha256.New()
+	totalLen := 0
+	visitStrippedToolJSON(value, stripText, func(seg string) {
+		totalLen += len(seg)
+		writeStringToHash(h, seg)
+	})
+	if totalLen <= largePartThreshold {
+		var b strings.Builder
+		b.Grow(totalLen)
+		visitStrippedToolJSON(value, stripText, func(seg string) {
+			b.WriteString(seg)
+		})
+		return canonicalJSONPartRaw(kind, b.String())
+	}
+	var sum [sha256.Size]byte
+	digest := hex.EncodeToString(h.Sum(sum[:0]))
+	head := sparseFingerprintBytes / 3
+	middle := sparseFingerprintBytes / 3
+	tail := sparseFingerprintBytes - head - middle
+	middleStart := (totalLen - middle) / 2
+	tailStart := totalLen - tail
+	var sample strings.Builder
+	sample.Grow(sparseFingerprintBytes)
+	pos := 0
+	visitStrippedToolJSON(value, stripText, func(seg string) {
+		copyRangeFromSegment(&sample, seg, pos, 0, head)
+		copyRangeFromSegment(&sample, seg, pos, middleStart, middleStart+middle)
+		copyRangeFromSegment(&sample, seg, pos, tailStart, totalLen)
+		pos += len(seg)
+	})
+	return CanonicalPart{
+		Kind:         strings.Clone(kind),
+		Value:        sample.String(),
+		Digest:       digest,
+		OriginalSize: totalLen,
+		Sampled:      true,
+	}
 }
 
 func stripVolatileToolFields(value ojson.Result, stripText bool) string {
 	if !value.IsObject() {
 		return value.Raw
 	}
-	var pairs []string
+	var b strings.Builder
+	b.Grow(len(value.Raw))
+	visitStrippedToolJSON(value, stripText, func(seg string) {
+		b.WriteString(seg)
+	})
+	return b.String()
+}
+
+func visitStrippedToolJSON(value ojson.Result, stripText bool, emit func(string)) {
+	if !value.IsObject() {
+		emit(value.Raw)
+		return
+	}
+	emit("{")
+	first := true
 	value.ForEach(func(key, val ojson.Result) bool {
 		if key.Raw == "" || val.Raw == "" {
 			return true
@@ -476,22 +531,33 @@ func stripVolatileToolFields(value ojson.Result, stripText bool) string {
 			}
 		case "extra_content", "extraContent":
 			if val.IsObject() {
-				rebuiltExtra, keepExtra := stripVolatileExtraContentObject(val)
-				if !keepExtra {
+				if !hasKeptExtraContentField(val) {
 					return true
 				}
-				pairs = append(pairs, key.Raw+":"+rebuiltExtra)
+				if !first {
+					emit(",")
+				}
+				first = false
+				emit(key.Raw)
+				emit(":")
+				visitStrippedExtraContentObject(val, emit)
 				return true
 			}
 		}
-		pairs = append(pairs, key.Raw+":"+val.Raw)
+		if !first {
+			emit(",")
+		}
+		first = false
+		emit(key.Raw)
+		emit(":")
+		emit(val.Raw)
 		return true
 	})
-	return "{" + strings.Join(pairs, ",") + "}"
+	emit("}")
 }
 
-func stripVolatileExtraContentObject(extra ojson.Result) (string, bool) {
-	var pairs []string
+func hasKeptExtraContentField(extra ojson.Result) bool {
+	kept := false
 	extra.ForEach(func(key, val ojson.Result) bool {
 		if key.Raw == "" || val.Raw == "" {
 			return true
@@ -501,25 +567,58 @@ func stripVolatileExtraContentObject(extra ojson.Result) (string, bool) {
 			return true
 		case "google":
 			if val.IsObject() {
-				rebuiltGoogle, keepGoogle := stripVolatileGoogleObject(val)
-				if !keepGoogle {
-					return true
+				if hasKeptGoogleField(val) {
+					kept = true
+					return false
 				}
-				pairs = append(pairs, key.Raw+":"+rebuiltGoogle)
 				return true
 			}
 		}
-		pairs = append(pairs, key.Raw+":"+val.Raw)
-		return true
+		kept = true
+		return false
 	})
-	if len(pairs) == 0 {
-		return "", false
-	}
-	return "{" + strings.Join(pairs, ",") + "}", true
+	return kept
 }
 
-func stripVolatileGoogleObject(google ojson.Result) (string, bool) {
-	var pairs []string
+func visitStrippedExtraContentObject(extra ojson.Result, emit func(string)) {
+	emit("{")
+	first := true
+	extra.ForEach(func(key, val ojson.Result) bool {
+		if key.Raw == "" || val.Raw == "" {
+			return true
+		}
+		switch key.String() {
+		case "thoughtSignature", "thought_signature":
+			return true
+		case "google":
+			if val.IsObject() {
+				if !hasKeptGoogleField(val) {
+					return true
+				}
+				if !first {
+					emit(",")
+				}
+				first = false
+				emit(key.Raw)
+				emit(":")
+				visitStrippedGoogleObject(val, emit)
+				return true
+			}
+		}
+		if !first {
+			emit(",")
+		}
+		first = false
+		emit(key.Raw)
+		emit(":")
+		emit(val.Raw)
+		return true
+	})
+	emit("}")
+}
+
+func hasKeptGoogleField(google ojson.Result) bool {
+	kept := false
 	google.ForEach(func(key, val ojson.Result) bool {
 		if key.Raw == "" || val.Raw == "" {
 			return true
@@ -528,13 +627,50 @@ func stripVolatileGoogleObject(google ojson.Result) (string, bool) {
 		case "thoughtSignature", "thought_signature":
 			return true
 		}
-		pairs = append(pairs, key.Raw+":"+val.Raw)
+		kept = true
+		return false
+	})
+	return kept
+}
+
+func visitStrippedGoogleObject(google ojson.Result, emit func(string)) {
+	emit("{")
+	first := true
+	google.ForEach(func(key, val ojson.Result) bool {
+		if key.Raw == "" || val.Raw == "" {
+			return true
+		}
+		switch key.String() {
+		case "thoughtSignature", "thought_signature":
+			return true
+		}
+		if !first {
+			emit(",")
+		}
+		first = false
+		emit(key.Raw)
+		emit(":")
+		emit(val.Raw)
 		return true
 	})
-	if len(pairs) == 0 {
-		return "", false
+	emit("}")
+}
+
+func copyRangeFromSegment(dst *strings.Builder, seg string, segStart, rangeStart, rangeEnd int) {
+	segEnd := segStart + len(seg)
+	if segEnd <= rangeStart || segStart >= rangeEnd {
+		return
 	}
-	return "{" + strings.Join(pairs, ",") + "}", true
+	lo := max(segStart, rangeStart) - segStart
+	hi := min(segEnd, rangeEnd) - segStart
+	dst.WriteString(seg[lo:hi])
+}
+
+func writeStringToHash(h hash.Hash, s string) {
+	if len(s) == 0 {
+		return
+	}
+	_, _ = h.Write(unsafe.Slice(unsafe.StringData(s), len(s)))
 }
 
 func canonicalJSONPartRaw(kind, raw string) CanonicalPart {
@@ -559,8 +695,10 @@ func canonicalJSONPartRaw(kind, raw string) CanonicalPart {
 }
 
 func computeHexSHA256(data string) string {
-	sum := sha256.Sum256([]byte(data))
-	return hex.EncodeToString(sum[:])
+	h := sha256.New()
+	writeStringToHash(h, data)
+	var sum [sha256.Size]byte
+	return hex.EncodeToString(h.Sum(sum[:0]))
 }
 
 // limitCanonicalParts keeps a single turn bounded so a pathological payload with an

@@ -319,7 +319,7 @@ func OptimizeCodexMultiAgentV2RequestForAuth(ctx context.Context, headers http.H
 		return payload, false
 	}
 	doc := ojson.NewDoc(payload)
-	optimized := OptimizeCodexMultiAgentV2RequestForAuthDoc(doc, ctx, headers, cfg, auth, isCompat)
+	_, optimized := OptimizeCodexMultiAgentV2RequestForAuthDocWithItems(doc, nil, ctx, headers, cfg, auth, isCompat)
 	return doc.Bytes(), optimized
 }
 

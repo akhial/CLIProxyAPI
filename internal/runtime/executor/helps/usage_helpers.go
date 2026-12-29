@@ -1250,6 +1250,7 @@ type StreamUsageBuffer struct {
 	openAIStreamImageDetails     *usage.ImageDetails
 	responsesOutputByIndex       map[int64][]byte
 	responsesOutputFallback      [][]byte
+	responsesOutputBytes         int
 	geminiToolDetails            *usage.ToolUsageDetails
 	geminiWebSearchRequests      *int64
 	geminiImageCount             int64
@@ -1852,6 +1853,72 @@ func (b *StreamUsageBuffer) ResponseModel() string {
 	return b.responseModel
 }
 
+// responsesOutputItemMaxRetainedBytes bounds cumulative compact output item
+// bytes retained per stream for deferred Responses tool-usage attribution.
+const responsesOutputItemMaxRetainedBytes = 512 << 10
+
+// compactResponsesUsageOutputItem extracts only the minimal fields required by
+// Responses usage attribution (type, id, call_id, status, web_search action
+// counts, and image metadata), dropping large message text, reasoning blobs,
+// tool arguments, and base64 image results.
+func compactResponsesUsageOutputItem(item ojson.Result) ([]byte, bool) {
+	itemType := strings.TrimSpace(item.Get("type").String())
+	switch itemType {
+	case "web_search_call",
+		"file_search_call",
+		"code_interpreter_call",
+		"mcp_call",
+		"image_generation_call",
+		"function_call",
+		"local_shell_call",
+		"shell_call",
+		"computer_call",
+		"apply_patch_call",
+		"custom_tool_call":
+	default:
+		return nil, false
+	}
+
+	doc := ojson.NewDocString(`{}`)
+	_ = doc.Set("type", itemType)
+	if id := strings.TrimSpace(item.Get("id").String()); id != "" {
+		_ = doc.Set("id", id)
+	}
+	if callID := strings.TrimSpace(item.Get("call_id").String()); callID != "" {
+		_ = doc.Set("call_id", callID)
+	}
+	if status := strings.TrimSpace(item.Get("status").String()); status != "" {
+		_ = doc.Set("status", status)
+	}
+	switch itemType {
+	case "web_search_call":
+		if action := item.Get("action"); action.Exists() && action.IsObject() {
+			if actionType := strings.TrimSpace(action.Get("type").String()); actionType != "" {
+				_ = doc.Set("action.type", actionType)
+			}
+			if queries := action.Get("queries"); queries.IsArray() && len(queries.Array()) > 0 {
+				for range queries.Array() {
+					_ = doc.Set("action.queries.-1", "")
+				}
+			} else if strings.TrimSpace(action.Get("query").String()) != "" {
+				_ = doc.Set("action.query", "1")
+			}
+			if sources := action.Get("sources"); sources.IsArray() && len(sources.Array()) > 0 {
+				for range sources.Array() {
+					_ = doc.Set("action.sources.-1", 0)
+				}
+			}
+		}
+	case "image_generation_call":
+		for _, field := range []string{"size", "resolution", "aspect_ratio", "quality", "background", "output_format", "mime_type", "mimeType", "input_fidelity"} {
+			if v := strings.TrimSpace(item.Get(field).String()); v != "" {
+				_ = doc.Set(field, v)
+			}
+		}
+	}
+	return doc.Bytes(), true
+}
+
 // ObserveResponsesStream collects response.output_item.done items across a
 // Responses SSE/WebSocket stream and parses terminal response.usage payloads
 // with those collected items so tool usage is preserved when response.output is empty.
@@ -1872,14 +1939,22 @@ func (b *StreamUsageBuffer) ObserveResponsesStream(line []byte) bool {
 		root := util.ParseGJSONBytesNoCopy(payload)
 		if strings.TrimSpace(root.Get("type").String()) == "response.output_item.done" {
 			if item := root.Get("item"); item.Exists() && item.IsObject() {
-				rawItem := bytes.Clone([]byte(item.Raw))
-				if idxNode := root.Get("output_index"); idxNode.Type == ojson.Number && idxNode.Int() >= 0 {
-					if b.responsesOutputByIndex == nil {
-						b.responsesOutputByIndex = make(map[int64][]byte)
+				if rawItem, keep := compactResponsesUsageOutputItem(item); keep && len(rawItem) > 0 {
+					if idxNode := root.Get("output_index"); idxNode.Type == ojson.Number && idxNode.Int() >= 0 {
+						idx := idxNode.Int()
+						oldLen := len(b.responsesOutputByIndex[idx])
+						nextBytes := b.responsesOutputBytes - oldLen + len(rawItem)
+						if nextBytes <= responsesOutputItemMaxRetainedBytes {
+							if b.responsesOutputByIndex == nil {
+								b.responsesOutputByIndex = make(map[int64][]byte)
+							}
+							b.responsesOutputByIndex[idx] = rawItem
+							b.responsesOutputBytes = nextBytes
+						}
+					} else if b.responsesOutputBytes+len(rawItem) <= responsesOutputItemMaxRetainedBytes {
+						b.responsesOutputFallback = append(b.responsesOutputFallback, rawItem)
+						b.responsesOutputBytes += len(rawItem)
 					}
-					b.responsesOutputByIndex[idxNode.Int()] = rawItem
-				} else {
-					b.responsesOutputFallback = append(b.responsesOutputFallback, rawItem)
 				}
 			}
 			return true

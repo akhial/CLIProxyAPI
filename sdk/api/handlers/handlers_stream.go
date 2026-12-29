@@ -307,7 +307,7 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 			RequestBody:     headerInitRequestBody,
 			ChunkIndex:      pluginapi.StreamChunkHeaderInitIndex,
 			Metadata:        opts.Metadata,
-		}, execOptions.SkipInterceptorPluginID)
+		}, skipInterceptorPluginID)
 		applyStreamHeaders(intercepted.Headers)
 		// Snapshot synchronously before returning to the caller if a legacy (< v3)
 		// stream interceptor is active after header-init; never retain caller-owned
@@ -319,6 +319,7 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 		}
 		streamPayloadCtx = withStreamChunkPayloadRequestBodiesUnavailable(ctx, !streamRequestBodiesSnapshotted)
 	}
+
 	upstreamHeaders := downstreamHeadersAfterInterceptors(baseStreamHeaders, rawStreamHeaders, passthroughHeadersEnabled)
 	if upstreamHeaders == nil && (passthroughHeadersEnabled || streamInterceptorsActive) {
 		upstreamHeaders = make(http.Header)
@@ -339,6 +340,18 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 	var responseSSEValidator *sseJSONValidationState
 	if responseProtocol == "openai-response" {
 		responseSSEValidator = &sseJSONValidationState{}
+	}
+	// Header initialization is complete. Hoist metadata and clear request payload
+	// references so the long-lived stream goroutine does not pin rawJSON, req, or opts.
+	streamMetadata := opts.Metadata
+	rawJSON = nil
+	req.Payload = nil
+	opts.OriginalRequest = nil
+	opts.RequestBeforeAuthInterceptor = nil
+	opts.RequestAfterAuthInterceptor = nil
+	if grant != nil {
+		grant.request = coreexecutor.Request{}
+		grant.options = coreexecutor.Options{}
 	}
 	stopDeliverySupport := coreusage.SupportStreamDelivery(execCtx)
 	go func() {
@@ -427,7 +440,7 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 					ResponseHeaders: cloneHeader(rawStreamHeaders),
 					Body:            payload,
 					ChunkIndex:      chunkIndex,
-					Metadata:        opts.Metadata,
+					Metadata:        streamMetadata,
 				}
 				// Re-evaluate each chunk so mid-stream plugin reloads stay correct.
 				// Schema v5+ omits history here.
@@ -444,7 +457,7 @@ func (h *BaseAPIHandler) streamWithPluginExecutor(ctx context.Context, entryProt
 					chunkReq.OriginalRequest = cloneBytes(streamOriginalRequest)
 					chunkReq.RequestBody = cloneBytes(streamRequestBody)
 				}
-				intercepted := interceptStreamChunk(streamPayloadCtx, interceptorHost, chunkReq, execOptions.SkipInterceptorPluginID)
+				intercepted := interceptStreamChunk(streamPayloadCtx, interceptorHost, chunkReq, skipInterceptorPluginID)
 				applyStreamHeaders(intercepted.Headers)
 				if len(intercepted.Body) > 0 {
 					payload = cloneBytes(intercepted.Body)
@@ -732,7 +745,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			RequestBody:     headerInitRequestBody,
 			ChunkIndex:      pluginapi.StreamChunkHeaderInitIndex,
 			Metadata:        executedOpts.Metadata,
-		}, execOptions.SkipInterceptorPluginID)
+		}, skipInterceptorPluginID)
 		applyStreamHeaders(intercepted.Headers)
 		// Snapshot synchronously before returning to the caller if a legacy (< v3)
 		// stream interceptor is active after header-init; never retain caller-owned
@@ -783,7 +796,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 				chunkReq.OriginalRequest = cloneBytes(streamOriginalRequest)
 				chunkReq.RequestBody = cloneBytes(streamRequestBody)
 			}
-			intercepted := interceptStreamChunk(streamPayloadCtx, interceptorHost, chunkReq, execOptions.SkipInterceptorPluginID)
+			intercepted := interceptStreamChunk(streamPayloadCtx, interceptorHost, chunkReq, skipInterceptorPluginID)
 			applyStreamHeaders(intercepted.Headers)
 			if len(intercepted.Body) > 0 {
 				payload = cloneBytes(intercepted.Body)
@@ -935,6 +948,14 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			chunks = closed
 		}
 	}
+
+	// All bootstrap retries and synchronous header initialization are complete.
+	// Clear request payload references before entering the long-lived stream loop.
+	rawJSON = nil
+	req.Payload = nil
+	opts.OriginalRequest = nil
+	opts.RequestBeforeAuthInterceptor = nil
+	opts.RequestAfterAuthInterceptor = nil
 
 	upstreamHeaders := downstreamHeadersAfterInterceptors(baseStreamHeaders, rawStreamHeaders, passthroughHeadersEnabled)
 	if upstreamHeaders == nil && (passthroughHeadersEnabled || streamInterceptorsActive) {

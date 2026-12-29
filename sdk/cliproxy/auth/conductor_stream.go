@@ -17,7 +17,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
-	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 func discardStreamChunks(ch <-chan cliproxyexecutor.StreamChunk) {
@@ -325,6 +324,7 @@ func (m *Manager) drainCanceledStreamChunks(
 		discardStreamChunks(ch)
 		return false
 	}
+	ctx, opts = m.trimStreamOriginalRequest(ctx, opts, ephemeral)
 	tryRecord := func(err error) bool {
 		if err == nil || !shouldRecordCanceledUpstreamError(provider, err) {
 			return false
@@ -374,6 +374,20 @@ func (m *Manager) drainCanceledStreamChunks(
 	}
 }
 
+func (m *Manager) trimStreamOriginalRequest(ctx context.Context, opts cliproxyexecutor.Options, ephemeral bool) (context.Context, cliproxyexecutor.Options) {
+	if m == nil || m.hook == nil || ctx == nil || ephemeral || len(opts.OriginalRequest) == 0 ||
+		!isBuiltInSelector(m.Selector()) || m.ResultPolicy() != nil {
+		return ctx, opts
+	}
+	if snapshot := m.hook.snapshotWithoutOriginal(); snapshot != nil {
+		ctx = context.WithValue(ctx, streamResultSnapshotKey{}, snapshot)
+		opts.OriginalRequest = nil
+		opts.RequestBeforeAuthInterceptor = nil
+		opts.RequestAfterAuthInterceptor = nil
+	}
+	return ctx, opts
+}
+
 func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, resultModel, routeModel string, headers http.Header, buffered []cliproxyexecutor.StreamChunk, remaining <-chan cliproxyexecutor.StreamChunk, aliasResult OAuthModelAliasResult, ephemeralResult bool, opts cliproxyexecutor.Options, executionSeq uint64) *cliproxyexecutor.StreamResult {
 	return m.wrapStreamResultWithCancel(ctx, auth, provider, resultModel, routeModel, headers, buffered, remaining, aliasResult, ephemeralResult, opts, executionSeq, nil)
 }
@@ -394,13 +408,7 @@ func (m *Manager) wrapStreamResultWithCancelAndAuthResolver(ctx context.Context,
 	}
 	// Only trim this handoff copy. The caller still owns the full request for
 	// bootstrap retries, and affinity, Home and SDK consumers may need it at EOF.
-	if provider == "codex" && opts.SourceFormat == sdktranslator.FormatOpenAIResponse && !ephemeralResult &&
-		len(opts.OriginalRequest) > 0 && isBuiltInSelector(m.Selector()) && m.ResultPolicy() == nil {
-		if snapshot := m.hook.snapshotWithoutOriginal(); snapshot != nil {
-			ctx = context.WithValue(ctx, streamResultSnapshotKey{}, snapshot)
-			opts.OriginalRequest = nil
-		}
-	}
+	ctx, opts = m.trimStreamOriginalRequest(ctx, opts, ephemeralResult)
 	// Codex client detection is already snapshotted onto ctx above so the stream
 	// goroutine never reads reused request headers or gin.Context.
 	currentAccessToken := func(a *Auth) string {

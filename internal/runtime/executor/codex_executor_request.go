@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
@@ -37,6 +38,44 @@ const (
 )
 
 var dataTag = []byte("data:")
+
+var codexRequestZstdEncoderPool = sync.Pool{
+	New: func() any {
+		enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
+		if err != nil {
+			return nil
+		}
+		return enc
+	},
+}
+
+func compressCodexRequestDocZstd(doc *ojson.Doc, plainLen int) []byte {
+	if doc == nil || plainLen <= 0 {
+		return nil
+	}
+	enc, _ := codexRequestZstdEncoderPool.Get().(*zstd.Encoder)
+	if enc == nil {
+		var errNew error
+		enc, errNew = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
+		if errNew != nil {
+			return nil
+		}
+	}
+	var compressedBuf bytes.Buffer
+	enc.Reset(&compressedBuf)
+	_, errWrite := doc.WriteTo(enc)
+	errClose := enc.Close()
+	enc.Reset(nil)
+	codexRequestZstdEncoderPool.Put(enc)
+	if errClose != nil {
+		log.Errorf("codex executor: close request encoder error: %v", errClose)
+		return nil
+	}
+	if errWrite == nil && compressedBuf.Len() < plainLen {
+		return compressedBuf.Bytes()
+	}
+	return nil
+}
 
 func translateCodexRequestPair(from, to sdktranslator.Format, model string, originalPayload, payload []byte, stream bool, preserveEmptyThinkingBlocks ...bool) ([]byte, []byte) {
 	original, body, _, _ := translateCodexRequestPairWithUpdateIntent(from, to, model, originalPayload, payload, stream, preserveEmptyThinkingBlocks...)
@@ -339,17 +378,7 @@ func (e *CodexExecutor) prepareCodexHTTPRequestDocWithInputItems(ctx context.Con
 		plainLen >= e.cfg.Codex.RequestCompressionMinBytes() {
 		parsedURL, errParse := neturl.Parse(url)
 		if errParse == nil && strings.EqualFold(parsedURL.Hostname(), "chatgpt.com") && strings.HasPrefix(parsedURL.Path, "/backend-api/codex/") {
-			var compressedBuf bytes.Buffer
-			encoder, errNewWriter := zstd.NewWriter(&compressedBuf, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
-			if errNewWriter == nil {
-				_, errWrite := doc.WriteTo(encoder)
-				errClose := encoder.Close()
-				if errClose != nil {
-					log.Errorf("codex executor: close request encoder error: %v", errClose)
-				} else if errWrite == nil && compressedBuf.Len() < plainLen {
-					compressedBody = compressedBuf.Bytes()
-				}
-			}
+			compressedBody = compressCodexRequestDocZstd(doc, plainLen)
 		}
 	}
 	var httpReq *http.Request

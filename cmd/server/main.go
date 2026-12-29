@@ -248,6 +248,9 @@ func run() (exitStatus int) {
 	logging.SetupBaseLogger()
 	log.SetOutput(os.Stderr)
 
+	// Automatically align Go's soft memory limit with finite Linux container cgroup limits.
+	applyDefaultMemoryLimit()
+
 	// Core application variables.
 	var err error
 	var cfg *config.Config

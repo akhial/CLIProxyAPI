@@ -43,6 +43,9 @@ server:
   # Responses are compressed only when the client advertises zstd or gzip in
   # Accept-Encoding; WebSocket upgrades are never wrapped. Encoder memory is
   # retained for the lifetime of an open stream and depends on prior pool usage.
+  # High-concurrency / large-media trade-off: disabling response-compression (or
+  # raising min-bytes) lowers per-stream encoder RSS and CPU usage at the cost of
+  # higher downstream network bandwidth.
   response-compression:
     # Default: true.
     enabled: true
@@ -76,7 +79,8 @@ server:
     cert: ""
     key: ""
 
-  # When true, disable high-overhead request logging and HTTP middleware features to reduce per-request memory usage under high concurrency.
+  # When true, disable high-overhead request logging and HTTP middleware features to reduce
+  # per-request memory usage and allocations under high concurrency or large-media workloads.
   commercial-mode: false
 
   # Enable local network mDNS / DNS-SD service discovery (RFC 6762 / RFC 6763).
@@ -120,12 +124,14 @@ server:
     # - "batch": coalesce concurrent writes via fsync'd db.Batch (crash-safe durability, fewer fsyncs under concurrency).
     # - "periodic": open bbolt with NoSync/NoFreelistSync, flush dirty writes via db.Sync every sync-interval
     #   and on graceful shutdown (lowest fsync/CoW write amplification; abrupt host crash/power loss may require deleting kv.db).
+    # High-concurrency trade-off: "batch" or "periodic" cuts disk I/O and bbolt CoW page growth under heavy cache churn.
     sync-mode: "sync"
     # Periodic db.Sync interval when sync-mode is "periodic" (Go duration string, minimum "100ms"; default: "5s").
     sync-interval: "5s"
     # Skip redundant sliding-TTL rewrites (KVExpire and same-value CAS lease renewals) in local bbolt while
     # remaining TTL is at or above this fraction of the requested TTL.
     # Range: 0 (default: disabled, refresh on every hit) or (0, 1) (e.g. 0.5 skips rewrites until < 50% TTL remains).
+    # High-concurrency trade-off: setting 0.5 avoids unnecessary write transactions and page growth on hot hits.
     ttl-refresh-threshold: 0
 
 # Management API settings
@@ -1444,6 +1450,8 @@ oauth:
                                                 # account whose weekly reset is next), stop Antigravity on TOS_VIOLATION or a revoked grant
       # refresh-lead: 5m                        # optional lead before token expiry
       # gzip-request-min-bytes: -1              # -1 disables compression; 0 considers every generation body
+                                                # Trade-off: a positive threshold (e.g. 16384) reduces egress on large text prompts
+                                                # while avoiding gzip buffer/CPU overhead on small or already-compressed media payloads
       # preserve-stream-usage-metadata: false   # preserve intermediate usage in upstream SSE frames
       # user-agent-platform: darwin/arm64       # host or an explicit Go OS/architecture pair
       # strict-hub-envelope: false              # generate session-scoped Hub request IDs
@@ -1528,9 +1536,12 @@ observability:
 
     # Maximum number of error log files retained when request logging is disabled.
     # When exceeded, the oldest error log files are deleted. Default is 10. Set to 0 to disable cleanup.
+    # Error-only capture bounds the spooled client request body at 2 MiB and upstream API request capture at 512 KiB.
     error-logs-max-files: 10
 
     # Record proxy request/response logs. Management requests are excluded.
+    # Large uncompressed client request bodies (> 256 KiB) are spooled to disk;
+    # compressed client request bodies are decoded up to 2 MiB for logging.
     request-log: false
 
   usage:
@@ -1543,6 +1554,8 @@ observability:
     redis-usage-queue-retention-seconds: 60
 
   # Enable pprof HTTP debug server (host:port). Keep it bound to localhost for safety.
+  # Useful for capturing live heap/allocs profiles under high-concurrency or large-media workloads;
+  # keep disabled in production when unused to avoid exposing diagnostic endpoints.
   pprof:
     enable: false
     addr: "127.0.0.1:8316"

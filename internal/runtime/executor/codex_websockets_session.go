@@ -18,6 +18,11 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+const (
+	codexWebsocketReadChannelBuffer      = 256
+	codexWebsocketMaxTerminalResponseIDs = 256
+)
+
 type codexWebsocketSessionStore struct {
 	mu       sync.Mutex
 	sessions map[string]*codexWebsocketSession
@@ -87,7 +92,8 @@ type codexWebsocketSession struct {
 
 	responseStateConn *websocket.Conn
 	// Presence marks a terminal response; the value is its optional effort update.
-	terminalResponseIDs map[string]string
+	terminalResponseIDs   map[string]string
+	terminalResponseOrder []string
 	// activeResponseID is the newest response known to run, or to have run,
 	// on responseStateConn. The read loop sets it on response.created and on
 	// the terminal event of that same response, before the payload is
@@ -162,7 +168,7 @@ func (s *codexWebsocketSession) activate(conn *websocket.Conn) chan codexWebsock
 	if s == nil || conn == nil {
 		return nil
 	}
-	ch := make(chan codexWebsocketRead, 4096)
+	ch := make(chan codexWebsocketRead, codexWebsocketReadChannelBuffer)
 	s.activeMu.Lock()
 	if s.terminalConn == conn && s.terminalErr != nil {
 		errTerminal := s.terminalErr
@@ -251,8 +257,36 @@ func (s *codexWebsocketSession) resetTerminalError(conn *websocket.Conn) {
 	if s.responseStateConn != conn {
 		s.responseStateConn = conn
 		s.terminalResponseIDs = make(map[string]string)
+		s.terminalResponseOrder = nil
 	}
 	s.activeMu.Unlock()
+}
+
+func (s *codexWebsocketSession) recordTerminalResponseIDLocked(id string) {
+	if id == "" {
+		return
+	}
+	if s.terminalResponseIDs == nil {
+		s.terminalResponseIDs = make(map[string]string)
+	}
+	if _, exists := s.terminalResponseIDs[id]; exists {
+		s.terminalResponseIDs[id] = ""
+		return
+	}
+	clonedID := strings.Clone(id)
+	s.terminalResponseIDs[clonedID] = ""
+	s.terminalResponseOrder = append(s.terminalResponseOrder, clonedID)
+	for len(s.terminalResponseOrder) > codexWebsocketMaxTerminalResponseIDs {
+		oldest := s.terminalResponseOrder[0]
+		s.terminalResponseOrder[0] = ""
+		s.terminalResponseOrder = s.terminalResponseOrder[1:]
+		delete(s.terminalResponseIDs, oldest)
+	}
+	if cap(s.terminalResponseOrder) > 2*codexWebsocketMaxTerminalResponseIDs && len(s.terminalResponseOrder) <= codexWebsocketMaxTerminalResponseIDs {
+		compacted := make([]string, len(s.terminalResponseOrder))
+		copy(compacted, s.terminalResponseOrder)
+		s.terminalResponseOrder = compacted
+	}
 }
 
 func (s *codexWebsocketSession) markTerminalError(conn *websocket.Conn, err error) bool {
@@ -1072,7 +1106,7 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 						if terminalID != "" && effectiveEventType != "error" {
 							// Match the pre-existing terminal-ID recording,
 							// which never covered error events.
-							sess.terminalResponseIDs[terminalID] = ""
+							sess.recordTerminalResponseIDLocked(terminalID)
 						}
 						if runningActive && terminalID != "" && sess.activeResponseID == terminalID {
 							sess.activeResponseTerminal = true

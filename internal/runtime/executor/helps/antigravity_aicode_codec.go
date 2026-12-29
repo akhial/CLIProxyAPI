@@ -1368,6 +1368,104 @@ func stripGoogleOneAICreditsFromArray(res ojson.Result) (*ojson.Doc, bool, bool)
 	return arrDoc, true, true
 }
 
+// cloneAntigravityDocShallowForFrame constructs a new *ojson.Doc copying top-level
+// and request.* fields by immutable raw string view (avoiding full doc.Bytes()
+// copies of large untouched fields such as request.contents) when doc has a clean
+// non-duplicated, non-escaped object structure. Returns (nil, false) when a full
+// fallback copy is required.
+func cloneAntigravityDocShallowForFrame(
+	doc *ojson.Doc,
+	skipTop func(string) bool,
+	skipReq func(string) bool,
+	replaceTopKey string,
+	replaceTopRaw string,
+) (*ojson.Doc, bool) {
+	if doc == nil {
+		return nil, false
+	}
+	info := inspectAntigravityDocStructure(doc, true)
+	if info.malformed || info.hasEscaped || info.hasTopDup || info.hasReqDup || !info.rootIsObject || info.requestCount > 1 {
+		return nil, false
+	}
+	for _, k := range info.topKeys {
+		if k == "" {
+			return nil, false
+		}
+	}
+	for _, rk := range info.reqKeys {
+		if rk == "" {
+			return nil, false
+		}
+	}
+	out := ojson.NewDocString("{}")
+	replaced := false
+	for _, k := range info.topKeys {
+		if replaceTopKey != "" && k == replaceTopKey {
+			if replaceTopRaw != "" {
+				if err := out.SetRaw(":"+ojson.Escape(k), replaceTopRaw); err != nil {
+					return nil, false
+				}
+				replaced = true
+			}
+			continue
+		}
+		if skipTop != nil && skipTop(k) {
+			continue
+		}
+		if k == "request" && info.firstRequestIsObj {
+			if err := out.SetRaw(":request", "{}"); err != nil {
+				return nil, false
+			}
+			for _, rk := range info.reqKeys {
+				if skipReq != nil && skipReq(rk) {
+					continue
+				}
+				val := doc.Get("request." + ojson.Escape(rk))
+				raw := strings.TrimSpace(val.Raw)
+				if !val.Exists() || raw == "" {
+					return nil, false
+				}
+				if err := out.SetRaw(":request.:"+ojson.Escape(rk), raw); err != nil {
+					return nil, false
+				}
+			}
+			continue
+		}
+		val := doc.Get(ojson.Escape(k))
+		raw := strings.TrimSpace(val.Raw)
+		if !val.Exists() || raw == "" {
+			return nil, false
+		}
+		if err := out.SetRaw(":"+ojson.Escape(k), raw); err != nil {
+			return nil, false
+		}
+	}
+	if replaceTopKey != "" && replaceTopRaw != "" && !replaced {
+		if err := out.SetRaw(":"+ojson.Escape(replaceTopKey), replaceTopRaw); err != nil {
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+func isAntigravityV1InternalTopOmitKey(key string) bool {
+	switch key {
+	case "parent", "entitlement", "aicode", "enabled_credit_types":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAntigravityV1InternalReqOmitKey(key string) bool {
+	switch key {
+	case "parent", "entitlement", "aicode", "enabledCreditTypes", "enabled_credit_types":
+		return true
+	default:
+		return false
+	}
+}
+
 // SuppressAntigravityV1InternalPaidCreditsDoc returns a v1internal document with
 // GOOGLE_ONE_AI removed from enabledCreditTypes (and any snake_case or nested
 // credit copies) without mutating doc. If no non-GOOGLE_ONE_AI credit entries
@@ -1386,14 +1484,17 @@ func SuppressAntigravityV1InternalPaidCreditsDoc(doc *ojson.Doc) *ojson.Doc {
 	if !needsEdit {
 		return doc
 	}
-	out := ojson.NewDoc(doc.Bytes())
+	out, ok := cloneAntigravityDocShallowForFrame(doc, nil, nil, "", "")
+	if !ok {
+		out = ojson.NewDoc(doc.Bytes())
+	}
 	for _, path := range v1InternalCreditFieldPaths {
 		filteredDoc, changed, hasRemaining := stripGoogleOneAICreditsFromArray(out.Get(path))
 		if !changed {
 			continue
 		}
 		if hasRemaining {
-			_ = out.SetRawBytes(path, filteredDoc.Bytes())
+			_ = out.SetRaw(path, filteredDoc.String())
 		} else {
 			_ = out.Delete(path)
 		}
@@ -1423,14 +1524,29 @@ func frameAntigravityV1InternalDoc(ctx context.Context, doc *ojson.Doc, omitCred
 	if !needsFrame {
 		return doc
 	}
+	effectiveCredits, hasCredits := resolveV1InternalEffectiveCredits(ctx, doc, omitCredits, staged)
+	replaceRaw := ""
+	if hasCredits {
+		replaceRaw = strings.TrimSpace(effectiveCredits.Raw)
+	}
+	if !hasCredits || replaceRaw != "" {
+		if framed, ok := cloneAntigravityDocShallowForFrame(
+			doc,
+			isAntigravityV1InternalTopOmitKey,
+			isAntigravityV1InternalReqOmitKey,
+			"enabledCreditTypes",
+			replaceRaw,
+		); ok {
+			return framed
+		}
+	}
 	framed := ojson.NewDoc(doc.Bytes())
-	effectiveCredits, hasCredits := resolveV1InternalEffectiveCredits(ctx, framed, omitCredits, staged)
 	StripAntigravityAICodeOnlyFieldsDoc(framed)
 	_ = framed.Delete("request.enabledCreditTypes")
 	_ = framed.Delete("request.enabled_credit_types")
 	_ = framed.Delete("enabled_credit_types")
 	if hasCredits {
-		_ = framed.SetRawBytes("enabledCreditTypes", []byte(effectiveCredits.Raw))
+		_ = framed.SetRaw("enabledCreditTypes", strings.TrimSpace(effectiveCredits.Raw))
 	} else {
 		_ = framed.Delete("enabledCreditTypes")
 	}
@@ -1718,16 +1834,16 @@ func ToAICodeGenerateContentDocWithOptions(v1InternalDoc *ojson.Doc, opts AICode
 	if effectiveExp != "" {
 		aicodeDoc := ojson.NewDocString("{}")
 		if hasExistingAICode {
-			aicodeDoc = ojson.NewDoc([]byte(existingAICode.Raw))
+			aicodeDoc = ojson.NewDocString(existingAICode.Raw)
 		}
 		_ = aicodeDoc.Set("experience", effectiveExp)
 		_ = aicodeDoc.Delete("enabled_credits")
 		if isNonEmptyJSONArray(effectiveCredits) {
-			_ = aicodeDoc.SetRawBytes("enabledCredits", []byte(effectiveCredits.Raw))
+			_ = aicodeDoc.SetRaw("enabledCredits", strings.TrimSpace(effectiveCredits.Raw))
 		} else {
 			_ = aicodeDoc.Delete("enabledCredits")
 		}
-		_ = out.SetRawBytes("aicode", aicodeDoc.Bytes())
+		_ = out.SetRaw("aicode", aicodeDoc.String())
 	} else if modelRes := v1InternalDoc.Get("model"); modelRes.Type == ojson.String {
 		if trimmedModel := strings.TrimSpace(modelRes.String()); trimmedModel != "" {
 			_ = out.Set("model", trimmedModel)
@@ -1744,14 +1860,17 @@ func ToAICodeGenerateContentDocWithOptions(v1InternalDoc *ojson.Doc, opts AICode
 
 	// Hoist ONLY canonical request.* fields without falling back to top-level or
 	// snake_case aliases so fields deleted by FinalizePayloadDoc can never be
-	// resurrected.
+	// resurrected. Use SetRaw with immutable raw slices to avoid copying large
+	// untouched fields such as contents.
 	for _, field := range aicodeCanonicalRequestHoistFields {
 		if field == "sessionId" && opts.BusinessMode {
 			continue
 		}
 		val := v1InternalDoc.Get("request." + field)
-		if val.Exists() && val.Type != ojson.Null && val.Raw != "" {
-			_ = out.SetRawBytes(field, []byte(val.Raw))
+		if val.Exists() && val.Type != ojson.Null {
+			if raw := strings.TrimSpace(val.Raw); raw != "" {
+				_ = out.SetRaw(field, raw)
+			}
 		}
 	}
 	if errEnums := applyAICodeRequestEnumsDoc(out, "", false); errEnums != nil {
@@ -1767,7 +1886,9 @@ func ToAICodeGenerateContentDocWithOptions(v1InternalDoc *ojson.Doc, opts AICode
 		existingEnt = v1InternalDoc.Get("entitlement")
 	}
 	if existingEnt.Exists() && existingEnt.IsObject() {
-		_ = out.SetRawBytes("entitlement", []byte(existingEnt.Raw))
+		if raw := strings.TrimSpace(existingEnt.Raw); raw != "" {
+			_ = out.SetRaw("entitlement", raw)
+		}
 	}
 	if opts.Staged == nil && trimmedTier != "" {
 		if existingTier := out.Get("entitlement.userTier"); !existingTier.Exists() || strings.TrimSpace(existingTier.String()) == "" {

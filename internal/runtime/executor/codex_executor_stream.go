@@ -21,6 +21,8 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+const codexStreamMaxErrorBodyBytes = 512 << 10
+
 func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
 	ctx = e.withCodexExtraUserAgents(ctx)
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
@@ -166,6 +168,11 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	}
 	// The finalizer and its rule snapshot are only needed during preparation.
 	httpReq = httpReq.WithContext(ctx)
+	requestCtx = nil
+	originalTranslated = nil
+	originalDoc = nil
+	req.Payload = nil
+	opts.OriginalRequest = nil
 	upstreamModel := strings.Clone(strings.TrimSpace(doc.Get("model").String()))
 	if upstreamModel != "" && upstreamModel != baseModel {
 		reporter.SetUpstreamModel(upstreamModel)
@@ -243,7 +250,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	}
 	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		data, readErr := io.ReadAll(httpResp.Body)
+		data, readErr := io.ReadAll(io.LimitReader(httpResp.Body, codexStreamMaxErrorBodyBytes))
 		if errClose := httpResp.Body.Close(); errClose != nil {
 			log.Errorf("codex executor: close response body error: %v", errClose)
 		}
@@ -291,7 +298,10 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		})
 	}
 	var body []byte
-	claudeInputTokens := helps.NewClaudeInputTokenState(from, to, responseFormat, originalPayload)
+	var claudeInputTokens *helps.ClaudeInputTokenState
+	if responseFormat == sdktranslator.FormatClaude {
+		claudeInputTokens = helps.NewClaudeInputTokenState(from, to, responseFormat, originalPayload)
+	}
 	var param any
 	if modelOnly != nil {
 		originalPayload, doc = nil, nil
@@ -431,6 +441,8 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 					if eventType == "response.completed" || eventType == "response.done" {
 						cacheCodexReasoningReplayFromCompleted(replayScope, data)
 					}
+					outputItemsByIndex = nil
+					outputItemsFallback = nil
 					translatedLine = append([]byte("data: "), data...)
 				}
 			} else {
@@ -603,6 +615,9 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				}
 				switch eventType {
 				case "response.output_item.done":
+					if outputItemsByIndex == nil {
+						outputItemsByIndex = make(map[int64][]byte)
+					}
 					collectCodexOutputItemDone(data, outputItemsByIndex, &outputItemsFallback)
 				case "response.completed", "response.incomplete", "response.done":
 					terminalSuccess = true
@@ -620,6 +635,8 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 					if eventType == "response.completed" || eventType == "response.done" {
 						cacheCodexReasoningReplayFromCompleted(replayScope, data)
 					}
+					outputItemsByIndex = nil
+					outputItemsFallback = nil
 					translatedLine = append([]byte("data: "), data...)
 				}
 			} else {

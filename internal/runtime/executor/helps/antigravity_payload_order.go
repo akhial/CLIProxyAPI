@@ -110,6 +110,10 @@ func serializeOwnedAntigravityPayload(raw []byte, orderAgentKeys bool) []byte {
 	if orderAgentKeys {
 		p.pos = 0
 		if changes := p.plan(); changes.first != 0 {
+			if p.canApplyInPlace() {
+				p.applyInPlace()
+				return p.raw
+			}
 			return p.emit(changes.first)
 		}
 	}
@@ -177,6 +181,95 @@ func (p *agentOrderer) join(list *agentEditList, suffix agentEditList) {
 		p.objects[list.last-1].next = suffix.first
 	}
 	list.last = suffix.last
+}
+
+// canApplyInPlace checks whether applying all recorded object reorders in
+// post-order via memmove + small non-anchor scratch stays within a bounded
+// total byte shift (4x payload size), avoiding quadratic memmove on deeply
+// nested unordered trees while eliminating the second full-payload allocation
+// on real requests.
+func (p *agentOrderer) canApplyInPlace() bool {
+	limit := int64(len(p.raw)) * 4
+	var totalShift int64
+	for i := range p.objects {
+		edit := p.objects[i]
+		moves := p.moves[edit.from:edit.to]
+		if len(moves) < 2 {
+			continue
+		}
+		anchorIdx := 0
+		anchorLen := moves[0].end - moves[0].start
+		for j := 1; j < len(moves); j++ {
+			if l := moves[j].end - moves[j].start; l > anchorLen {
+				anchorLen = l
+				anchorIdx = j
+			}
+		}
+		prefixLen := 0
+		for j := 0; j < anchorIdx; j++ {
+			prefixLen += (moves[j].end - moves[j].start) + 1
+		}
+		if edit.start+prefixLen != moves[anchorIdx].start {
+			totalShift += int64(anchorLen)
+			if totalShift > limit {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// applyInPlace reorders every recorded object in place inside p.raw in
+// post-order (children before ancestors). Because compactWhitespace removed
+// all whitespace outside strings, every object reorder preserves its exact
+// byte length, so child reorders never invalidate enclosing member spans.
+// Each object keeps its largest member in place (shifted with memmove-safe
+// copy) and buffers only the smaller sibling members in a reusable scratch
+// slice, avoiding a second full-payload allocation.
+func (p *agentOrderer) applyInPlace() {
+	var smallScratch [512]byte
+	scratch := smallScratch[:0]
+	for i := range p.objects {
+		edit := p.objects[i]
+		moves := p.moves[edit.from:edit.to]
+		if len(moves) < 2 {
+			continue
+		}
+		anchorIdx := 0
+		anchorLen := moves[0].end - moves[0].start
+		for j := 1; j < len(moves); j++ {
+			if l := moves[j].end - moves[j].start; l > anchorLen {
+				anchorLen = l
+				anchorIdx = j
+			}
+		}
+		objLen := edit.end - edit.start
+		otherLen := objLen - anchorLen
+		if cap(scratch) < otherLen {
+			scratch = make([]byte, 0, otherLen)
+		}
+		scratch = scratch[:0]
+		for j := 0; j < anchorIdx; j++ {
+			scratch = append(scratch, p.raw[moves[j].start:moves[j].end]...)
+			scratch = append(scratch, ',')
+		}
+		prefixLen := len(scratch)
+		for j := anchorIdx + 1; j < len(moves); j++ {
+			scratch = append(scratch, ',')
+			scratch = append(scratch, p.raw[moves[j].start:moves[j].end]...)
+		}
+		anchor := moves[anchorIdx]
+		dstAnchorStart := edit.start + prefixLen
+		if dstAnchorStart != anchor.start {
+			copy(p.raw[dstAnchorStart:dstAnchorStart+anchorLen], p.raw[anchor.start:anchor.end])
+		}
+		if prefixLen > 0 {
+			copy(p.raw[edit.start:dstAnchorStart], scratch[:prefixLen])
+		}
+		if len(scratch) > prefixLen {
+			copy(p.raw[dstAnchorStart+anchorLen:edit.end], scratch[prefixLen:])
+		}
+	}
 }
 
 // Emission keeps continuations only for reordered objects. A continuation

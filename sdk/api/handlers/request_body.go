@@ -24,6 +24,10 @@ const MaxRequestBodyBytesContextKey = "maxRequestBodyBytes"
 // multi-megabyte base64 payloads in a single allocation.
 const maxRequestBodyPreallocBytes = 4 << 20
 
+// maxVerifiedRequestBodyGrowBytes caps the one-shot growth target after the client
+// has actually delivered maxRequestBodyPreallocBytes of body bytes.
+const maxVerifiedRequestBodyGrowBytes = 64 << 20
+
 // ReadRawRequestBody reads the raw HTTP request body without Content-Encoding decoding,
 // preallocating from Content-Length when available to avoid io.ReadAll slice-doubling copies.
 func ReadRawRequestBody(c *gin.Context) ([]byte, error) {
@@ -35,14 +39,33 @@ func ReadRawRequestBody(c *gin.Context) ([]byte, error) {
 }
 
 func readAllWithContentLengthHint(r io.Reader, contentLength, maxBytes int64) ([]byte, error) {
-	if contentLength <= 0 || contentLength > maxRequestBodyPreallocBytes || (maxBytes > 0 && contentLength > maxBytes) {
+	if contentLength <= 0 || (maxBytes > 0 && contentLength > maxBytes) {
 		return io.ReadAll(r)
 	}
+	initialCap := int(contentLength) + 1
+	growTarget := 0
+	if contentLength > maxRequestBodyPreallocBytes {
+		initialCap = maxRequestBodyPreallocBytes
+		growLimit := int64(maxVerifiedRequestBodyGrowBytes)
+		if maxBytes > 0 && maxBytes < growLimit {
+			growLimit = maxBytes
+		}
+		if contentLength <= growLimit {
+			growTarget = int(contentLength) + 1
+		}
+	}
 	// Allocate one extra byte so an exact Content-Length body hits EOF without triggering slice growth.
-	buf := make([]byte, 0, int(contentLength)+1)
+	buf := make([]byte, 0, initialCap)
 	for {
 		if len(buf) == cap(buf) {
-			buf = append(buf, 0)[:len(buf)]
+			if growTarget > cap(buf) {
+				next := make([]byte, len(buf), growTarget)
+				copy(next, buf)
+				buf = next
+				growTarget = 0
+			} else {
+				buf = append(buf, 0)[:len(buf)]
+			}
 		}
 		n, err := r.Read(buf[len(buf):cap(buf)])
 		buf = buf[:len(buf)+n]

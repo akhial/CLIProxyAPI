@@ -53,22 +53,47 @@ func acpSearchKey(root ojson.Result, caller string) string {
 	return acpPromptKey(caller, acpSearchText(acpSingleItem(root.Get("contents"))))
 }
 
-// RecordAntigravityACPSearchCalls grants one follow-up per model tool call.
-// Store only the scoped query digest and session, never the search text.
-func RecordAntigravityACPSearchCalls(opts executor.Options, request, response []byte) {
-	if !bytes.Contains(response, []byte("search_web")) {
-		return
-	}
+// AntigravityACPSearchMeta holds the lightweight request metadata needed to
+// record ACP search_web tool calls from responses without retaining the full
+// translated request payload.
+type AntigravityACPSearchMeta struct {
+	caller    string
+	sessionID string
+	active    bool
+}
+
+// Active reports whether the request is eligible to record ACP search_web tool calls.
+func (m AntigravityACPSearchMeta) Active() bool {
+	return m.active
+}
+
+// ExtractAntigravityACPSearchMeta extracts minimal ACP search correlation metadata
+// from opts and the translated Antigravity request payload. Returned strings are
+// detached from the input buffers so callers can release the request bytes.
+func ExtractAntigravityACPSearchMeta(opts executor.Options, request []byte) AntigravityACPSearchMeta {
 	caller := acpCallerKey(opts.Metadata)
-	if caller == "default" {
-		return
+	if caller == "default" || len(request) == 0 {
+		return AntigravityACPSearchMeta{}
 	}
 	doc := ojson.NewDoc(request)
 	session := doc.Get("request.sessionId").String()
 	if session == "" || doc.Get("requestType").String() != "agent" || !acpDeclaresTool(doc, "search_web") {
+		return AntigravityACPSearchMeta{}
+	}
+	return AntigravityACPSearchMeta{
+		caller:    strings.Clone(caller),
+		sessionID: strings.Clone(session),
+		active:    true,
+	}
+}
+
+// RecordAntigravityACPSearchCallsWithMeta grants one follow-up per model tool call
+// using pre-extracted request metadata.
+// Store only the scoped query digest and session, never the search text.
+func RecordAntigravityACPSearchCallsWithMeta(meta AntigravityACPSearchMeta, response []byte) {
+	if !meta.active || !bytes.Contains(response, []byte("search_web")) {
 		return
 	}
-	session = strings.Clone(session)
 	for _, part := range ojson.GetBytesNoCopy(response, "candidates.0.content.parts").Array() {
 		call := part.Get("functionCall")
 		if call.Get("name").Str != "search_web" {
@@ -81,13 +106,22 @@ func RecordAntigravityACPSearchCalls(opts executor.Options, request, response []
 		if domain := call.Get("args.domain").Str; domain != "" {
 			query += " site:" + domain
 		}
-		key := acpPromptKey(caller, query)
+		key := acpPromptKey(meta.caller, query)
 		c := defaultACPSessionCorrelator
 		c.mu.Lock()
 		now := c.now()
-		pushPendingLocked(c.searches, key, acpPendingSession{sessionID: session, expiresAt: now.Add(acpPendingPromptTTL)}, now)
+		pushPendingLocked(c.searches, key, acpPendingSession{sessionID: meta.sessionID, expiresAt: now.Add(acpPendingPromptTTL)}, now)
 		c.mu.Unlock()
 	}
+}
+
+// RecordAntigravityACPSearchCalls grants one follow-up per model tool call.
+// Store only the scoped query digest and session, never the search text.
+func RecordAntigravityACPSearchCalls(opts executor.Options, request, response []byte) {
+	if !bytes.Contains(response, []byte("search_web")) {
+		return
+	}
+	RecordAntigravityACPSearchCallsWithMeta(ExtractAntigravityACPSearchMeta(opts, request), response)
 }
 
 func (c *acpSessionCorrelator) hasSearch(key string) bool {

@@ -249,6 +249,9 @@ func (w *ResponseWriterWrapper) WriteHeader(statusCode int) {
 					w.requestInfo.RequestID,
 				)
 				if err == nil {
+					// The request body has already been written to the streaming log;
+					// clear any in-memory copy so it is not pinned for the stream lifetime.
+					w.requestInfo.Body = nil
 					chunkChan := make(chan []byte, 100) // Buffered channel for async writes
 					doneChan := make(chan struct{})
 					w.streamWriter = streamWriter
@@ -341,8 +344,7 @@ func (w *ResponseWriterWrapper) currentCapturedRequestBody() []byte {
 			break
 		}
 	}
-	w.requestInfo.Body = decodeCapturedRequestBodyForLogWithLimit(body, encoding, maxDeferredErrorRequestBodyBytes)
-	return w.requestInfo.Body
+	return decodeCapturedRequestBodyForLogWithLimit(body, encoding, maxDeferredErrorRequestBodyBytes)
 }
 
 // processStreamingChunks runs in a separate goroutine to process response chunks from the chunkChannel.

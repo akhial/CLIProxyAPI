@@ -394,6 +394,34 @@ func (e *AIStudioExecutor) consumeStream(
 	firstEvent wsrelay.StreamEvent,
 	wsStream <-chan wsrelay.StreamEvent,
 ) <-chan cliproxyexecutor.StreamChunk {
+	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
+	reqModel := req.Model
+	optsAlt := opts.Alt
+	toFormat := body.toFormat
+	var claudeInputTokens *helps.ClaudeInputTokenState
+	if responseFormat == sdktranslator.FormatClaude {
+		originalRequest := opts.OriginalRequest
+		if len(originalRequest) == 0 {
+			originalRequest = req.Payload
+		}
+		claudeInputTokens = helps.NewClaudeInputTokenState(opts.SourceFormat, toFormat, responseFormat, originalRequest)
+	}
+	var streamUsage helps.StreamUsageBuffer
+	streamUsage.SetRequestPayload(body.payload)
+	modelOnlyStream := sdktranslator.Default().ModelOnlyStream(toFormat, responseFormat)
+	var streamOriginalReq []byte
+	var streamTranslatedReq []byte
+	if modelOnlyStream == nil {
+		streamOriginalReq = helps.ApplyPatchOriginalRequest(req, opts)
+		streamTranslatedReq = translatedReq
+	}
+	// Release request payloads before starting the stream goroutine.
+	req.Payload = nil
+	opts.OriginalRequest = nil
+	body.payload = nil
+	body.replayRequestPayload = nil
+	translatedReq = nil
+
 	out := make(chan cliproxyexecutor.StreamChunk, 1)
 	go func(first wsrelay.StreamEvent) {
 		defer close(out)
@@ -401,14 +429,6 @@ func (e *AIStudioExecutor) consumeStream(
 			defer cancelStream()
 		}
 		defer reporter.EnsurePublished(ctx)
-		responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
-		originalRequest := opts.OriginalRequest
-		if len(originalRequest) == 0 {
-			originalRequest = req.Payload
-		}
-		claudeInputTokens := helps.NewClaudeInputTokenState(opts.SourceFormat, body.toFormat, responseFormat, originalRequest)
-		var streamUsage helps.StreamUsageBuffer
-		streamUsage.SetRequestPayload(body.payload)
 		var relayFrames helps.RelaySSEBuffer
 		observeRelayPayloadsForUsage := func(payloads [][]byte) {
 			for _, payload := range payloads {
@@ -445,7 +465,9 @@ func (e *AIStudioExecutor) consumeStream(
 				replayCommitted = true
 			}
 		}
-		helps.InitializeApplyPatchStream(ctx, body.toFormat, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translatedReq, &param)
+		if responseFormat == sdktranslator.FormatOpenAIResponse {
+			helps.InitializeApplyPatchStream(ctx, toFormat, responseFormat, reqModel, streamOriginalReq, streamTranslatedReq, &param)
+		}
 		metadataLogged := false
 		zeroOutputGuard := helps.NewGeminiZeroOutputStreamGuard(false, responseFormat)
 		failZeroOutput := func(finishReason string) bool {
@@ -454,10 +476,10 @@ func (e *AIStudioExecutor) consumeStream(
 			_ = helps.StopTranslatedClaudeStream(ctx, &streamErr, reporter, &streamUsage, out)
 			return false
 		}
-		translateCtx := context.WithValue(ctx, "alt", opts.Alt)
+		translateCtx := context.WithValue(ctx, "alt", optsAlt)
 		emitRelayFrame := func(frame []byte) bool {
 			filtered := helps.FilterSSEUsageMetadata(frame)
-			lines := helps.TranslateStreamWithClaudeInputTokens(translateCtx, body.toFormat, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translatedReq, filtered, &param, claudeInputTokens)
+			lines := helps.TranslateStreamWithTransform(translateCtx, modelOnlyStream, toFormat, responseFormat, reqModel, streamOriginalReq, streamTranslatedReq, filtered, &param, claudeInputTokens)
 			helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 			helps.CaptureTranslatedClaudeStreamError(responseFormat, lines, &streamErr, func(msg string) error {
 				return newGeminiTranslatedClaudeErrorStatusErr(msg)
@@ -553,7 +575,7 @@ func (e *AIStudioExecutor) consumeStream(
 			if ctx.Err() != nil {
 				return
 			}
-			lines := helps.TranslateStreamWithClaudeInputTokens(translateCtx, body.toFormat, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translatedReq, []byte("[DONE]"), &param, claudeInputTokens)
+			lines := helps.TranslateStreamWithTransform(translateCtx, modelOnlyStream, toFormat, responseFormat, reqModel, streamOriginalReq, streamTranslatedReq, []byte("[DONE]"), &param, claudeInputTokens)
 			helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 			helps.CaptureTranslatedClaudeStreamError(responseFormat, lines, &streamErr, func(msg string) error {
 				return newGeminiTranslatedClaudeErrorStatusErr(msg)
@@ -599,6 +621,16 @@ func (e *AIStudioExecutor) consumeStream(
 						break
 					}
 					if !processRelayFrames(relayFrames.Feed(event.Payload)) {
+						return false
+					}
+					if errRelay := relayFrames.Err(); errRelay != nil {
+						errOverflow := statusErr{code: http.StatusBadGateway, msg: errRelay.Error()}
+						helps.RecordAPIResponseError(ctx, e.cfg, errOverflow)
+						publishStreamFailure(errOverflow)
+						select {
+						case out <- cliproxyexecutor.StreamChunk{Err: errOverflow}:
+						case <-ctx.Done():
+						}
 						return false
 					}
 					break
@@ -679,7 +711,7 @@ func (e *AIStudioExecutor) consumeStream(
 						replayAccumulator.terminal = true
 					}
 				}
-				lines := helps.TranslateStreamWithClaudeInputTokens(translateCtx, body.toFormat, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translatedReq, event.Payload, &param, claudeInputTokens)
+				lines := helps.TranslateStreamWithTransform(translateCtx, modelOnlyStream, toFormat, responseFormat, reqModel, streamOriginalReq, streamTranslatedReq, event.Payload, &param, claudeInputTokens)
 				helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 				helps.CaptureTranslatedClaudeStreamError(responseFormat, lines, &streamErr, func(msg string) error {
 					return newGeminiTranslatedClaudeErrorStatusErr(msg)
@@ -841,8 +873,15 @@ func (e *AIStudioExecutor) translateRequest(ctx context.Context, req cliproxyexe
 	}
 	originalPayload := originalPayloadSource
 	translateCtx := helps.WithPayloadRequestPath(ctx, helps.PayloadRequestPath(opts))
-	originalTranslated := helps.TranslateRequestWithCodexMultiAgentV2(translateCtx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, stream)
-	payload, err := helps.TranslateRequestReturningError(translateCtx, opts.Headers, e.cfg, from, to, baseModel, req.Payload, stream, false)
+	needsFullOriginal, _ := helps.NeedsOriginalPayloadSnapshot(e.cfg, e.Identifier(), baseModel, to.String(), req, opts, nil)
+	var originalTranslated []byte
+	var payload []byte
+	var err error
+	if needsFullOriginal {
+		originalTranslated, payload, err = helps.TranslateRequestPairReturningError(translateCtx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, stream, false)
+	} else {
+		payload, err = helps.TranslateRequestReturningError(translateCtx, opts.Headers, e.cfg, from, to, baseModel, req.Payload, stream, false)
+	}
 	if err != nil {
 		return nil, translatedPayload{}, err
 	}

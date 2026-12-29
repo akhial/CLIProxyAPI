@@ -34,4 +34,7 @@ ENV TZ=Asia/Shanghai
 
 RUN cp /usr/share/zoneinfo/${TZ} /etc/localtime && echo "${TZ}" > /etc/timezone
 
+ENV GOGC=60
+ENV MALLOC_ARENA_MAX=2
+
 CMD ["./CLIProxyAPI"]

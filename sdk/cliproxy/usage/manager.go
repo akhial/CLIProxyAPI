@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -646,27 +647,50 @@ var closedDoneCh = func() chan struct{} {
 	return ch
 }()
 
-// Manager maintains a queue of usage records and delivers them to registered plugins.
-type Manager struct {
-	mu         sync.Mutex
-	cond       *sync.Cond
-	queue      []queueItem
-	started    bool
-	closed     bool
-	cancel     context.CancelFunc
-	done       chan struct{}
-	doneClosed bool
+const (
+	// defaultManagerQueueCapacity bounds the usage manager queue when a
+	// non-positive buffer size is supplied (or on a zero-value Manager).
+	defaultManagerQueueCapacity = 4096
 
-	queueSink Plugin
-	pluginsMu sync.RWMutex
-	plugins   []Plugin
-	named     map[string]int
+	// usageDropWarnInterval rate-limits warning logs when the usage queue drops records.
+	usageDropWarnInterval = 10 * time.Second
+)
+
+// Manager maintains a bounded queue of usage records for registered plugins
+// and a separate lossless queue for the built-in queueSink (credential health
+// and Home scheduler feedback).
+type Manager struct {
+	mu             sync.Mutex
+	cond           *sync.Cond
+	queue          []queueItem
+	head           int
+	count          int
+	maxQueue       int
+	droppedCount   uint64
+	lastDropWarnAt time.Time
+	sinkQueue      []queueItem
+	sinkHead       int
+	started        bool
+	closed         bool
+	cancel         context.CancelFunc
+	done           chan struct{}
+	doneClosed     bool
+
+	hasQueueSink atomic.Bool
+	queueSink    Plugin
+	pluginsMu    sync.RWMutex
+	plugins      []Plugin
+	named        map[string]int
 }
 
-// NewManager constructs a manager with a buffered queue.
+// NewManager constructs a manager with a bounded buffered queue.
 func NewManager(buffer int) *Manager {
+	if buffer <= 0 {
+		buffer = defaultManagerQueueCapacity
+	}
 	m := &Manager{
-		done: make(chan struct{}),
+		maxQueue: buffer,
+		done:     make(chan struct{}),
 	}
 	m.cond = sync.NewCond(&m.mu)
 	return m
@@ -678,6 +702,9 @@ func (m *Manager) ensureInitLocked() {
 	}
 	if m.done == nil {
 		m.done = make(chan struct{})
+	}
+	if m.maxQueue <= 0 {
+		m.maxQueue = defaultManagerQueueCapacity
 	}
 }
 
@@ -766,6 +793,7 @@ func (m *Manager) SetQueueSink(sink Plugin) {
 	}
 	m.pluginsMu.Lock()
 	m.queueSink = sink
+	m.hasQueueSink.Store(sink != nil)
 	m.pluginsMu.Unlock()
 }
 
@@ -858,9 +886,54 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 		m.started = true
 		startWorker = true
 	}
-	m.queue = append(m.queue, queueItem{ctx: ctx, record: record})
+	var warnDropped uint64
+	var warnCapacity int
+	item := queueItem{ctx: ctx, record: record}
+	if m.hasQueueSink.Load() {
+		// Built-in sink carries StateOnly credential health updates and Home
+		// scheduler completions; keep it lossless even when telemetry plugins lag.
+		m.sinkQueue = append(m.sinkQueue, item)
+	}
+	if !record.Fail.StateOnly {
+		if m.count >= m.maxQueue {
+			// Plugin telemetry queue is at capacity: overwrite and drop the oldest
+			// queued item in O(1) to bound memory growth when downstream plugins lag.
+			m.queue[m.head] = item
+			m.head = (m.head + 1) % len(m.queue)
+			m.droppedCount++
+			now := time.Now()
+			if m.lastDropWarnAt.IsZero() || now.Sub(m.lastDropWarnAt) >= usageDropWarnInterval {
+				m.lastDropWarnAt = now
+				warnDropped = m.droppedCount
+				warnCapacity = m.maxQueue
+			}
+		} else {
+			if m.count == len(m.queue) {
+				newCap := len(m.queue) * 2
+				if newCap == 0 {
+					newCap = min(16, m.maxQueue)
+				}
+				if newCap > m.maxQueue {
+					newCap = m.maxQueue
+				}
+				grown := make([]queueItem, newCap)
+				if m.count > 0 {
+					n := copy(grown, m.queue[m.head:])
+					copy(grown[n:], m.queue[:m.head])
+				}
+				m.queue = grown
+				m.head = 0
+			}
+			tail := (m.head + m.count) % len(m.queue)
+			m.queue[tail] = item
+			m.count++
+		}
+	}
 	cond := m.cond
 	m.mu.Unlock()
+	if warnDropped > 0 {
+		log.Warnf("usage: queue full (capacity=%d), dropped oldest record (total_dropped=%d)", warnCapacity, warnDropped)
+	}
 	if startWorker {
 		go m.run(workerCtx)
 	}
@@ -875,30 +948,69 @@ func (m *Manager) run(ctx context.Context) {
 	}()
 	for {
 		m.mu.Lock()
-		for !m.closed && len(m.queue) == 0 {
+		for !m.closed && m.count == 0 && m.sinkHead >= len(m.sinkQueue) {
 			m.cond.Wait()
 		}
-		if len(m.queue) == 0 && m.closed {
+		if m.sinkHead < len(m.sinkQueue) {
+			item := m.sinkQueue[m.sinkHead]
+			m.sinkQueue[m.sinkHead] = queueItem{}
+			m.sinkHead++
+			if m.sinkHead >= len(m.sinkQueue) {
+				m.sinkQueue = nil
+				m.sinkHead = 0
+			} else if m.sinkHead >= 64 && m.sinkHead*2 >= len(m.sinkQueue) {
+				rem := make([]queueItem, len(m.sinkQueue)-m.sinkHead)
+				copy(rem, m.sinkQueue[m.sinkHead:])
+				m.sinkQueue = rem
+				m.sinkHead = 0
+			}
+			m.mu.Unlock()
+			m.dispatchQueueSink(item)
+			continue
+		}
+		if m.count == 0 && m.closed {
 			m.mu.Unlock()
 			return
 		}
-		item := m.queue[0]
-		m.queue[0] = queueItem{}
-		m.queue = m.queue[1:]
+		item := m.queue[m.head]
+		m.queue[m.head] = queueItem{}
+		m.head = (m.head + 1) % len(m.queue)
+		m.count--
+		if m.count == 0 {
+			// Release backing slice once drained so idle managers retain zero queue memory.
+			m.queue = nil
+			m.head = 0
+		}
 		m.mu.Unlock()
-		m.dispatch(item)
+		m.dispatchPlugins(item)
 	}
 }
 
-func (m *Manager) dispatch(item queueItem) {
+func (m *Manager) dispatchQueueSink(item queueItem) {
 	m.pluginsMu.RLock()
-	sinks := make([]Plugin, 0, len(m.plugins)+1)
-	if m.queueSink != nil {
-		sinks = append(sinks, m.queueSink)
+	sink := m.queueSink
+	m.pluginsMu.RUnlock()
+	if sink == nil {
+		return
 	}
-	if !item.record.Fail.StateOnly {
-		sinks = append(sinks, m.plugins...)
+	delivery := item.record
+	if delivery.Detail.Measurements != nil {
+		delivery.Detail.Measurements = MeasurementsPtr(delivery.Detail.MeasurementSlice())
 	}
+	safeInvoke(sink, item.ctx, delivery)
+}
+
+func (m *Manager) dispatchPlugins(item queueItem) {
+	if item.record.Fail.StateOnly {
+		return
+	}
+	m.pluginsMu.RLock()
+	if len(m.plugins) == 0 {
+		m.pluginsMu.RUnlock()
+		return
+	}
+	sinks := make([]Plugin, len(m.plugins))
+	copy(sinks, m.plugins)
 	m.pluginsMu.RUnlock()
 	for _, plugin := range sinks {
 		if plugin == nil {
@@ -921,7 +1033,7 @@ func safeInvoke(plugin Plugin, ctx context.Context, record Record) {
 	plugin.HandleUsage(ctx, record)
 }
 
-var defaultManager = NewManager(512)
+var defaultManager = NewManager(defaultManagerQueueCapacity)
 
 // DefaultManager returns the global usage manager instance.
 func DefaultManager() *Manager { return defaultManager }

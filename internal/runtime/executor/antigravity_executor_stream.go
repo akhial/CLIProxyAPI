@@ -71,6 +71,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	}
 	ctx = cache.WithSignatureCacheScope(ctx, antigravitySignatureCacheScope(auth))
 	originalPayload, translated := prepared.originalPayload, prepared.translated
+	accessToken := prepared.token
 	req.Payload = originalPayload
 	selection := prepared.model
 	if selection.ID != baseModel {
@@ -87,7 +88,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	}
 
 	finalize := helps.NewPayloadFinalizerWithSourceModels(e.cfg, e.Identifier(), selection.ID, "antigravity", "request", prepared.originalTranslated, req, opts, baseModel)
-	ctx = helps.WithPayloadFinalizer(ctx, finalize)
+	finalizerCtx := helps.WithPayloadFinalizer(ctx, finalize)
 	e.obfuscateSensitiveWordsDoc(doc)
 	scrubAntigravityThoughtSignaturesDoc(ctx, doc, auth, selection.ID, opts, req)
 	sanitizeAntigravityGeminiRequestSignaturesDocContext(ctx, selection.ID, doc)
@@ -138,21 +139,32 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 		replayRequestPayload, _ = antigravityReplayRequestEnvelopeFromDoc(doc)
 	}
 	isNativePassthrough := helps.IsAntigravityNativeContinuationPassthrough(responseFormat)
-	reqCtx := withAntigravityRequestOptions(ctx, opts, req)
-	built, errReq := e.buildRequestForModelDocRouted(reqCtx, auth, prepared.token, selection.AntigravityModelSelection, doc, true, opts.Alt, baseURL, !isNativePassthrough, helps.AntigravitySessionIDForAuth(antigravityAuthID(auth), opts.Metadata, req.Metadata))
+	reqCtx := withAntigravityRequestOptions(finalizerCtx, opts, req)
+	built, errReq := e.buildRequestForModelDocRouted(reqCtx, auth, accessToken, selection.AntigravityModelSelection, doc, true, opts.Alt, baseURL, !isNativePassthrough, helps.AntigravitySessionIDForAuth(antigravityAuthID(auth), opts.Metadata, req.Metadata))
 	if errReq != nil {
 		err = errReq
 		return nil, err
 	}
-	httpReq := built.httpReq
+	streamReqCtx := withAntigravityRequestOptionsWithoutPayload(finalizerCtx, antigravityRequestOptionsFromContext(reqCtx))
+	reqTemplate := built.httpReq.Clone(ctx)
+	reqTemplate.Body = nil
+	reqTemplate.GetBody = nil
+	initialAttemptReq := built.httpReq.WithContext(ctx)
 	requestPayload := built.payload
 	leg1UnfinalizedBase := built.unfinalizedBase
 	canonicalTranslated := built.canonicalPayload()
 	usingAICode := built.usingAICode
+	aicodeExperimentFlags := built.aicodeExperimentFlags
+	// Clear fields already extracted into locals so built does not duplicate-pin them.
+	built.httpReq = nil
+	built.payload = nil
+	built.unfinalizedBase = nil
+	built.canonicalReqPayload = nil
 	aicodeFallbackUsed := false
 	translated = canonicalTranslated
 	reporter.SetTranslatedRequestMetadata(requestPayload, to.String())
 	tracedClient := helps.WithAntigravityHTTPClientTrace(httpClient, auth, "generate_stream")
+	streamClient := helps.StreamRequestClient{Client: tracedClient}
 	sleepFn := antigravityTPURetrySleep
 	streamStart := time.Now()
 	var httpResp *http.Response
@@ -164,10 +176,13 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 			aicodeLocGen = e.aicodeLocationBlockedGeneration(auth)
 		}
 		attemptCount = attempt
-		attemptReq := httpReq
-		if attempt > 0 {
+		var attemptReq *http.Request
+		if attempt == 0 && initialAttemptReq != nil {
+			attemptReq = initialAttemptReq
+			initialAttemptReq = nil
+		} else {
 			var errClone error
-			attemptReq, errClone = helps.CloneAntigravityAttemptRequest(reqCtx, httpReq, requestPayload)
+			attemptReq, errClone = helps.CloneAntigravityAttemptRequest(ctx, reqTemplate, requestPayload)
 			if errClone != nil {
 				err = errClone
 				return nil, err
@@ -175,7 +190,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 		}
 		cliproxyauth.RecordAntigravityBusinessExecutionAttempt(ctx, antigravityAuthID(auth))
 		var errDo error
-		httpResp, errDo = tracedClient.Do(attemptReq)
+		httpResp, errDo = streamClient.Do(attemptReq)
 		if errDo != nil {
 			if attempt < helps.AntigravityMaxTPURetries && ctx.Err() == nil && !errors.Is(errDo, context.Canceled) && !errors.Is(errDo, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errDo) {
 				backoff := helps.AntigravityTPURetryBackoff(attempt, nil)
@@ -260,18 +275,21 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				return nil, err
 			}
 			if usingAICode && !aicodeFallbackUsed {
-				if fbReason, okFB := e.shouldFallbackAICodeToV1InternalWithFlags(reqCtx, auth, built.aicodeExperimentFlags, httpResp.StatusCode, httpResp.StatusCode, bodyBytes); okFB {
+				if fbReason, okFB := e.shouldFallbackAICodeToV1InternalWithFlags(ctx, auth, aicodeExperimentFlags, httpResp.StatusCode, httpResp.StatusCode, bodyBytes); okFB {
 					log.Debugf("antigravity executor: aicode stream returned %d %s for %s, falling back to v1internal", httpResp.StatusCode, fbReason, antigravityAuthID(auth))
-					fbReq, fbPayload, fbUnfinalized, errFB := e.buildFallbackV1InternalRequest(reqCtx, auth, built)
+					fbReq, fbPayload, fbUnfinalized, errFB := e.buildFallbackV1InternalRequest(streamReqCtx, auth, built)
 					if errFB != nil {
 						err = errFB
 						return nil, err
 					}
-					httpReq = fbReq
+					reqTemplate = fbReq.Clone(ctx)
+					reqTemplate.Body = nil
+					reqTemplate.GetBody = nil
+					initialAttemptReq = fbReq.WithContext(ctx)
 					requestPayload = fbPayload
 					canonicalTranslated = fbPayload
 					translated = fbPayload
-					if len(fbUnfinalized) > 0 {
+					if !isNativePassthrough && len(fbUnfinalized) > 0 {
 						leg1UnfinalizedBase = fbUnfinalized
 					}
 					usingAICode = false
@@ -293,15 +311,11 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					}
 					if errRefresh401 == nil && newToken != "" {
 						if !usingAICode {
-							prepared.token = newToken
+							accessToken = newToken
 						}
-						refreshedReq, errClone := helps.CloneAntigravityAttemptRequest(reqCtx, httpReq, requestPayload)
-						if errClone != nil {
-							err = errClone
-							return nil, err
-						}
-						refreshedReq.Header.Set("Authorization", "Bearer "+newToken)
-						httpReq = refreshedReq
+						reqTemplate = reqTemplate.Clone(ctx)
+						reqTemplate.Header.Set("Authorization", "Bearer "+newToken)
+						initialAttemptReq = nil
 						attempt--
 						continue
 					}
@@ -357,6 +371,63 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	if isContinuationReq && incomingContToken != "" {
 		resumedReplayAcc = peekAntigravityPendingContinuationReplay(sigOwnershipScope, incomingContToken)
 	}
+	// Precompute scalar/lightweight stream metadata so the stream goroutine
+	// never captures prepared, req, opts, or unneeded request payload buffers.
+	reqModel := req.Model
+	resolveGrounding := shouldResolveAntigravityWebSearchGroundingURLs(from, originalPayload, translated)
+	acpSearchMeta := helps.ExtractAntigravityACPSearchMeta(opts, translated)
+	var claudeOriginalPayload []byte
+	if from == sdktranslator.FormatClaude && responseFormat == sdktranslator.FormatClaude {
+		claudeOriginalPayload = originalPayload
+	}
+	modelOnlyStream := sdktranslator.Default().ModelOnlyStream(to, responseFormat)
+	var firstChunkOriginalStream sdktranslator.ResponseStreamTransform
+	if modelOnlyStream == nil {
+		firstChunkOriginalStream = sdktranslator.Default().FirstChunkOriginalStream(to, responseFormat)
+	}
+	streamTransform := modelOnlyStream
+	if streamTransform == nil {
+		streamTransform = firstChunkOriginalStream
+	}
+	var streamOriginalRequest []byte
+	var streamTranslatedRequest []byte
+	applyPatchOriginal := helps.ApplyPatchOriginalRequest(req, opts)
+	switch {
+	case modelOnlyStream != nil:
+		// Snapshotted model-only stream transform needs neither request buffer.
+	case firstChunkOriginalStream != nil:
+		// Snapshotted transform reads originalRequestRawJSON until its first
+		// translated chunk is emitted (caching tool name mappings) and ignores
+		// requestRawJSON.
+		streamOriginalRequest = applyPatchOriginal
+	default:
+		streamOriginalRequest = applyPatchOriginal
+		streamTranslatedRequest = translated
+	}
+	var leg1BaseDoc *ojson.Doc
+	if !isNativePassthrough && len(leg1UnfinalizedBase) > 0 {
+		leg1BaseDoc = ojson.NewDoc(leg1UnfinalizedBase)
+	}
+	leg1UnfinalizedBase = nil
+	if !usingAICode && isNativePassthrough {
+		// Neither AICode->v1internal fallback nor proxy continuation can occur.
+		built = antigravityBuiltRequest{}
+		streamReqCtx = nil
+	}
+
+	// Release request-sized locals on the caller stack before spawning the stream
+	// goroutine and blocking on headersReady so long TTFT waits cannot pin them.
+	prepared = antigravityPreparedRequest{}
+	originalPayload = nil
+	translated = nil
+	applyPatchOriginal = nil
+	doc = nil
+	req = cliproxyexecutor.Request{}
+	opts = cliproxyexecutor.Options{}
+	reqCtx = nil
+	finalizerCtx = nil
+	finalize = nil
+
 	out := make(chan cliproxyexecutor.StreamChunk, 1)
 	headersReady := make(chan http.Header, 1)
 	stopDeliverySupport := usage.SupportStreamDelivery(ctx)
@@ -452,13 +523,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 		defer closeActiveResp()
 
 		var replayAccumulator *antigravityReasoningReplayAccumulator
-		if resumedReplayAcc != nil {
-			replayAccumulator = resumedReplayAcc.Clone()
-		} else {
-			replayAccumulator = newAntigravityReasoningReplayAccumulator(replayScope, replayRequestPayload)
-		}
 		var streamUsage helps.StreamUsageBuffer
-		streamUsage.SetRequestPayload(canonicalTranslated)
 		var streamErr error
 		var translatedClaudeErr error
 		var translatedErrorStopped bool
@@ -530,22 +595,46 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 			reporter.EnsurePublished(ctx)
 		}()
 
-		var leg1BaseDoc *ojson.Doc
-		if len(leg1UnfinalizedBase) > 0 {
-			leg1BaseDoc = ojson.NewDoc(leg1UnfinalizedBase)
-		}
 		var (
-			claudeInputTokens  *helps.ClaudeInputTokenState
-			zeroOutputGuard    *helps.GeminiZeroOutputStreamGuard
-			priorLegsUsage     []byte
-			lastValidPayload   []byte
-			legBudgetExhausted bool
-			currentLeg         = 1
-			currentLegPayload  = requestPayload
-			legAttempt         = 0
-			leg401Retried      = retried401
-			resetLogicalState  = true
+			claudeInputTokens     *helps.ClaudeInputTokenState
+			zeroOutputGuard       *helps.GeminiZeroOutputStreamGuard
+			priorLegsUsage        []byte
+			lastValidPayload      []byte
+			legBudgetExhausted    bool
+			postFirstByteReleased bool
+			currentLeg            = 1
+			currentLegPayload     = requestPayload
+			legAttempt            = 0
+			leg401Retried         = retried401
+			resetLogicalState     = true
 		)
+		releasePostFirstByteState := func() {
+			if postFirstByteReleased {
+				return
+			}
+			postFirstByteReleased = true
+			// Once the first chunk has been emitted to the client, pre-first-byte
+			// retries, AICode->v1internal fallback, and logical state resets are
+			// impossible. Drop request-sized buffers so long streams do not pin them.
+			requestPayload = nil
+			if currentLeg == 1 {
+				currentLegPayload = nil
+			}
+			canonicalTranslated = nil
+			replayRequestPayload = nil
+			resumedReplayAcc = nil
+			claudeOriginalPayload = nil
+			if firstChunkOriginalStream != nil {
+				streamOriginalRequest = nil
+			}
+			if isNativePassthrough {
+				built = antigravityBuiltRequest{}
+				leg1BaseDoc = nil
+				streamReqCtx = nil
+			} else if leg1BaseDoc != nil {
+				built.fallbackUnfinalizedBase = nil
+			}
+		}
 
 		// dialStreamLeg dials a same-auth upstream stream for the given leg payload.
 		// isRetry explicitly controls whether the retry counter is incremented so
@@ -576,7 +665,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				if usingAICode {
 					aicodeLocGen = e.aicodeLocationBlockedGeneration(auth)
 				}
-				nextReq, errClone := helps.CloneAntigravityAttemptRequest(reqCtx, httpReq, legPayload)
+				nextReq, errClone := helps.CloneAntigravityAttemptRequest(ctx, reqTemplate, legPayload)
 				if errClone != nil {
 					streamErr = errClone
 					stopDeliverySupport()
@@ -586,7 +675,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				}
 				currentPhase = antigravityStreamPhaseAwaitingHeaders
 				currentHTTPStatus = 0
-				nextResp, errDo := tracedClient.Do(nextReq)
+				nextResp, errDo := streamClient.Do(nextReq)
 				if errDo != nil {
 					if *retryAttempt < maxRetries && ctx.Err() == nil && !errors.Is(errDo, context.Canceled) && !errors.Is(errDo, context.DeadlineExceeded) && helps.IsAntigravityTPURetryableError(nil, errDo) {
 						backoff := helps.AntigravityTPURetryBackoff(*retryAttempt, nil)
@@ -681,9 +770,9 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 						return false
 					}
 					if !isContinuationLeg && usingAICode && !aicodeFallbackUsed && !emittedToClient && (zeroOutputGuard == nil || !zeroOutputGuard.Emitted()) {
-						if fbReason, okFB := e.shouldFallbackAICodeToV1InternalWithFlags(reqCtx, auth, built.aicodeExperimentFlags, nextResp.StatusCode, nextResp.StatusCode, bodyBytes); okFB {
+						if fbReason, okFB := e.shouldFallbackAICodeToV1InternalWithFlags(ctx, auth, aicodeExperimentFlags, nextResp.StatusCode, nextResp.StatusCode, bodyBytes); okFB {
 							log.Debugf("antigravity executor: aicode stream reconnect returned %d %s for %s, falling back to v1internal", nextResp.StatusCode, fbReason, antigravityAuthID(auth))
-							fbReq, fbPayload, fbUnfinalized, errFB := e.buildFallbackV1InternalRequest(reqCtx, auth, built)
+							fbReq, fbPayload, fbUnfinalized, errFB := e.buildFallbackV1InternalRequest(streamReqCtx, auth, built)
 							if errFB != nil {
 								activeHeaders = nextResp.Header.Clone()
 								streamErr = errFB
@@ -692,13 +781,17 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 								emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
 								return false
 							}
-							httpReq = fbReq
+							reqTemplate = fbReq.Clone(ctx)
+							reqTemplate.Body = nil
+							reqTemplate.GetBody = nil
 							requestPayload = fbPayload
 							legPayload = fbPayload
 							currentLegPayload = fbPayload
 							canonicalTranslated = fbPayload
-							translated = fbPayload
-							if len(fbUnfinalized) > 0 {
+							if streamTransform == nil {
+								streamTranslatedRequest = fbPayload
+							}
+							if !isNativePassthrough && len(fbUnfinalized) > 0 {
 								leg1BaseDoc = ojson.NewDoc(fbUnfinalized)
 							}
 							usingAICode = false
@@ -722,9 +815,10 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 							}
 							if errRefresh401 == nil && newToken != "" {
 								if !usingAICode {
-									prepared.token = newToken
+									accessToken = newToken
 								}
-								httpReq.Header.Set("Authorization", "Bearer "+newToken)
+								reqTemplate = reqTemplate.Clone(ctx)
+								reqTemplate.Header.Set("Authorization", "Bearer "+newToken)
 								continue
 							}
 							if ctx.Err() != nil && (errors.Is(errRefresh401, context.Canceled) || errors.Is(errRefresh401, context.DeadlineExceeded)) {
@@ -799,7 +893,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 	streamAttemptLoop:
 		for {
 			if resetLogicalState {
-				claudeInputTokens = helps.NewClaudeInputTokenState(from, to, responseFormat, originalPayload)
+				claudeInputTokens = helps.NewClaudeInputTokenState(from, to, responseFormat, claudeOriginalPayload)
 				streamUsage = helps.StreamUsageBuffer{}
 				streamUsage.SetRequestPayload(canonicalTranslated)
 				if resumedReplayAcc != nil {
@@ -822,7 +916,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				currentLegPayload = requestPayload
 				legAttempt = 0
 				zeroOutputGuard = helps.NewGeminiZeroOutputStreamGuard(true, responseFormat)
-				helps.InitializeApplyPatchStream(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, &param)
+				helps.InitializeApplyPatchStream(ctx, to, responseFormat, reqModel, streamOriginalRequest, streamTranslatedRequest, &param)
 				resetLogicalState = false
 			}
 
@@ -863,8 +957,10 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				chunkHasUsage := isKeepalive && antigravityPayloadHasUsageMetadata(p)
 				reporter.ObserveResponseModel(p)
 
-				p = e.resolveWebSearchGroundingURLs(ctx, auth, baseURL, prepared.token, from, originalPayload, translated, p)
-				chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, bytes.Clone(p), &param, claudeInputTokens)
+				if resolveGrounding {
+					p = helps.ResolveAntigravityGroundingURLsWithToken(ctx, e.cfg, auth, baseURL, accessToken, p)
+				}
+				chunks := helps.TranslateStreamWithTransform(ctx, streamTransform, to, responseFormat, reqModel, streamOriginalRequest, streamTranslatedRequest, bytes.Clone(p), &param, claudeInputTokens)
 				helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 				helps.CaptureTranslatedClaudeStreamError(responseFormat, chunks, &translatedClaudeErr, func(msg string) error {
 					return newGeminiTranslatedClaudeErrorStatusErr(msg)
@@ -879,13 +975,17 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					if len(chunks[i]) == 0 {
 						continue
 					}
-					helps.RecordAntigravityACPSearchCalls(opts, translated, chunks[i])
+					helps.RecordAntigravityACPSearchCallsWithMeta(acpSearchMeta, chunks[i])
 					if !emitChunk(cliproxyexecutor.StreamChunk{Payload: chunks[i]}) {
 						return false
 					}
 					emittedChunk = true
 					emittedToClient = true
 					legEmittedToClient = true
+					releasePostFirstByteState()
+					if currentLeg > 1 {
+						currentLegPayload = nil
+					}
 					if isNativePassthrough && currentLeg == 1 && legSawContinuation && legContinuationToken != "" && !nativeContinuationDelivered {
 						// A delivered nonterminal boundary counts for usage, not replay.
 						tok, boundary := helps.ExtractAntigravityContinuationToken(chunks[i])
@@ -942,7 +1042,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 							return
 						}
 					} else {
-						tailErr := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, []byte("[DONE]"), &param, claudeInputTokens)
+						tailErr := helps.TranslateStreamWithTransform(ctx, streamTransform, to, responseFormat, reqModel, streamOriginalRequest, streamTranslatedRequest, []byte("[DONE]"), &param, claudeInputTokens)
 						for i := range tailErr {
 							if len(tailErr[i]) == 0 {
 								continue
@@ -978,7 +1078,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					translatedErrorStopped = true
 					return
 				}
-				tail := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, []byte("[DONE]"), &param, claudeInputTokens)
+				tail := helps.TranslateStreamWithTransform(ctx, streamTransform, to, responseFormat, reqModel, streamOriginalRequest, streamTranslatedRequest, []byte("[DONE]"), &param, claudeInputTokens)
 				helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 				helps.CaptureTranslatedClaudeStreamError(responseFormat, tail, &translatedClaudeErr, func(msg string) error {
 					return newGeminiTranslatedClaudeErrorStatusErr(msg)
@@ -1026,10 +1126,10 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 						if usingAICode {
 							// Pass wire HTTP status 0 for HTTP 200 in-band SSE frames so strict
 							// 06 §19.3 zero-ErrorInfo 403 PERMISSION_DENIED fallback never fires on HTTP 200.
-							if fbReason, okFB := e.shouldFallbackAICodeToV1InternalWithFlags(reqCtx, auth, built.aicodeExperimentFlags, 0, statusCode, unwrappedPayload); okFB {
+							if fbReason, okFB := e.shouldFallbackAICodeToV1InternalWithFlags(ctx, auth, aicodeExperimentFlags, 0, statusCode, unwrappedPayload); okFB {
 								if currentLeg == 1 && !emittedToClient && !zeroOutputGuard.Emitted() && !aicodeFallbackUsed {
 									log.Debugf("antigravity executor: aicode stream in-band %d %s for %s, falling back to v1internal", statusCode, fbReason, antigravityAuthID(auth))
-									fbReq, fbPayload, fbUnfinalized, errFB := e.buildFallbackV1InternalRequest(reqCtx, auth, built)
+									fbReq, fbPayload, fbUnfinalized, errFB := e.buildFallbackV1InternalRequest(streamReqCtx, auth, built)
 									if errFB != nil {
 										streamErr = errFB
 										stopDeliverySupport()
@@ -1037,12 +1137,16 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 										emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
 										return
 									}
-									httpReq = fbReq
+									reqTemplate = fbReq.Clone(ctx)
+									reqTemplate.Body = nil
+									reqTemplate.GetBody = nil
 									requestPayload = fbPayload
 									currentLegPayload = fbPayload
 									canonicalTranslated = fbPayload
-									translated = fbPayload
-									if len(fbUnfinalized) > 0 {
+									if streamTransform == nil {
+										streamTranslatedRequest = fbPayload
+									}
+									if !isNativePassthrough && len(fbUnfinalized) > 0 {
 										leg1BaseDoc = ojson.NewDoc(fbUnfinalized)
 									}
 									usingAICode = false
@@ -1104,7 +1208,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 							}
 						}
 						if statusCode == http.StatusUnauthorized && e.shouldAttemptAntigravity401RefreshRetry(ctx, auth, "application/json", unwrappedPayload, false) {
-							rejectedToken := antigravityBearerTokenFromRequest(httpReq)
+							rejectedToken := antigravityBearerTokenFromRequest(reqTemplate)
 							canRetryInBand401 := !leg401Retried && !legEmittedToClient && !legObservedPayload && (currentLeg > 1 || (!emittedToClient && (zeroOutputGuard == nil || !zeroOutputGuard.Emitted())))
 							if canRetryInBand401 {
 								leg401Retried = true
@@ -1116,22 +1220,10 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 								}
 								if errRefresh401 == nil && newToken != "" {
 									if !usingAICode {
-										prepared.token = newToken
+										accessToken = newToken
 									}
-									redialPayload := requestPayload
-									if currentLeg > 1 {
-										redialPayload = currentLegPayload
-									}
-									refreshedReq, errClone := helps.CloneAntigravityAttemptRequest(reqCtx, httpReq, redialPayload)
-									if errClone != nil {
-										streamErr = errClone
-										stopDeliverySupport()
-										helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
-										emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
-										return
-									}
-									refreshedReq.Header.Set("Authorization", "Bearer "+newToken)
-									httpReq = refreshedReq
+									reqTemplate = reqTemplate.Clone(ctx)
+									reqTemplate.Header.Set("Authorization", "Bearer "+newToken)
 									if currentLeg == 1 {
 										if dialStreamLeg(requestPayload, false, false, &attempt, &leg401Retried, 0) {
 											resetLogicalState = true
@@ -1167,7 +1259,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 								e.evictRejectedAICodeAccessToken(auth, rejectedToken)
 							}
 						}
-						streamErr = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, statusCode, antigravityInBandSSEHeaders(resp.Header), unwrappedPayload, antigravityFailedAICodeToken(usingAICode, httpReq))
+						streamErr = e.applyAntigravityUpstreamError(ctx, auth, selection.ID, useCredits, replayScope, statusCode, antigravityInBandSSEHeaders(resp.Header), unwrappedPayload, antigravityFailedAICodeToken(usingAICode, reqTemplate))
 						streamErr = annotateAntigravityUnauthorizedError(streamErr, statusCode, leg401Retried, usingAICode, "application/json", unwrappedPayload, false)
 						stopDeliverySupport()
 						helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
@@ -1300,7 +1392,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				if currentLeg < helps.AntigravityMaxContinuationLegs {
 					if usingAICode {
 						// ContinuationToken is supported on v1internal CCPA only; route leg 2+ to v1internal.
-						contReq, contPayload, ccpaBaseDoc, errCont := e.buildContinuationV1InternalRequest(reqCtx, auth, built, leg1BaseDoc, legContinuationToken, selection.ID)
+						contReq, contPayload, ccpaBaseDoc, errCont := e.buildContinuationV1InternalRequest(streamReqCtx, auth, built, leg1BaseDoc, legContinuationToken, selection.ID)
 						if errCont != nil {
 							streamErr = errCont
 							stopDeliverySupport()
@@ -1308,14 +1400,16 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 							emitChunk(cliproxyexecutor.StreamChunk{Err: streamErr})
 							return
 						}
-						httpReq = contReq
+						reqTemplate = contReq.Clone(ctx)
+						reqTemplate.Body = nil
+						reqTemplate.GetBody = nil
 						currentLegPayload = contPayload
 						if ccpaBaseDoc != nil {
 							leg1BaseDoc = ccpaBaseDoc
 						}
 						usingAICode = false
 					} else {
-						contPayload, errCont := buildContinuationV1InternalPayload(ctx, built, leg1BaseDoc, legContinuationToken, selection.ID)
+						contPayload, errCont := buildContinuationV1InternalPayload(streamReqCtx, built, leg1BaseDoc, legContinuationToken, selection.ID)
 						if errCont != nil {
 							streamErr = errCont
 							stopDeliverySupport()
@@ -1392,7 +1486,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 					if len(errFrame) == 0 {
 						errFrame = []byte("[DONE]")
 					}
-					tailErr := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, errFrame, &param, claudeInputTokens)
+					tailErr := helps.TranslateStreamWithTransform(ctx, streamTransform, to, responseFormat, reqModel, streamOriginalRequest, streamTranslatedRequest, errFrame, &param, claudeInputTokens)
 					for i := range tailErr {
 						if !emitChunk(cliproxyexecutor.StreamChunk{Payload: tailErr[i]}) {
 							return
@@ -1418,7 +1512,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				// stream as a successful completion. A clean EOF is a normal end
 				// even without finishReason: real Antigravity tool-call streams
 				// end that way (see antigravityNoFinishReasonSSE).
-				tail := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, []byte("[DONE]"), &param, claudeInputTokens)
+				tail := helps.TranslateStreamWithTransform(ctx, streamTransform, to, responseFormat, reqModel, streamOriginalRequest, streamTranslatedRequest, []byte("[DONE]"), &param, claudeInputTokens)
 				helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 				helps.CaptureTranslatedClaudeStreamError(responseFormat, tail, &translatedClaudeErr, func(msg string) error {
 					return newGeminiTranslatedClaudeErrorStatusErr(msg)
@@ -1454,6 +1548,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 			return
 		}
 	}(httpResp, attemptCount)
+	httpResp = nil
 	finalHeaders := <-headersReady
 	return &cliproxyexecutor.StreamResult{Headers: finalHeaders, Chunks: out}, nil
 }
