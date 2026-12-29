@@ -1952,7 +1952,15 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	// Local bindings complete inside Pick; failed selections release speculative credit.
 	defer func() { reservation.finish(selected != nil && errPick == nil) }()
 	entry := selectorLogEntry(ctx)
-	if isCountTokensOperationMetadata(opts.Metadata) {
+	countTokens := isCountTokensOperationMetadata(opts.Metadata)
+	defer func() {
+		// Bound picks skip the ranking, so record them here.
+		if selected != nil && errPick == nil && !countTokens {
+			selectorResetBoost(s.fallback).noteOpus(selected.ID, weightedSelectorStateModel(ctx, model))
+		}
+	}()
+	if countTokens {
+		ctx = context.WithValue(ctx, skipOpusClaimKey{}, true)
 		now := time.Now()
 		availabilityCandidates := auths
 		if _, weighted := s.fallback.(*WeightedRoundRobinSelector); weighted {
@@ -4202,6 +4210,11 @@ func (s *SessionAffinitySelector) onResultWithExplicitBinding(res Result) (*expl
 		// keep the session bound to its original credential.
 		return nil, false
 	}
+	// A failure leaves the mark alone, as another session may still be on the account.
+	if res.Success {
+		selectorResetBoost(s.fallback).noteOpus(res.AuthID, nsModel)
+	}
+
 	if !res.Success && isHomeLCPPreserveCrossAccountPinMetadata(res.Options.Metadata) {
 		// Already cross-account bound on Antigravity: keep the binding intact
 		// so upstream failures cannot trigger a second cross-account failover.
