@@ -2,6 +2,7 @@ package auth
 
 import (
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -9,7 +10,7 @@ import (
 // to weekly-reset routing. The caller must enable session affinity.
 func NewOpusReserveSelector(fableTarget bool) *WeightedRoundRobinSelector {
 	return &WeightedRoundRobinSelector{resetBoost: &weeklyResetBoost{
-		opusSessionReserve: true, fableResetTarget: fableTarget,
+		opusSessionReserve: true, fableResetTarget: fableTarget, opusActivity: &opusActivity{},
 	}}
 }
 
@@ -17,28 +18,39 @@ func (b *weeklyResetBoost) reserveOpus(model string) bool {
 	return b != nil && b.opusSessionReserve && strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "claude-opus")
 }
 
-// opusReserveIdleAfter is how long an account must go without a request before it counts
-// as having no session to protect. It leaves room for a long reply or tool run.
+// opusReserveIdleAfter is how long an account must go without an Opus request before it
+// counts as having no session to protect. It leaves room for a long tool run.
 const opusReserveIdleAfter = 15 * time.Minute
 
-func (b *weeklyResetBoost) lastPickedRegistry() *quotaHintRegistry[time.Time] {
-	if b.lastPicked != nil {
-		return b.lastPicked
-	}
-	return defaultLastPicked
+// opusActivity records when an Opus request last started or finished on each account.
+type opusActivity struct {
+	// admit makes choosing an idle account and marking it busy one step, so concurrent
+	// new sessions cannot share its opening.
+	admit sync.Mutex
+	last  quotaHintRegistry[time.Time]
 }
 
-// notePick records that a request was sent to authID.
-func (b *weeklyResetBoost) notePick(authID string) {
-	if b != nil && b.opusSessionReserve {
+// skipOpusClaimKey marks a pick that spends no quota and must not take the opening.
+type skipOpusClaimKey struct{}
+
+// noteOpus records an Opus request on authID.
+func (b *weeklyResetBoost) noteOpus(authID, model string) {
+	if b.reserveOpus(model) {
 		now := b.clock()
-		b.lastPickedRegistry().set(authID, now, now)
+		b.opusActivity.last.set(authID, now, now)
 	}
 }
 
-// idle reports whether no request reached auth within opusReserveIdleAfter.
-func (b *weeklyResetBoost) idle(auth *Auth, now time.Time) bool {
-	last, _, ok := b.lastPickedRegistry().get(auth.ID)
+// releaseOpus reopens authID after a failed Opus request moved its session away.
+func (b *weeklyResetBoost) releaseOpus(authID, model string) {
+	if b.reserveOpus(model) {
+		b.opusActivity.last.delete(authID)
+	}
+}
+
+// opusIdle reports whether auth had no Opus request within opusReserveIdleAfter.
+func (b *weeklyResetBoost) opusIdle(auth *Auth, now time.Time) bool {
+	last, _, ok := b.opusActivity.last.get(auth.ID)
 	return !ok || now.Sub(last) >= opusReserveIdleAfter
 }
 
@@ -73,7 +85,7 @@ func (b *weeklyResetBoost) reserveOpusSessions(weights map[string]int64, auths [
 			used += (100 - b.fableUsed(auth, now)) / 2
 		}
 		left := 100 - used
-		if left <= opusReservePercent(deadline.Sub(now)) && (left <= 0 || !b.idle(auth, now)) {
+		if left <= opusReservePercent(deadline.Sub(now)) && (left <= 0 || !b.opusIdle(auth, now)) {
 			draining = append(draining, auth.ID)
 		} else {
 			hasRoom = true

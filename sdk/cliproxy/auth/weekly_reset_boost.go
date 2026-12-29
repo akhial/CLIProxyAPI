@@ -108,8 +108,8 @@ type weeklyResetBoost struct {
 	// fableResetTarget concentrates Fable on one credential with a Fable reset.
 	fableResetTarget   bool
 	opusSessionReserve bool
-	// lastPicked holds when a request last went to each credential, for the Opus reserve.
-	lastPicked *quotaHintRegistry[time.Time]
+	// opusActivity is set whenever opusSessionReserve is.
+	opusActivity *opusActivity
 }
 
 // selectorResetBoost returns the weekly-reset boost of a weighted selector, if any.
@@ -620,7 +620,6 @@ var (
 	defaultWeeklyQuotaHints  = &quotaHintRegistry[WeeklyQuota]{}
 	defaultSessionQuotaHints = &quotaHintRegistry[SessionQuota]{}
 	defaultRoutingStats      = &quotaHintRegistry[RoutingStats]{}
-	defaultLastPicked        = &quotaHintRegistry[time.Time]{}
 )
 
 // SetWeeklyQuotaHint records a credential's weekly window as observed by a source
@@ -779,10 +778,21 @@ func (s *WeightedRoundRobinSelector) reserveWeeklyResetScoped(ctx context.Contex
 	if boost == nil || authID != "" {
 		return s.reserveScoped(route, priority, transportClass, available, authID)
 	}
+	stateModel := weightedSelectorStateModel(ctx, model)
+	skipClaim, _ := ctx.Value(skipOpusClaimKey{}).(bool)
+	claim := !skipClaim && boost.reserveOpus(stateModel)
+	if claim {
+		boost.opusActivity.admit.Lock()
+		defer boost.opusActivity.admit.Unlock()
+	}
 	vector := authWeightVector(available)
-	boost.rankAuthWeights(vector, available, weightedSelectorStateModel(ctx, model))
+	boost.rankAuthWeights(vector, available, stateModel)
 	auths, ids, weights := weightedPoolFromVector(available, vector)
-	return s.reservePoolScoped(route, priority, transportClass, auths, weights, ids, authID)
+	picked, reservation := s.reservePoolScoped(route, priority, transportClass, auths, weights, ids, authID)
+	if claim && picked != nil {
+		boost.noteOpus(picked.ID, stateModel)
+	}
+	return picked, reservation
 }
 
 // weightedPoolFromVector returns the candidates of auths that keep a positive weight in

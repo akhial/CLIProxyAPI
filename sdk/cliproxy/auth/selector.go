@@ -1954,12 +1954,13 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	entry := selectorLogEntry(ctx)
 	countTokens := isCountTokensOperationMetadata(opts.Metadata)
 	defer func() {
-		// Counting tokens spends no quota, so it does not make an account busy.
+		// Bound picks skip the ranking, so record them here.
 		if selected != nil && errPick == nil && !countTokens {
-			selectorResetBoost(s.fallback).notePick(selected.ID)
+			selectorResetBoost(s.fallback).noteOpus(selected.ID, weightedSelectorStateModel(ctx, model))
 		}
 	}()
 	if countTokens {
+		ctx = context.WithValue(ctx, skipOpusClaimKey{}, true)
 		now := time.Now()
 		availabilityCandidates := auths
 		if _, weighted := s.fallback.(*WeightedRoundRobinSelector); weighted {
@@ -4209,6 +4210,12 @@ func (s *SessionAffinitySelector) onResultWithExplicitBinding(res Result) (*expl
 		// keep the session bound to its original credential.
 		return nil, false
 	}
+	if boost := selectorResetBoost(s.fallback); res.Success {
+		boost.noteOpus(res.AuthID, nsModel)
+	} else {
+		boost.releaseOpus(res.AuthID, nsModel)
+	}
+
 	if !res.Success && isHomeLCPPreserveCrossAccountPinMetadata(res.Options.Metadata) {
 		// Already cross-account bound on Antigravity: keep the binding intact
 		// so upstream failures cannot trigger a second cross-account failover.
