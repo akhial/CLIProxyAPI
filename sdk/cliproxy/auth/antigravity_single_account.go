@@ -528,12 +528,15 @@ func (m *Manager) pickAntigravityAccountForMissingModel(auths []*Auth, current *
 
 // refuseExhaustedAntigravityAccount keeps an exhausted account from serving any model.
 // For the model in a quota cooldown it returns the account so the selector reports
-// that cooldown (see antigravityEarliestCooldownError); other models (flash-lite, with
-// their own quota) get the same cooldown as an error and never reach the account, so
-// they cannot renew the idle gap.
+// that cooldown (see antigravityEarliestCooldownError), unless the shared pool, which
+// blocks every model, resets later. Other models (flash-lite, with their own quota) get
+// the same cooldown as an error and never reach the account, so they cannot renew the
+// idle gap.
 func (m *Manager) refuseExhaustedAntigravityAccount(auth *Auth, model string, until, now time.Time) (string, error) {
-	if exhausted, _ := m.hasLongQuotaCooldown(auth, model, now); exhausted {
-		return auth.ID, nil
+	if exhausted, next := m.hasLongQuotaCooldown(auth, model, now); exhausted {
+		if long, poolNext := antigravitySharedPoolExhausted(auth, now); !long || !poolNext.After(next) {
+			return auth.ID, nil
+		}
 	}
 	return "", newModelCooldownError(model, "antigravity", until.Sub(now))
 }
@@ -605,10 +608,11 @@ func (m *Manager) hasLongQuotaCooldown(auth *Auth, model string, now time.Time) 
 }
 
 // antigravityAccountExhausted reports whether auth is in a long quota cooldown for
-// model or is out of the shared pool, and when the earliest such cooldown ends.
+// model or is out of the shared pool, and when it can serve model again: at the later
+// of the two resets, since an account out of the shared pool serves no model.
 func (m *Manager) antigravityAccountExhausted(auth *Auth, model string, now time.Time) (bool, time.Time) {
 	exhausted, until := m.hasLongQuotaCooldown(auth, model, now)
-	if long, next := antigravitySharedPoolExhausted(auth, now); long && (!exhausted || next.Before(until)) {
+	if long, next := antigravitySharedPoolExhausted(auth, now); long && (!exhausted || next.After(until)) {
 		exhausted, until = true, next
 	}
 	return exhausted, until
