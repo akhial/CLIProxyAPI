@@ -1199,3 +1199,42 @@ func TestAntigravitySingleAccount_PinnedRequestReportsOwnReset(t *testing.T) {
 	}
 	assertResetNear(t, singleAccountModel, cooldown.resetIn, 5*time.Hour)
 }
+
+// otherProviderExecutor serves the same calls as another provider on the same route.
+type otherProviderExecutor struct{ *singleAccountExecutor }
+
+func (otherProviderExecutor) Identifier() string { return "gemini" }
+
+func TestAntigravitySingleAccount_OtherProviderKeepsItsReset(t *testing.T) {
+	// Antigravity cannot serve the model at all, so only the other provider's reset counts.
+	for _, tc := range []struct {
+		name   string
+		model  string
+		halted string
+	}{
+		{"active account lacks the model", singleAccountSideModel, ""},
+		{"halted", singleAccountModel, "sa-other-a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager, exec := newSingleAccountManager(t, "sa-other-a")
+			manager.RegisterExecutor(otherProviderExecutor{exec})
+			if _, err := manager.Register(context.Background(), &Auth{ID: "sa-other-g", Provider: "gemini", Status: StatusActive}); err != nil {
+				t.Fatalf("Register: %v", err)
+			}
+			registry.GetGlobalRegistry().RegisterClient("sa-other-g", "gemini", []*registry.ModelInfo{{ID: tc.model}})
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient("sa-other-g") })
+			reset := 2 * time.Hour
+			manager.MarkResult(context.Background(), Result{AuthID: "sa-other-g", Provider: "gemini", Model: tc.model, Error: &Error{Code: "RESOURCE_EXHAUSTED", HTTPStatus: http.StatusTooManyRequests}, RetryAfter: &reset})
+			manager.antigravityGuard.mu.Lock()
+			manager.antigravityGuard.active, manager.antigravityGuard.halted = "sa-other-a", tc.halted
+			manager.antigravityGuard.mu.Unlock()
+
+			_, err := manager.Execute(context.Background(), []string{"antigravity", "gemini"}, cliproxyexecutor.Request{Model: tc.model}, cliproxyexecutor.Options{})
+			var cooldown *modelCooldownError
+			if !errors.As(err, &cooldown) {
+				t.Fatalf("request error = %v, want a model cooldown", err)
+			}
+			assertResetNear(t, tc.model, cooldown.resetIn, reset)
+		})
+	}
+}

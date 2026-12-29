@@ -206,7 +206,7 @@ func (e *modelCooldownError) Error() string {
 	if e.cause != nil {
 		causeText := ExtractUpstreamErrorSummary(e.cause.Error())
 		if e.hideCauseReset {
-			causeText = strings.TrimRight(upstreamResetTextPattern.ReplaceAllString(causeText, ""), " :")
+			causeText = strings.TrimSpace(strings.TrimRight(upstreamResetTextPattern.ReplaceAllString(causeText, ""), " :"))
 		}
 		if causeText != "" {
 			errorBody["last_upstream_error"] = causeText
