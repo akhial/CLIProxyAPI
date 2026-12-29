@@ -2,6 +2,7 @@ package auth
 
 import (
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -9,12 +10,41 @@ import (
 // to weekly-reset routing. The caller must enable session affinity.
 func NewOpusReserveSelector(fableTarget bool) *WeightedRoundRobinSelector {
 	return &WeightedRoundRobinSelector{resetBoost: &weeklyResetBoost{
-		opusSessionReserve: true, fableResetTarget: fableTarget,
+		opusSessionReserve: true, fableResetTarget: fableTarget, opusActivity: &opusActivity{},
 	}}
 }
 
 func (b *weeklyResetBoost) reserveOpus(model string) bool {
 	return b != nil && b.opusSessionReserve && strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "claude-opus")
+}
+
+// opusReserveIdleAfter is how long an account must go without an Opus request before it
+// counts as having no session to protect. It leaves room for a long tool run.
+const opusReserveIdleAfter = 15 * time.Minute
+
+// opusActivity records when an Opus request last started or finished on each account.
+type opusActivity struct {
+	// admit makes choosing an idle account and marking it busy one step, so concurrent
+	// new sessions cannot share its opening.
+	admit sync.Mutex
+	last  quotaHintRegistry[time.Time]
+}
+
+// skipOpusClaimKey marks a pick that spends no quota and must not take the opening.
+type skipOpusClaimKey struct{}
+
+// noteOpus records an Opus request on authID.
+func (b *weeklyResetBoost) noteOpus(authID, model string) {
+	if b.reserveOpus(model) {
+		now := b.clock()
+		b.opusActivity.last.set(authID, now, now)
+	}
+}
+
+// opusIdle reports whether auth had no Opus request within opusReserveIdleAfter.
+func (b *weeklyResetBoost) opusIdle(auth *Auth, now time.Time) bool {
+	last, _, ok := b.opusActivity.last.get(auth.ID)
+	return !ok || now.Sub(last) >= opusReserveIdleAfter
 }
 
 // opusReservePercent protects five weekly percentage points. In the final
@@ -27,7 +57,9 @@ func opusReservePercent(left time.Duration) float64 {
 
 // reserveOpusSessions runs only on unbound picks. Preserve normal ranking
 // when there is no known alternative with headroom. The actual expiry matters
-// here, not the adjusted deadline used to order accounts.
+// here, not the adjusted deadline used to order accounts. The reserve exists for
+// sessions already on the account, so an idle one with quota left takes a new session,
+// whose requests then close it again.
 func (b *weeklyResetBoost) reserveOpusSessions(weights map[string]int64, auths []*Auth, now time.Time, fable *Auth) {
 	var draining []string
 	hasRoom := false
@@ -45,7 +77,8 @@ func (b *weeklyResetBoost) reserveOpusSessions(weights map[string]int64, auths [
 		} else if fable != nil && fable.ID == auth.ID {
 			used += (100 - b.fableUsed(auth, now)) / 2
 		}
-		if 100-used <= opusReservePercent(deadline.Sub(now)) {
+		left := 100 - used
+		if left <= opusReservePercent(deadline.Sub(now)) && (left <= 0 || !b.opusIdle(auth, now)) {
 			draining = append(draining, auth.ID)
 		} else {
 			hasRoom = true
