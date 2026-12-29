@@ -188,7 +188,7 @@ func TestOpusReserveConfigAndReload(t *testing.T) {
 	}
 	pool := weeklyResetRoutingAuths(t)
 	now := time.Now().Add(time.Second)
-	for i, p := range []float64{96, 20} {
+	for i, p := range []float64{99, 20} {
 		coreauth.SetWeeklyQuotaHint(pool[i].ID, coreauth.WeeklyQuota{ResetAt: now.Add(time.Duration(i+1) * 24 * time.Hour), UsedPercent: p}, now)
 	}
 	for i, s := range []coreauth.Selector{a, b} {

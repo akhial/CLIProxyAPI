@@ -239,9 +239,10 @@ routing:
   # fable-reset-target: false
   # With weekly-reset routing and affinity, keep the final 5 percentage points
   # of Claude Opus capacity for existing sessions when another account has room.
-  # An account without Opus requests for 15 minutes takes one new session.
-  # Release the reserve gradually over the last five hours. A general reset
-  # changes where new Opus sessions start without moving active sessions.
+  # Such an account still takes enough new sessions to use up what is left by its
+  # reset: at least one, more as the reset nears, and all of them in the last two
+  # hours. A general reset changes where new Opus sessions start without moving
+  # active sessions.
   # opus-session-reserve: false
   # For OAuth/file credentials, add a top-level numeric "weight" field to the auth JSON.
   # Enable universal session-sticky routing for all clients.

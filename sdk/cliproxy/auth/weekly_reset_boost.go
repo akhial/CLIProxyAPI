@@ -790,7 +790,8 @@ func (s *WeightedRoundRobinSelector) reserveWeeklyResetScoped(ctx context.Contex
 	auths, ids, weights := weightedPoolFromVector(available, vector)
 	picked, reservation := s.reservePoolScoped(route, priority, transportClass, auths, weights, ids, authID)
 	if claim && picked != nil {
-		boost.noteOpus(picked.ID, stateModel)
+		session, _ := ctx.Value(opusSessionKey{}).(string)
+		boost.claimOpus(picked.ID, session, stateModel)
 	}
 	return picked, reservation
 }

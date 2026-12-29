@@ -46,6 +46,7 @@ func (s *SessionAffinitySelector) pickWithAffinityReservation(ctx context.Contex
 		}
 		return s.fallback.Pick(ctx, provider, model, opts, auths)
 	}
+	ctx = context.WithValue(ctx, opusSessionKey{}, sessionMetadataString(opts.Metadata, cliproxyexecutor.CanonicalSessionIDMetadataKey))
 	picked, pending, errPick := weighted.reserveForRequest(ctx, provider, model, opts, auths, bound)
 	*reservation = pending
 	return picked, errPick
