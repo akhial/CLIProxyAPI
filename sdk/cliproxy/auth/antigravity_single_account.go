@@ -584,7 +584,15 @@ func (m *Manager) antigravityBackAt(ctx context.Context, model string, now time.
 		}
 	}
 	for _, auth := range auths {
-		if auth == current || isAuthDisabled(auth) || (excludeZeroWeight && authWeight(auth) <= 0) || m.antigravityLacksModel(auth, strings.TrimSpace(model)) {
+		if isAuthDisabled(auth) || (excludeZeroWeight && authWeight(auth) <= 0) || m.antigravityLacksModel(auth, strings.TrimSpace(model)) {
+			continue
+		}
+		if !m.lazyAntigravityCatalogEnabled() && !m.antigravityOffersModel(auth, strings.TrimSpace(model)) {
+			// Outside lazy mode, a switch to a cold account never loads its catalog, so it
+			// may leave Antigravity unable to serve model.
+			return time.Time{}
+		}
+		if auth == current {
 			continue
 		}
 		at, _ := m.antigravityAccountBackAt(auth, model, now)

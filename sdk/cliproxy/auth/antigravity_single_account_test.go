@@ -1206,24 +1206,29 @@ type otherProviderExecutor struct{ *singleAccountExecutor }
 func (otherProviderExecutor) Identifier() string { return "gemini" }
 
 func TestAntigravitySingleAccount_OtherProviderKeepsItsReset(t *testing.T) {
-	// Antigravity cannot serve the model at all, so only the other provider's reset counts.
+	// Antigravity cannot serve the model sooner, so only the other provider's reset counts.
 	for _, tc := range []struct {
-		name   string
-		model  string
-		halted string
+		name     string
+		model    string
+		cooldown time.Duration
+		halted   string
 	}{
-		{"active account lacks the model", singleAccountSideModel, ""},
-		{"halted", singleAccountModel, "sa-other-a"},
+		{"active account lacks the model", singleAccountSideModel, 0, ""},
+		{"active account exhausted", singleAccountModel, 5 * time.Hour, ""},
+		{"halted", singleAccountModel, 0, "sa-other-a"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			manager, exec := newSingleAccountManager(t, "sa-other-a")
-			registerAntigravityAuth(t, manager, "sa-other-b") // no catalog yet: no reason to switch
+			registerAntigravityAuth(t, manager, "sa-other-b") // no catalog, and not in lazy mode: never served
 			manager.RegisterExecutor(otherProviderExecutor{exec})
 			if _, err := manager.Register(context.Background(), &Auth{ID: "sa-other-g", Provider: "gemini", Status: StatusActive}); err != nil {
 				t.Fatalf("Register: %v", err)
 			}
 			registry.GetGlobalRegistry().RegisterClient("sa-other-g", "gemini", []*registry.ModelInfo{{ID: tc.model}})
 			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient("sa-other-g") })
+			if tc.cooldown > 0 {
+				putAuthInQuotaCooldown(manager, "sa-other-a", tc.cooldown)
+			}
 			reset := 2 * time.Hour
 			manager.MarkResult(context.Background(), Result{AuthID: "sa-other-g", Provider: "gemini", Model: tc.model, Error: &Error{Code: "RESOURCE_EXHAUSTED", HTTPStatus: http.StatusTooManyRequests}, RetryAfter: &reset})
 			manager.antigravityGuard.mu.Lock()
