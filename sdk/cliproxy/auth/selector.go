@@ -114,6 +114,22 @@ type modelCooldownError struct {
 	cause          error
 	claudeCooldown bool
 	claudeSignals  map[string]string
+	// hideCauseReset drops the reset time from the cause's text, which would contradict
+	// a resetIn that comes from somewhere else.
+	hideCauseReset bool
+}
+
+var upstreamResetTextPattern = regexp.MustCompile(`(?i)\s*\b(?:(?:(?:your )?quota will )?resets?|(?:please )?retry) (?:in|after) [0-9][0-9hms.]*[hms]\b\.?`)
+
+// withAntigravityReset returns a copy of e that resets when Antigravity is back.
+func (e *modelCooldownError) withAntigravityReset(resetIn time.Duration) *modelCooldownError {
+	corrected := *e
+	corrected.resetIn, corrected.hideCauseReset = max(resetIn, 0), true
+	corrected.claudeCooldown, corrected.claudeSignals = false, nil
+	if corrected.provider != "antigravity" {
+		corrected.provider = ""
+	}
+	return &corrected
 }
 
 // NewModelCooldownError creates an error representing model-level cooldown.
@@ -188,7 +204,11 @@ func (e *modelCooldownError) Error() string {
 		errorBody["provider"] = e.provider
 	}
 	if e.cause != nil {
-		if causeText := ExtractUpstreamErrorSummary(e.cause.Error()); causeText != "" {
+		causeText := ExtractUpstreamErrorSummary(e.cause.Error())
+		if e.hideCauseReset {
+			causeText = strings.TrimSpace(strings.TrimRight(upstreamResetTextPattern.ReplaceAllString(causeText, ""), " :"))
+		}
+		if causeText != "" {
 			errorBody["last_upstream_error"] = causeText
 			message += fmt.Sprintf(" (last error: %s)", causeText)
 			errorBody["message"] = message

@@ -129,9 +129,12 @@ func (m *Manager) pickNextMixedGuarded(ctx context.Context, providers []string, 
 		}
 	})
 	if errGuard != nil && len(providers) == 1 {
-		return nil, nil, "", errGuard
+		return nil, nil, "", m.antigravityCooldownError(ctx, errGuard, providers, routeModel, pickOpts, now)
 	}
 	auth, executor, provider, errPick := m.pickNextMixed(ctx, providers, routeModel, pickOpts, mergeAuthIDs(tried, excluded))
+	if errPick != nil {
+		errPick = m.antigravityCooldownError(ctx, errPick, providers, routeModel, pickOpts, now)
+	}
 	if errPick == nil && auth != nil && canonicalSchedulingProvider(provider) == "antigravity" {
 		if errUse := m.confirmAntigravityPick(auth.ID, time.Now()); errUse != nil {
 			return nil, nil, "", errUse
@@ -532,6 +535,95 @@ func (m *Manager) refuseExhaustedAntigravityAccount(auth *Auth, model string, un
 		return auth.ID, nil
 	}
 	return "", newModelCooldownError(model, "antigravity", until.Sub(now))
+}
+
+// antigravityCooldownError corrects the reset time of a cooldown error, which reflects
+// only the active account's cooldown for model, to when Antigravity can serve model again.
+func (m *Manager) antigravityCooldownError(ctx context.Context, err error, providers []string, model string, opts cliproxyexecutor.Options, now time.Time) error {
+	var cooldown *modelCooldownError
+	if !errors.As(err, &cooldown) || cooldown == nil || pinnedAuthIDFromMetadata(opts.Metadata) != "" {
+		return err
+	}
+	at := m.antigravityBackAt(ctx, model, now)
+	resetIn := at.Sub(now)
+	// A resetIn of zero means the pick failed for another reason than a cooldown.
+	if at.IsZero() || resetIn <= 0 || (resetIn-cooldown.resetIn).Abs() < time.Second ||
+		(len(providers) > 1 && resetIn > cooldown.resetIn) { // another provider is back first
+		return err
+	}
+	return cooldown.withAntigravityReset(resetIn)
+}
+
+// antigravityBackAt returns when the active account, or another one after a switch, can
+// serve model again, judging by the current cooldowns. It is zero when that is unknown.
+func (m *Manager) antigravityBackAt(ctx context.Context, model string, now time.Time) time.Time {
+	g := &m.antigravityGuard
+	g.mu.Lock()
+	active, lastUsed, probing, halted := g.active, g.lastUsed, g.probes > 0, g.halted
+	g.mu.Unlock()
+	if halted != "" {
+		return time.Time{}
+	}
+	if probing || m.otherAntigravityRequestsInFlight(ctx) {
+		lastUsed = now // the idle gap starts when they end
+	}
+	auths := m.antigravityAuths()
+	current := findEnabledAuth(auths, active)
+	excludeZeroWeight := selectorExcludesZeroWeight(m.Selector())
+	if current != nil && (subscriptionEnded(current, now) || excludeZeroWeight && authWeight(current) <= 0) {
+		current = nil // never served, see chooseAntigravityAccount
+	}
+	var backAt, switchUntil time.Time
+	if current != nil {
+		backAt, switchUntil = m.antigravityAccountBackAt(current, model, now)
+		if long, next := m.hasLongQuotaCooldown(current, model, now); long && usesAntigravitySharedPool(current, m.antigravitySingleAccountModel(current, model)) {
+			switchUntil = laterTime(switchUntil, next.Add(-antigravitySingleAccountWaitForReset))
+		}
+		if m.antigravityLacksModel(current, strings.TrimSpace(model)) || subscriptionEnded(current, backAt) {
+			backAt = time.Time{} // it will not serve model then
+		}
+	}
+	for _, auth := range auths {
+		if isAuthDisabled(auth) || (excludeZeroWeight && authWeight(auth) <= 0) || m.antigravityLacksModel(auth, strings.TrimSpace(model)) {
+			continue
+		}
+		if !m.lazyAntigravityCatalogEnabled() && !m.antigravityOffersModel(auth, strings.TrimSpace(model)) {
+			// Outside lazy mode, a switch to a cold account never loads its catalog, so it
+			// may leave Antigravity unable to serve model.
+			return time.Time{}
+		}
+		if auth == current {
+			continue
+		}
+		at, _ := m.antigravityAccountBackAt(auth, model, now)
+		if at.IsZero() {
+			continue
+		}
+		at = laterTime(at, lastUsed.Add(antigravitySingleAccountIdle))
+		// Once the active account's cooldown is short enough to wait out, it is kept. Clients
+		// get whole seconds, rounded up.
+		canSwitch := current == nil || at.Add(time.Second).Before(switchUntil)
+		if canSwitch && !subscriptionEnded(auth, at) && (backAt.IsZero() || at.Before(backAt)) {
+			backAt = at
+		}
+	}
+	return backAt
+}
+
+// antigravityAccountBackAt returns when auth can serve model again (zero when unknown)
+// and when it stops being out of the shared pool (zero when it is not out of it).
+func (m *Manager) antigravityAccountBackAt(auth *Auth, model string, now time.Time) (backAt, poolBackAt time.Time) {
+	for stateModel := range auth.ModelStates {
+		if long, next := hasLongQuotaCooldownFor(auth, stateModel, now); long && usesAntigravitySharedPool(auth, stateModel) {
+			// See antigravitySharedPoolExhausted: only a long cooldown blocks every model.
+			poolBackAt = laterTime(poolBackAt, next.Add(-antigravitySingleAccountWaitForReset))
+		}
+	}
+	blocked, reason, next := isAuthBlockedForModelWithOptions(nil, auth, m.antigravitySingleAccountModel(auth, model), now, false)
+	if blocked && (reason != blockReasonCooldown || next.IsZero()) {
+		return time.Time{}, poolBackAt
+	}
+	return laterTime(now, laterTime(next, poolBackAt)), poolBackAt
 }
 
 // hasLongQuotaCooldown reports whether auth is in a non-capacity quota cooldown
