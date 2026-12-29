@@ -129,6 +129,8 @@ func (e *GeminiExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Aut
 // Returns:
 //   - cliproxyexecutor.Response: The response from the API
 //   - error: An error if the request fails
+const geminiMaxErrorBodyBytes = 512 << 10
+
 func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if opts.Alt == "responses/compact" {
@@ -166,7 +168,14 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	originalPayload := originalPayloadSource
 	isCompat := helps.APIKeyModelIsCompat(req)
 	translateCtx := helps.WithPayloadRequestPath(ctx, helps.PayloadRequestPath(opts))
-	originalTranslated, body, err := helps.TranslateRequestPairReturningError(translateCtx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, false, isCompat)
+	needsFullOriginal, _ := helps.NeedsOriginalPayloadSnapshot(e.cfg, e.Identifier(), baseModel, to.String(), req, opts, auth)
+	var originalTranslated []byte
+	var body []byte
+	if needsFullOriginal {
+		originalTranslated, body, err = helps.TranslateRequestPairReturningError(translateCtx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, false, isCompat)
+	} else {
+		body, err = helps.TranslateRequestReturningError(translateCtx, opts.Headers, e.cfg, from, to, baseModel, req.Payload, false, isCompat)
+	}
 	if err != nil {
 		return resp, err
 	}
@@ -259,7 +268,7 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
-	httpResp, err := httpClient.Do(httpReq)
+	httpResp, err := helps.StreamRequestClient{Client: httpClient}.Do(httpReq)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return resp, err
@@ -271,7 +280,7 @@ func (e *GeminiExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	}()
 	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		b, errRead := io.ReadAll(httpResp.Body)
+		b, errRead := io.ReadAll(io.LimitReader(httpResp.Body, geminiMaxErrorBodyBytes))
 		helps.AppendAPIResponseChunk(ctx, e.cfg, b)
 		if errRead != nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
@@ -382,7 +391,14 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	originalPayload := originalPayloadSource
 	isCompat := helps.APIKeyModelIsCompat(req)
 	translateCtx := helps.WithPayloadRequestPath(ctx, helps.PayloadRequestPath(opts))
-	originalTranslated, body, err := helps.TranslateRequestPairReturningError(translateCtx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, true, isCompat)
+	needsFullOriginal, _ := helps.NeedsOriginalPayloadSnapshot(e.cfg, e.Identifier(), baseModel, to.String(), req, opts, auth)
+	var originalTranslated []byte
+	var body []byte
+	if needsFullOriginal {
+		originalTranslated, body, err = helps.TranslateRequestPairReturningError(translateCtx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, true, isCompat)
+	} else {
+		body, err = helps.TranslateRequestReturningError(translateCtx, opts.Headers, e.cfg, from, to, baseModel, req.Payload, true, isCompat)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -455,14 +471,14 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
-	httpResp, err := httpClient.Do(httpReq)
+	httpResp, err := helps.StreamRequestClient{Client: httpClient}.Do(httpReq)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return nil, err
 	}
 	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		b, errRead := io.ReadAll(httpResp.Body)
+		b, errRead := io.ReadAll(io.LimitReader(httpResp.Body, geminiMaxErrorBodyBytes))
 		helps.AppendAPIResponseChunk(ctx, e.cfg, b)
 		if errRead != nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
@@ -478,20 +494,45 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		return nil, err
 	}
 	replayAccumulator := newAntigravityReasoningReplayAccumulator(replayScope, replayRequestPayload)
+	responseBody := httpResp.Body
+	respHeaders := httpResp.Header.Clone()
+	reqModel := req.Model
+	optsAlt := opts.Alt
+	var claudeInputTokens *helps.ClaudeInputTokenState
+	if responseFormat == sdktranslator.FormatClaude {
+		claudeInputTokens = helps.NewClaudeInputTokenState(from, to, responseFormat, originalPayload)
+	}
+	var streamUsage helps.StreamUsageBuffer
+	streamUsage.SetRequestPayload(body)
+	modelOnlyStream := sdktranslator.Default().ModelOnlyStream(to, responseFormat)
+	var streamOriginalReq []byte
+	var streamReqBody []byte
+	if modelOnlyStream == nil {
+		streamOriginalReq = helps.ApplyPatchOriginalRequest(req, opts)
+		streamReqBody = body
+	}
+	// Release request payloads and httpResp before starting the stream goroutine so
+	// the closure does not retain Request.Body or full request buffers for the stream duration.
+	req.Payload = nil
+	opts.OriginalRequest = nil
+	originalPayload = nil
+	originalPayloadSource = nil
+	originalTranslated = nil
+	doc = nil
+	body = nil
+	replayRequestPayload = nil
+	httpResp = nil
 	out := make(chan cliproxyexecutor.StreamChunk, 2)
 	go func() {
 		defer close(out)
 		defer reporter.EnsurePublished(ctx)
 		defer func() {
-			if errClose := httpResp.Body.Close(); errClose != nil {
+			if errClose := responseBody.Close(); errClose != nil {
 				log.Errorf("gemini executor: close response body error: %v", errClose)
 			}
 		}()
-		scanner := bufio.NewScanner(httpResp.Body)
+		scanner := bufio.NewScanner(responseBody)
 		scanner.Buffer(nil, streamScannerBuffer)
-		claudeInputTokens := helps.NewClaudeInputTokenState(from, to, responseFormat, originalPayload)
-		var streamUsage helps.StreamUsageBuffer
-		streamUsage.SetRequestPayload(body)
 		var terminalDelivered bool
 		defer func() {
 			if errContext := ctx.Err(); errContext != nil && !terminalDelivered {
@@ -522,10 +563,12 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			_ = helps.StopTranslatedClaudeStream(ctx, &streamErr, reporter, &streamUsage, out)
 			return false
 		}
-		translateCtx := context.WithValue(ctx, "alt", opts.Alt)
-		helps.InitializeApplyPatchStream(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), body, &param)
+		translateCtx := context.WithValue(ctx, "alt", optsAlt)
+		if responseFormat == sdktranslator.FormatOpenAIResponse {
+			helps.InitializeApplyPatchStream(ctx, to, responseFormat, reqModel, streamOriginalReq, streamReqBody, &param)
+		}
 		emitTranslatedPayload := func(payload []byte) bool {
-			lines := helps.TranslateStreamWithClaudeInputTokens(translateCtx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), body, bytes.Clone(payload), &param, claudeInputTokens)
+			lines := helps.TranslateStreamWithTransform(translateCtx, modelOnlyStream, to, responseFormat, reqModel, streamOriginalReq, streamReqBody, bytes.Clone(payload), &param, claudeInputTokens)
 			helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 			helps.CaptureTranslatedClaudeStreamError(responseFormat, lines, &streamErr, func(msg string) error {
 				return newGeminiTranslatedClaudeErrorStatusErr(msg)
@@ -753,7 +796,7 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			}
 			return
 		}
-		lines := helps.TranslateStreamWithClaudeInputTokens(translateCtx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), body, []byte("[DONE]"), &param, claudeInputTokens)
+		lines := helps.TranslateStreamWithTransform(translateCtx, modelOnlyStream, to, responseFormat, reqModel, streamOriginalReq, streamReqBody, []byte("[DONE]"), &param, claudeInputTokens)
 		helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 		helps.CaptureTranslatedClaudeStreamError(responseFormat, lines, &streamErr, func(msg string) error {
 			return newGeminiTranslatedClaudeErrorStatusErr(msg)
@@ -780,7 +823,7 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			return
 		}
 	}()
-	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
+	return &cliproxyexecutor.StreamResult{Headers: respHeaders, Chunks: out}, nil
 }
 
 // normalizeGeminiSSEFrame unwraps single-element Google RPC error arrays and
@@ -922,7 +965,14 @@ func (e *GeminiExecutor) executeInteractions(ctx context.Context, auth *cliproxy
 	defer reporter.TrackFailure(ctx, &err)
 
 	isCompat := helps.APIKeyModelIsCompat(req)
-	originalTranslated, body, err := translateGeminiInteractionsRequestPair(ctx, e.cfg, targetName, req.Payload, opts, false, isCompat)
+	needsFullOriginal, _ := helps.NeedsOriginalPayloadSnapshot(e.cfg, e.Identifier(), targetName, "interactions", req, opts, auth)
+	var originalTranslated []byte
+	var body []byte
+	if needsFullOriginal {
+		originalTranslated, body, err = translateGeminiInteractionsRequestPair(ctx, e.cfg, targetName, req.Payload, opts, false, isCompat)
+	} else {
+		body, err = helps.TranslateGeminiInteractionsRequestBody(ctx, e.cfg, targetName, req.Payload, opts, false, isCompat)
+	}
 	if err != nil {
 		return resp, err
 	}
@@ -971,7 +1021,7 @@ func (e *GeminiExecutor) executeInteractions(ctx context.Context, auth *cliproxy
 	})
 
 	httpClient := reporter.TrackHTTPClient(helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
-	httpResp, errDo := httpClient.Do(httpReq)
+	httpResp, errDo := helps.StreamRequestClient{Client: httpClient}.Do(httpReq)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
 		return resp, errDo
@@ -982,16 +1032,22 @@ func (e *GeminiExecutor) executeInteractions(ctx context.Context, auth *cliproxy
 		}
 	}()
 	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		data, errRead := io.ReadAll(io.LimitReader(httpResp.Body, geminiMaxErrorBodyBytes))
+		helps.AppendAPIResponseChunk(ctx, e.cfg, data)
+		if errRead != nil {
+			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
+			return resp, errRead
+		}
+		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), data))
+		err = newGeminiStatusErr(httpResp.StatusCode, httpResp.Header, data)
+		return resp, err
+	}
 	data, errRead := io.ReadAll(httpResp.Body)
 	helps.AppendAPIResponseChunk(ctx, e.cfg, data)
 	if errRead != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errRead)
 		return resp, errRead
-	}
-	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), data))
-		err = newGeminiStatusErr(httpResp.StatusCode, httpResp.Header, data)
-		return resp, err
 	}
 	continuation.Observe(data)
 	reporter.ObserveResponseModel(data)
@@ -1015,7 +1071,14 @@ func (e *GeminiExecutor) executeInteractionsStream(ctx context.Context, auth *cl
 	defer reporter.TrackFailure(ctx, &err)
 
 	isCompat := helps.APIKeyModelIsCompat(req)
-	originalTranslated, body, err := translateGeminiInteractionsRequestPair(ctx, e.cfg, targetName, req.Payload, opts, true, isCompat)
+	needsFullOriginal, _ := helps.NeedsOriginalPayloadSnapshot(e.cfg, e.Identifier(), targetName, "interactions", req, opts, auth)
+	var originalTranslated []byte
+	var body []byte
+	if needsFullOriginal {
+		originalTranslated, body, err = translateGeminiInteractionsRequestPair(ctx, e.cfg, targetName, req.Payload, opts, true, isCompat)
+	} else {
+		body, err = helps.TranslateGeminiInteractionsRequestBody(ctx, e.cfg, targetName, req.Payload, opts, true, isCompat)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1064,14 +1127,14 @@ func (e *GeminiExecutor) executeInteractionsStream(ctx context.Context, auth *cl
 	})
 
 	httpClient := reporter.TrackHTTPClient(helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
-	httpResp, errDo := httpClient.Do(httpReq)
+	httpResp, errDo := helps.StreamRequestClient{Client: httpClient}.Do(httpReq)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
 		return nil, errDo
 	}
 	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		data, errRead := io.ReadAll(httpResp.Body)
+		data, errRead := io.ReadAll(io.LimitReader(httpResp.Body, geminiMaxErrorBodyBytes))
 		if errClose := httpResp.Body.Close(); errClose != nil {
 			log.Errorf("gemini executor: close interactions error response body error: %v", errClose)
 		}
@@ -1086,26 +1149,46 @@ func (e *GeminiExecutor) executeInteractionsStream(ctx context.Context, auth *cl
 
 	out := make(chan cliproxyexecutor.StreamChunk)
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
-	go func() {
-		defer close(out)
-		defer reporter.EnsurePublished(ctx)
-		defer func() {
-			if errClose := httpResp.Body.Close(); errClose != nil {
-				log.Errorf("gemini executor: close interactions stream body error: %v", errClose)
-			}
-		}()
-		scanner := bufio.NewScanner(httpResp.Body)
-		scanner.Buffer(nil, streamScannerBuffer)
-		scanner.Split(helps.ScanInteractionsSSELines)
+	responseBody := httpResp.Body
+	respHeaders := httpResp.Header.Clone()
+	reqModel := req.Model
+	var claudeInputTokens *helps.ClaudeInputTokenState
+	if responseFormat == sdktranslator.FormatClaude {
 		originalRequest := opts.OriginalRequest
 		if len(originalRequest) == 0 {
 			originalRequest = req.Payload
 		}
-		claudeInputTokens := helps.NewClaudeInputTokenState(opts.SourceFormat, sdktranslator.FormatInteractions, responseFormat, originalRequest)
+		claudeInputTokens = helps.NewClaudeInputTokenState(opts.SourceFormat, sdktranslator.FormatInteractions, responseFormat, originalRequest)
+	}
+	var streamOriginalReq []byte
+	var streamReqBody []byte
+	if responseFormat != sdktranslator.FormatInteractions {
+		streamOriginalReq = helps.ApplyPatchOriginalRequest(req, opts)
+		streamReqBody = body
+	}
+	req.Payload = nil
+	opts.OriginalRequest = nil
+	originalTranslated = nil
+	doc = nil
+	body = nil
+	httpResp = nil
+	go func() {
+		defer close(out)
+		defer reporter.EnsurePublished(ctx)
+		defer func() {
+			if errClose := responseBody.Close(); errClose != nil {
+				log.Errorf("gemini executor: close interactions stream body error: %v", errClose)
+			}
+		}()
+		scanner := bufio.NewScanner(responseBody)
+		scanner.Buffer(nil, streamScannerBuffer)
+		scanner.Split(helps.ScanInteractionsSSELines)
 		var streamUsage helps.StreamUsageBuffer
 		defer streamUsage.Publish(ctx, reporter)
 		var param any
-		helps.InitializeApplyPatchStream(ctx, sdktranslator.FormatInteractions, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), body, &param)
+		if responseFormat == sdktranslator.FormatOpenAIResponse {
+			helps.InitializeApplyPatchStream(ctx, sdktranslator.FormatInteractions, responseFormat, reqModel, streamOriginalReq, streamReqBody, &param)
+		}
 		var frame []byte
 		emitFrame := func() bool {
 			rawFrame := bytes.Clone(frame)
@@ -1141,7 +1224,7 @@ func (e *GeminiExecutor) executeInteractionsStream(ctx context.Context, auth *cl
 				return true
 			}
 			var lines [][]byte
-			lines = helps.TranslateStreamWithClaudeInputTokens(ctx, sdktranslator.FormatInteractions, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), body, payload, &param, claudeInputTokens)
+			lines = helps.TranslateStreamWithClaudeInputTokens(ctx, sdktranslator.FormatInteractions, responseFormat, reqModel, streamOriginalReq, streamReqBody, payload, &param, claudeInputTokens)
 			helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 			for i := range lines {
 				select {
@@ -1198,7 +1281,7 @@ func (e *GeminiExecutor) executeInteractionsStream(ctx context.Context, auth *cl
 			}
 		}
 	}()
-	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
+	return &cliproxyexecutor.StreamResult{Headers: respHeaders, Chunks: out}, nil
 }
 
 // CountTokens counts tokens for the given request using the Gemini API.
@@ -1216,13 +1299,22 @@ func (e *GeminiExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Aut
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	to := sdktranslator.FromString("gemini")
 	translateCtx := helps.WithPayloadRequestPath(ctx, helps.PayloadRequestPath(opts))
-	translatedReq, err := helps.TranslateRequestReturningError(translateCtx, opts.Headers, e.cfg, from, to, baseModel, req.Payload, false, helps.APIKeyModelIsCompat(req))
+	isCompat := helps.APIKeyModelIsCompat(req)
+	needsFullOriginal, _ := helps.NeedsOriginalPayloadSnapshot(e.cfg, e.Identifier(), baseModel, to.String(), req, opts, auth)
+	var originalTranslatedForPayload []byte
+	var translatedReq []byte
+	var err error
+	if needsFullOriginal {
+		originalPayload := req.Payload
+		if len(opts.OriginalRequest) > 0 {
+			originalPayload = opts.OriginalRequest
+		}
+		originalTranslatedForPayload, translatedReq, err = helps.TranslateRequestPairReturningError(translateCtx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, false, isCompat)
+	} else {
+		translatedReq, err = helps.TranslateRequestReturningError(translateCtx, opts.Headers, e.cfg, from, to, baseModel, req.Payload, false, isCompat)
+	}
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
-	}
-	originalTranslatedForPayload := append([]byte(nil), translatedReq...)
-	if len(opts.OriginalRequest) > 0 {
-		originalTranslatedForPayload = helps.TranslateRequestWithAPIKeyModelCompatibility(translateCtx, opts.Headers, e.cfg, from, to, baseModel, opts.OriginalRequest, false, helps.APIKeyModelIsCompat(req))
 	}
 
 	doc := ojson.NewDoc(translatedReq)
@@ -1296,16 +1388,22 @@ func (e *GeminiExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Aut
 		}
 	}()
 	helps.RecordAPIResponseMetadata(ctx, e.cfg, resp.StatusCode, resp.Header.Clone())
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		data, errRead := io.ReadAll(io.LimitReader(resp.Body, geminiMaxErrorBodyBytes))
+		helps.AppendAPIResponseChunk(ctx, e.cfg, data)
+		if errRead != nil {
+			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
+			return cliproxyexecutor.Response{}, errRead
+		}
+		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", resp.StatusCode, helps.SummarizeErrorBody(resp.Header.Get("Content-Type"), data))
+		return cliproxyexecutor.Response{}, newGeminiStatusErr(resp.StatusCode, resp.Header, data)
+	}
 
 	data, err := io.ReadAll(resp.Body)
 	helps.AppendAPIResponseChunk(ctx, e.cfg, data)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
 		return cliproxyexecutor.Response{}, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", resp.StatusCode, helps.SummarizeErrorBody(resp.Header.Get("Content-Type"), data))
-		return cliproxyexecutor.Response{}, newGeminiStatusErr(resp.StatusCode, resp.Header, data)
 	}
 
 	count := ojson.GetBytesNoCopy(data, "totalTokens").Int()

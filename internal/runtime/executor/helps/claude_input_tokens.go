@@ -56,16 +56,37 @@ func TranslateStreamWithClaudeInputTokens(
 	param *any,
 	state *ClaudeInputTokenState,
 ) [][]byte {
-	chunks := sdktranslator.TranslateStream(
-		ctx,
-		upstreamFormat,
-		responseFormat,
-		model,
-		originalRequestRawJSON,
-		requestRawJSON,
-		rawJSON,
-		param,
-	)
+	return TranslateStreamWithTransform(ctx, nil, upstreamFormat, responseFormat, model, originalRequestRawJSON, requestRawJSON, rawJSON, param, state)
+}
+
+// TranslateStreamWithTransform translates a stream chunk using an optional
+// snapshotted transform (such as one returned by ModelOnlyStream or
+// FirstChunkOriginalStream), falling back to sdktranslator.TranslateStream
+// when transform is nil.
+func TranslateStreamWithTransform(
+	ctx context.Context,
+	transform sdktranslator.ResponseStreamTransform,
+	upstreamFormat, responseFormat sdktranslator.Format,
+	model string,
+	originalRequestRawJSON, requestRawJSON, rawJSON []byte,
+	param *any,
+	state *ClaudeInputTokenState,
+) [][]byte {
+	var chunks [][]byte
+	if transform != nil {
+		chunks = transform(ctx, model, originalRequestRawJSON, requestRawJSON, rawJSON, param)
+	} else {
+		chunks = sdktranslator.TranslateStream(
+			ctx,
+			upstreamFormat,
+			responseFormat,
+			model,
+			originalRequestRawJSON,
+			requestRawJSON,
+			rawJSON,
+			param,
+		)
+	}
 	return state.FinalizeTranslatedUsage(ctx, responseFormat, chunks, param)
 }
 

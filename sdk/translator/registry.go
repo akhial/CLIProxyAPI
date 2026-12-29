@@ -12,8 +12,9 @@ import (
 
 type registeredResponse struct {
 	ResponseTransform
-	modelOnly          bool
-	modelOnlyNonStream bool
+	modelOnly              bool
+	modelOnlyNonStream     bool
+	firstChunkOriginalOnly bool
 }
 
 // Registry manages translation functions across schemas.
@@ -70,6 +71,14 @@ func (r *Registry) RegisterModelOnlyStream(from, to Format, request RequestTrans
 // resolved request model.
 func (r *Registry) RegisterModelOnlyResponse(from, to Format, request RequestTransform, response ResponseTransform) {
 	r.register(from, to, request, registeredResponse{ResponseTransform: response, modelOnly: true, modelOnlyNonStream: true})
+}
+
+// RegisterFirstChunkOriginalStream is like Register, but declares that the
+// stream transform ignores requestRawJSON and only reads originalRequestRawJSON
+// until its first translated chunk is produced (caching any request-derived
+// state in param thereafter).
+func (r *Registry) RegisterFirstChunkOriginalStream(from, to Format, request RequestTransform, response ResponseTransform) {
+	r.register(from, to, request, registeredResponse{ResponseTransform: response, firstChunkOriginalOnly: true})
 }
 
 func (r *Registry) register(from, to Format, request RequestTransform, response registeredResponse) {
@@ -496,16 +505,48 @@ func (r *Registry) HasTokenCountTransformer(from, to Format) bool {
 	return false
 }
 
-// ModelOnlyStream snapshots a translator that needs no request buffers. Never
-// pass reduced input to a custom transform or a hook registered mid-stream.
+// ModelOnlyStream snapshots a stream response translator that needs no request
+// buffers, or an identity passthrough when from == to with no custom transform
+// or plugin hooks registered. Never pass reduced input to a custom transform
+// or a hook registered mid-stream.
 func (r *Registry) ModelOnlyStream(from, to Format) ResponseStreamTransform {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	if r.pluginHooksLocked() != nil {
+		return nil
+	}
 	transform := r.responses[to][from]
-	if !transform.modelOnly || r.pluginHooksLocked() != nil {
+	if transform.Stream != nil {
+		if !transform.modelOnly {
+			return nil
+		}
+		return transform.Stream
+	}
+	if from == to {
+		return passthroughStreamResponse
+	}
+	return nil
+}
+
+// FirstChunkOriginalStream snapshots a stream response translator that ignores
+// requestRawJSON and only reads originalRequestRawJSON until it has produced
+// its first translated chunk. Never pass reduced input to a custom transform
+// or a hook registered mid-stream.
+func (r *Registry) FirstChunkOriginalStream(from, to Format) ResponseStreamTransform {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.pluginHooksLocked() != nil {
+		return nil
+	}
+	transform := r.responses[to][from]
+	if !transform.firstChunkOriginalOnly {
 		return nil
 	}
 	return transform.Stream
+}
+
+func passthroughStreamResponse(_ context.Context, _ string, _, _, rawJSON []byte, _ *any) [][]byte {
+	return [][]byte{rawJSON}
 }
 
 // ModelOnlyNonStream snapshots a non-stream response translator that needs no

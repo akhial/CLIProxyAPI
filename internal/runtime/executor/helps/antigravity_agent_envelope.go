@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -199,6 +200,7 @@ func pinAntigravityActiveOwnerLocked(
 	if session == nil || session.activePinCount <= 0 || id == "" {
 		return
 	}
+	id = strings.Clone(id)
 	if *ownedIDs != nil {
 		if _, already := (*ownedIDs)[id]; already {
 			return
@@ -284,6 +286,8 @@ func pinAntigravitySessionPromptRemapLocked(session *antigravityAgentSession, ra
 	if session == nil || session.activePinCount <= 0 || rawPrompt == "" || remappedPrompt == "" {
 		return
 	}
+	rawPrompt = strings.Clone(rawPrompt)
+	remappedPrompt = strings.Clone(remappedPrompt)
 	if session.promptRemaps != nil {
 		if _, exists := session.promptRemaps[rawPrompt]; exists {
 			session.promptRemaps[rawPrompt] = remappedPrompt
@@ -347,6 +351,8 @@ func pinAntigravitySessionScopedRemapLocked(session *antigravityAgentSession, ki
 	if session == nil || session.activePinCount <= 0 || rawID == "" || remappedID == "" {
 		return
 	}
+	rawID = strings.Clone(rawID)
+	remappedID = strings.Clone(remappedID)
 	key := antigravitySessionRemapKey{kind: kind, rawID: rawID}
 	if session.scopedRemaps != nil {
 		if _, exists := session.scopedRemaps[key]; exists {
@@ -449,6 +455,679 @@ func isAntigravityPayloadContainerKey(key string) bool {
 	}
 }
 
+func isAntigravityPayloadContainerKeyBytes(key []byte) bool {
+	switch string(key) {
+	case "request", "labels", "metadata", "forkSource", "fork_source", "aicode", "entitlement",
+		"toolConfig", "tool_config",
+		"functionCallingConfig", "function_calling_config",
+		"generationConfig", "generation_config",
+		"thinkingConfig", "thinking_config":
+		return true
+	default:
+		return false
+	}
+}
+
+type antigravityScanState uint8
+
+const (
+	scanBeforeRoot antigravityScanState = iota
+	scanObjStart
+	scanNextKey
+	scanKey
+	scanAfterKey
+	scanValue
+	scanArrayFirst
+	scanSkipPrim
+	scanSkipString
+	scanSkip
+	scanAfterValue
+	scanDone
+)
+
+type antigravityScanFieldTag uint8
+
+const (
+	scanFieldNone antigravityScanFieldTag = iota
+	scanFieldRequest
+	scanFieldModel
+	scanFieldContents
+	scanFieldSysCamel
+	scanFieldSysSnake
+	scanFieldLabels
+	scanFieldContCamel
+	scanFieldContSnake
+)
+
+type antigravityScanArrKind uint8
+
+const (
+	scanArrNone antigravityScanArrKind = iota
+	scanArrTopContents
+	scanArrReqContents
+)
+
+type antigravityScanKeySpan struct {
+	off uint32
+	n   uint32
+}
+
+type antigravityScanLevel struct {
+	poolMark int
+	spanMark int
+	largeSet map[string]struct{}
+}
+
+// antigravityDocStructure summarizes top-level and request-level keys of an
+// *ojson.Doc streamed via Doc.WriteTo without calling Doc.flat() or Doc.Bytes().
+type antigravityDocStructure struct {
+	rootIsObject        bool
+	malformed           bool
+	hasEscaped          bool
+	hasTopDup           bool
+	hasReqDup           bool
+	requestCount        int
+	firstRequestIsObj   bool
+	topModelCount       int
+	topContentsCount    int
+	topContentsIsArr    bool
+	topContentsNonEmpty bool
+	topSysCamelCount    int
+	topSysCamelIsObj    bool
+	topSysSnakeCount    int
+	topSysSnakeIsObj    bool
+	topLabelsCount      int
+	topContCamelCount   int
+	topContSnakeCount   int
+	reqModelCount       int
+	reqContentsCount    int
+	reqContentsIsArr    bool
+	reqContentsNonEmpty bool
+	reqSysCamelCount    int
+	reqSysCamelIsObj    bool
+	reqSysSnakeCount    int
+	reqSysSnakeIsObj    bool
+	reqLabelsCount      int
+	reqContCamelCount   int
+	reqContSnakeCount   int
+	topKeys             []string
+	reqKeys             []string
+}
+
+type antigravityDocScanner struct {
+	dedupeMode  bool
+	collectKeys bool
+	stopEarly   bool
+	hasDup      bool
+	state       antigravityScanState
+	depth       int
+	skipDepth   int
+	inEscape    bool
+	curKeyCont  bool
+	curFieldTag antigravityScanFieldTag
+	checkArr    antigravityScanArrKind
+	info        antigravityDocStructure
+
+	curKey     []byte
+	keyPool    []byte
+	keySpans   []antigravityScanKeySpan
+	levels     [4]antigravityScanLevel
+	curKeyBuf  [64]byte
+	keyPoolBuf [512]byte
+	keySpanBuf [48]antigravityScanKeySpan
+}
+
+var antigravityDocScannerPool = sync.Pool{
+	New: func() any {
+		return &antigravityDocScanner{}
+	},
+}
+
+func acquireAntigravityDocScanner(dedupeMode, collectKeys bool) *antigravityDocScanner {
+	sc, _ := antigravityDocScannerPool.Get().(*antigravityDocScanner)
+	if sc == nil {
+		sc = &antigravityDocScanner{}
+	}
+	sc.reset(dedupeMode, collectKeys)
+	return sc
+}
+
+func releaseAntigravityDocScanner(sc *antigravityDocScanner) {
+	if sc == nil {
+		return
+	}
+	for i := range sc.levels {
+		sc.levels[i].largeSet = nil
+	}
+	sc.info.topKeys = nil
+	sc.info.reqKeys = nil
+	if cap(sc.curKey) > 4096 {
+		sc.curKey = nil
+	}
+	if cap(sc.keyPool) > 8192 {
+		sc.keyPool = nil
+	}
+	if cap(sc.keySpans) > 256 {
+		sc.keySpans = nil
+	}
+	antigravityDocScannerPool.Put(sc)
+}
+
+func (sc *antigravityDocScanner) reset(dedupeMode, collectKeys bool) {
+	sc.dedupeMode = dedupeMode
+	sc.collectKeys = collectKeys
+	sc.stopEarly = false
+	sc.hasDup = false
+	sc.state = scanBeforeRoot
+	sc.depth = -1
+	sc.skipDepth = 0
+	sc.inEscape = false
+	sc.curKeyCont = false
+	sc.curFieldTag = scanFieldNone
+	sc.checkArr = scanArrNone
+	sc.info = antigravityDocStructure{}
+	if sc.curKey == nil {
+		sc.curKey = sc.curKeyBuf[:0]
+	} else {
+		sc.curKey = sc.curKey[:0]
+	}
+	if sc.keyPool == nil {
+		sc.keyPool = sc.keyPoolBuf[:0]
+	} else {
+		sc.keyPool = sc.keyPool[:0]
+	}
+	if sc.keySpans == nil {
+		sc.keySpans = sc.keySpanBuf[:0]
+	} else {
+		sc.keySpans = sc.keySpans[:0]
+	}
+	for i := range sc.levels {
+		sc.levels[i] = antigravityScanLevel{}
+	}
+}
+
+func (sc *antigravityDocScanner) pushLevel(d int) {
+	sc.levels[d] = antigravityScanLevel{
+		poolMark: len(sc.keyPool),
+		spanMark: len(sc.keySpans),
+	}
+}
+
+func (sc *antigravityDocScanner) popLevel(d int) {
+	sc.keyPool = sc.keyPool[:sc.levels[d].poolMark]
+	sc.keySpans = sc.keySpans[:sc.levels[d].spanMark]
+	sc.levels[d].largeSet = nil
+}
+
+func (sc *antigravityDocScanner) recordLevelKey(d int, key []byte) (dup bool) {
+	lv := &sc.levels[d]
+	if lv.largeSet != nil {
+		if _, exists := lv.largeSet[string(key)]; exists {
+			return true
+		}
+		lv.largeSet[string(key)] = struct{}{}
+		return false
+	}
+	for _, sp := range sc.keySpans[lv.spanMark:] {
+		if int(sp.n) == len(key) && bytes.Equal(sc.keyPool[sp.off:sp.off+sp.n], key) {
+			return true
+		}
+	}
+	if len(sc.keySpans)-lv.spanMark >= 32 {
+		lv.largeSet = make(map[string]struct{}, 64)
+		for _, sp := range sc.keySpans[lv.spanMark:] {
+			lv.largeSet[string(sc.keyPool[sp.off:sp.off+sp.n])] = struct{}{}
+		}
+		lv.largeSet[string(key)] = struct{}{}
+		return false
+	}
+	off := uint32(len(sc.keyPool))
+	sc.keyPool = append(sc.keyPool, key...)
+	sc.keySpans = append(sc.keySpans, antigravityScanKeySpan{off: off, n: uint32(len(key))})
+	return false
+}
+
+func (sc *antigravityDocScanner) handleCompletedKey() {
+	if sc.dedupeMode {
+		if sc.recordLevelKey(sc.depth, sc.curKey) {
+			sc.hasDup = true
+			sc.stopEarly = true
+			return
+		}
+		sc.curKeyCont = sc.depth < 3 && isAntigravityPayloadContainerKeyBytes(sc.curKey)
+		return
+	}
+	if sc.collectKeys {
+		if sc.recordLevelKey(sc.depth, sc.curKey) {
+			if sc.depth == 0 {
+				sc.info.hasTopDup = true
+			} else if sc.depth == 1 {
+				sc.info.hasReqDup = true
+			}
+		} else {
+			keyStr := string(sc.curKey)
+			if sc.depth == 0 {
+				sc.info.topKeys = append(sc.info.topKeys, keyStr)
+			} else if sc.depth == 1 {
+				sc.info.reqKeys = append(sc.info.reqKeys, keyStr)
+			}
+		}
+	}
+	sc.curFieldTag = scanFieldNone
+	if sc.depth == 0 {
+		switch string(sc.curKey) {
+		case "request":
+			sc.info.requestCount++
+			sc.curFieldTag = scanFieldRequest
+		case "model":
+			sc.info.topModelCount++
+			sc.curFieldTag = scanFieldModel
+		case "contents":
+			sc.info.topContentsCount++
+			sc.curFieldTag = scanFieldContents
+		case "systemInstruction":
+			sc.info.topSysCamelCount++
+			sc.curFieldTag = scanFieldSysCamel
+		case "system_instruction":
+			sc.info.topSysSnakeCount++
+			sc.curFieldTag = scanFieldSysSnake
+		case "labels":
+			sc.info.topLabelsCount++
+			sc.curFieldTag = scanFieldLabels
+		case "continuationToken":
+			sc.info.topContCamelCount++
+			sc.curFieldTag = scanFieldContCamel
+		case "continuation_token":
+			sc.info.topContSnakeCount++
+			sc.curFieldTag = scanFieldContSnake
+		}
+		return
+	}
+	if sc.depth == 1 {
+		switch string(sc.curKey) {
+		case "model":
+			sc.info.reqModelCount++
+			sc.curFieldTag = scanFieldModel
+		case "contents":
+			sc.info.reqContentsCount++
+			sc.curFieldTag = scanFieldContents
+		case "systemInstruction":
+			sc.info.reqSysCamelCount++
+			sc.curFieldTag = scanFieldSysCamel
+		case "system_instruction":
+			sc.info.reqSysSnakeCount++
+			sc.curFieldTag = scanFieldSysSnake
+		case "labels":
+			sc.info.reqLabelsCount++
+			sc.curFieldTag = scanFieldLabels
+		case "continuationToken":
+			sc.info.reqContCamelCount++
+			sc.curFieldTag = scanFieldContCamel
+		case "continuation_token":
+			sc.info.reqContSnakeCount++
+			sc.curFieldTag = scanFieldContSnake
+		}
+	}
+}
+
+func isAntigravityJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func (sc *antigravityDocScanner) Write(p []byte) (int, error) {
+	if sc.stopEarly || len(p) == 0 {
+		return len(p), nil
+	}
+	i := 0
+	for i < len(p) && !sc.stopEarly {
+		switch sc.state {
+		case scanBeforeRoot:
+			for i < len(p) && isAntigravityJSONSpace(p[i]) {
+				i++
+			}
+			if i >= len(p) {
+				break
+			}
+			if p[i] == '{' {
+				sc.info.rootIsObject = true
+				sc.depth = 0
+				sc.pushLevel(0)
+				sc.state = scanObjStart
+				i++
+			} else {
+				sc.info.rootIsObject = false
+				sc.stopEarly = true
+			}
+
+		case scanObjStart:
+			for i < len(p) && isAntigravityJSONSpace(p[i]) {
+				i++
+			}
+			if i >= len(p) {
+				break
+			}
+			switch p[i] {
+			case '}':
+				sc.popLevel(sc.depth)
+				sc.depth--
+				if sc.depth < 0 {
+					sc.state = scanDone
+				} else {
+					sc.state = scanAfterValue
+				}
+				i++
+			case '"':
+				sc.curKey = sc.curKey[:0]
+				sc.inEscape = false
+				sc.state = scanKey
+				i++
+			default:
+				sc.info.malformed = true
+				sc.stopEarly = true
+			}
+
+		case scanNextKey:
+			for i < len(p) && isAntigravityJSONSpace(p[i]) {
+				i++
+			}
+			if i >= len(p) {
+				break
+			}
+			if p[i] == '"' {
+				sc.curKey = sc.curKey[:0]
+				sc.inEscape = false
+				sc.state = scanKey
+				i++
+			} else {
+				sc.info.malformed = true
+				sc.stopEarly = true
+			}
+
+		case scanKey:
+			for i < len(p) {
+				b := p[i]
+				if sc.inEscape {
+					sc.inEscape = false
+					i++
+					continue
+				}
+				if b == '\\' {
+					sc.info.hasEscaped = true
+					sc.stopEarly = true
+					break
+				}
+				if b == '"' {
+					i++
+					sc.handleCompletedKey()
+					sc.state = scanAfterKey
+					break
+				}
+				sc.curKey = append(sc.curKey, b)
+				i++
+			}
+
+		case scanAfterKey:
+			for i < len(p) && isAntigravityJSONSpace(p[i]) {
+				i++
+			}
+			if i >= len(p) {
+				break
+			}
+			if p[i] == ':' {
+				sc.state = scanValue
+				i++
+			} else {
+				sc.info.malformed = true
+				sc.stopEarly = true
+			}
+
+		case scanValue:
+			for i < len(p) && isAntigravityJSONSpace(p[i]) {
+				i++
+			}
+			if i >= len(p) {
+				break
+			}
+			b := p[i]
+			switch {
+			case b == '{':
+				i++
+				if sc.dedupeMode {
+					if sc.curKeyCont {
+						sc.depth++
+						sc.pushLevel(sc.depth)
+						sc.state = scanObjStart
+						continue
+					}
+				} else {
+					if sc.depth == 0 {
+						switch sc.curFieldTag {
+						case scanFieldRequest:
+							if sc.info.requestCount == 1 {
+								sc.info.firstRequestIsObj = true
+								sc.depth = 1
+								sc.pushLevel(1)
+								sc.state = scanObjStart
+								continue
+							}
+						case scanFieldSysCamel:
+							sc.info.topSysCamelIsObj = true
+						case scanFieldSysSnake:
+							sc.info.topSysSnakeIsObj = true
+						}
+					} else if sc.depth == 1 {
+						switch sc.curFieldTag {
+						case scanFieldSysCamel:
+							sc.info.reqSysCamelIsObj = true
+						case scanFieldSysSnake:
+							sc.info.reqSysSnakeIsObj = true
+						}
+					}
+				}
+				sc.skipDepth = 1
+				sc.state = scanSkip
+
+			case b == '[':
+				i++
+				if !sc.dedupeMode && sc.curFieldTag == scanFieldContents {
+					if sc.depth == 0 {
+						sc.info.topContentsIsArr = true
+						sc.checkArr = scanArrTopContents
+						sc.state = scanArrayFirst
+						continue
+					}
+					if sc.depth == 1 {
+						sc.info.reqContentsIsArr = true
+						sc.checkArr = scanArrReqContents
+						sc.state = scanArrayFirst
+						continue
+					}
+				}
+				sc.skipDepth = 1
+				sc.state = scanSkip
+
+			case b == '"':
+				i++
+				sc.skipDepth = 0
+				sc.inEscape = false
+				sc.state = scanSkipString
+
+			case (b >= '0' && b <= '9') || b == '-' || b == 't' || b == 'f' || b == 'n':
+				i++
+				sc.state = scanSkipPrim
+
+			default:
+				sc.info.malformed = true
+				sc.stopEarly = true
+			}
+
+		case scanArrayFirst:
+			for i < len(p) && isAntigravityJSONSpace(p[i]) {
+				i++
+			}
+			if i >= len(p) {
+				break
+			}
+			if p[i] == ']' {
+				i++
+				sc.checkArr = scanArrNone
+				sc.state = scanAfterValue
+			} else {
+				if sc.checkArr == scanArrTopContents {
+					sc.info.topContentsNonEmpty = true
+				} else if sc.checkArr == scanArrReqContents {
+					sc.info.reqContentsNonEmpty = true
+				}
+				sc.checkArr = scanArrNone
+				sc.skipDepth = 1
+				sc.state = scanSkip
+			}
+
+		case scanSkipPrim:
+			for i < len(p) {
+				b := p[i]
+				if isAntigravityJSONSpace(b) || b == ',' || b == '}' || b == ']' {
+					sc.state = scanAfterValue
+					break
+				}
+				i++
+			}
+
+		case scanSkipString:
+			if sc.inEscape {
+				sc.inEscape = false
+				i++
+				if i >= len(p) {
+					break
+				}
+			}
+			for i < len(p) {
+				idx := bytes.IndexByte(p[i:], '"')
+				if idx < 0 {
+					bs := 0
+					for k := len(p) - 1; k >= i && p[k] == '\\'; k-- {
+						bs++
+					}
+					sc.inEscape = bs%2 == 1
+					i = len(p)
+					break
+				}
+				q := i + idx
+				bs := 0
+				for k := q - 1; k >= i && p[k] == '\\'; k-- {
+					bs++
+				}
+				i = q + 1
+				if bs%2 == 0 {
+					if sc.skipDepth == 0 {
+						sc.state = scanAfterValue
+					} else {
+						sc.state = scanSkip
+					}
+					break
+				}
+			}
+
+		case scanSkip:
+			for i < len(p) {
+				b := p[i]
+				if b == '"' {
+					i++
+					sc.inEscape = false
+					sc.state = scanSkipString
+					break
+				}
+				if b == '{' || b == '[' {
+					sc.skipDepth++
+				} else if b == '}' || b == ']' {
+					sc.skipDepth--
+					if sc.skipDepth == 0 {
+						i++
+						sc.state = scanAfterValue
+						break
+					}
+				}
+				i++
+			}
+
+		case scanAfterValue:
+			for i < len(p) && isAntigravityJSONSpace(p[i]) {
+				i++
+			}
+			if i >= len(p) {
+				break
+			}
+			switch p[i] {
+			case ',':
+				i++
+				sc.state = scanNextKey
+			case '}':
+				i++
+				sc.popLevel(sc.depth)
+				sc.depth--
+				if sc.depth < 0 {
+					sc.state = scanDone
+				} else {
+					sc.state = scanAfterValue
+				}
+			default:
+				sc.info.malformed = true
+				sc.stopEarly = true
+			}
+
+		case scanDone:
+			for i < len(p) && isAntigravityJSONSpace(p[i]) {
+				i++
+			}
+			if i < len(p) {
+				sc.info.malformed = true
+				sc.stopEarly = true
+			}
+		}
+	}
+	return len(p), nil
+}
+
+func antigravityDocNeedsKeyDedupe(doc *ojson.Doc) bool {
+	if doc == nil || doc.Len() == 0 {
+		return false
+	}
+	sc := acquireAntigravityDocScanner(true, false)
+	defer releaseAntigravityDocScanner(sc)
+	_, err := doc.WriteTo(sc)
+	if err != nil {
+		return true
+	}
+	if !sc.stopEarly && sc.state != scanDone {
+		if !sc.info.rootIsObject {
+			return false
+		}
+		return true
+	}
+	if !sc.info.rootIsObject {
+		return false
+	}
+	return sc.hasDup || sc.info.hasEscaped || sc.info.malformed
+}
+
+func inspectAntigravityDocStructure(doc *ojson.Doc, collectKeys bool) antigravityDocStructure {
+	if doc == nil || doc.Len() == 0 {
+		return antigravityDocStructure{}
+	}
+	sc := acquireAntigravityDocScanner(false, collectKeys)
+	defer releaseAntigravityDocScanner(sc)
+	_, err := doc.WriteTo(sc)
+	if err != nil {
+		return antigravityDocStructure{malformed: true}
+	}
+	if !sc.stopEarly && sc.state != scanDone {
+		if sc.info.rootIsObject {
+			sc.info.malformed = true
+		}
+	}
+	return sc.info
+}
+
 // DeduplicateAntigravityPayloadObjectKeysDoc structurally removes duplicate
 // object keys (strict first-wins, matching session/info.go routing and
 // keepalive detection) across Antigravity request payload containers
@@ -458,6 +1137,9 @@ func isAntigravityPayloadContainerKey(key string) bool {
 // duplicate or escaped container keys exist, doc is left untouched.
 func DeduplicateAntigravityPayloadObjectKeysDoc(doc *ojson.Doc) {
 	if doc == nil {
+		return
+	}
+	if !antigravityDocNeedsKeyDedupe(doc) {
 		return
 	}
 	root := doc.Get("@this")
@@ -617,6 +1299,27 @@ func antigravityRawEnvelopeLabelValueDoc(doc *ojson.Doc, key string) string {
 	if doc == nil {
 		return ""
 	}
+	info := inspectAntigravityDocStructure(doc, false)
+	if !info.malformed && !info.hasEscaped && info.requestCount <= 1 && info.reqLabelsCount <= 1 && info.topLabelsCount <= 1 {
+		if !info.rootIsObject {
+			return ""
+		}
+		if info.requestCount == 1 && info.firstRequestIsObj && info.reqLabelsCount == 1 {
+			if val := getFirstWinsAntigravityObjectField(doc.Get("request.labels"), key); val.Type == ojson.String {
+				if trimmed := strings.TrimSpace(val.Str); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
+		if info.topLabelsCount == 1 {
+			if val := getFirstWinsAntigravityObjectField(doc.Get("labels"), key); val.Type == ojson.String {
+				if trimmed := strings.TrimSpace(val.Str); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
+		return ""
+	}
 	root := doc.Get("@this")
 	if !root.IsObject() {
 		return ""
@@ -654,6 +1357,21 @@ func ShouldPromoteAntigravitySubagentRequestTypeDoc(doc *ojson.Doc) bool {
 // first-wins key lookup matching outbound payload deduplication.
 func IsAntigravityPromptCacheKeepaliveDoc(doc *ojson.Doc) bool {
 	if doc == nil {
+		return false
+	}
+	info := inspectAntigravityDocStructure(doc, false)
+	if !info.malformed && !info.hasEscaped && info.requestCount <= 1 && info.reqLabelsCount <= 1 && info.topLabelsCount <= 1 {
+		if !info.rootIsObject {
+			return false
+		}
+		if info.requestCount == 1 && info.firstRequestIsObj && info.reqLabelsCount == 1 {
+			if isAntigravityKeepaliveLabelsObject(doc.Get("request.labels")) {
+				return true
+			}
+		}
+		if info.topLabelsCount == 1 {
+			return isAntigravityKeepaliveLabelsObject(doc.Get("labels"))
+		}
 		return false
 	}
 	root := doc.Get("@this")
@@ -705,21 +1423,21 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 	// cascade_id inside labels) are collapsed before reading or mutating fields.
 	DeduplicateAntigravityPayloadObjectKeysDoc(doc)
 
-	key := antigravityAgentSessionKey{sessionID: sessionID}
+	key := antigravityAgentSessionKey{sessionID: strings.Clone(sessionID)}
 	if auth != nil {
-		key.authID = strings.TrimSpace(auth.ID)
-		key.homeScope = strings.TrimSpace(auth.Attributes[cliproxyauth.AntigravityModelEnumHomeScopeAttribute])
+		key.authID = strings.Clone(strings.TrimSpace(auth.ID))
+		key.homeScope = strings.Clone(strings.TrimSpace(auth.Attributes[cliproxyauth.AntigravityModelEnumHomeScopeAttribute]))
 		if key.homeScope == "" {
 			key.epoch = auth.RegistrationEpoch
 			if key.epoch == 0 {
-				key.grantScope = antigravityAgentGrantScope(auth)
+				key.grantScope = strings.Clone(antigravityAgentGrantScope(auth))
 			}
 		}
 	}
 	if strict && key.authID != "" {
-		key.grantScope = cliproxyauth.AntigravityAuthGrantFingerprint(auth)
+		key.grantScope = strings.Clone(cliproxyauth.AntigravityAuthGrantFingerprint(auth))
 		if key.grantScope == "" {
-			key.grantScope = antigravityAgentGrantScope(auth)
+			key.grantScope = strings.Clone(antigravityAgentGrantScope(auth))
 		}
 	}
 	newSessionID := func(kind string) string {
@@ -759,11 +1477,13 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 	if strings.TrimSpace(rawIncomingPromptID) == "" {
 		rawIncomingPromptID = doc.Get("labels.prompt_id").String()
 	}
-	incomingCascade := strings.ReplaceAll(strings.TrimSpace(rawIncomingCascade), ":", "-")
-	incomingRoot := strings.ReplaceAll(strings.TrimSpace(rawIncomingRoot), ":", "-")
-	incomingParent := strings.ReplaceAll(strings.TrimSpace(rawIncomingParent), ":", "-")
-	incomingTrajectory := strings.ReplaceAll(strings.TrimSpace(rawIncomingTrajectory), ":", "-")
-	incomingPromptID := strings.ReplaceAll(strings.TrimSpace(rawIncomingPromptID), ":", "-")
+	// Clone extracted IDs so global session/ownership/remap maps never retain
+	// substrings backed by large request payload buffers.
+	incomingCascade := strings.Clone(strings.ReplaceAll(strings.TrimSpace(rawIncomingCascade), ":", "-"))
+	incomingRoot := strings.Clone(strings.ReplaceAll(strings.TrimSpace(rawIncomingRoot), ":", "-"))
+	incomingParent := strings.Clone(strings.ReplaceAll(strings.TrimSpace(rawIncomingParent), ":", "-"))
+	incomingTrajectory := strings.Clone(strings.ReplaceAll(strings.TrimSpace(rawIncomingTrajectory), ":", "-"))
+	incomingPromptID := strings.Clone(strings.ReplaceAll(strings.TrimSpace(rawIncomingPromptID), ":", "-"))
 
 	incomingIDs := make([]string, 0, 4)
 	appendUniqueID := func(id string) {
@@ -1070,6 +1790,7 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 		if rawID == "" {
 			return ""
 		}
+		rawID = strings.Clone(rawID)
 		remapKey := antigravityAgentCascadeRemapKey{owner: ownerScope, kind: kind, rawCascade: rawID}
 		isForeignCandidate := isForeignSessionOwnerLocked
 		if kind == antigravityAgentIDPrompt {
@@ -1078,6 +1799,7 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 		if remapped, ok := lookupExistingScopedRemapLocked(kind, rawID); ok &&
 			!conflictsWithAvoid(remapped, rawID, avoid) &&
 			!isForeignCandidate(remapped) {
+			remapped = strings.Clone(remapped)
 			if !isKeepalive {
 				antigravityAgentCascadeRemaps.GetOrAdd(remapKey, func() string {
 					return remapped
@@ -1265,6 +1987,7 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 				if id == "" {
 					return
 				}
+				id = strings.Clone(id)
 				antigravityAgentIDOwners.GetOrAdd(id, func() antigravityAgentOwnerScope {
 					return ownerScope
 				})
@@ -1274,6 +1997,7 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 				if id == "" {
 					return
 				}
+				id = strings.Clone(id)
 				antigravityAgentPromptIDOwners.GetOrAdd(id, func() antigravityAgentOwnerScope {
 					return ownerScope
 				})
@@ -1298,7 +2022,7 @@ func applyAntigravityAgentEnvelope(doc *ojson.Doc, auth *cliproxyauth.Auth, sess
 						return
 					}
 					aliasKey := key
-					aliasKey.sessionID = aliasSID
+					aliasKey.sessionID = strings.Clone(aliasSID)
 					if existing, okAlias := antigravityAgentSessionAliases.Peek(aliasKey); okAlias && existing == session {
 						if session.aliasKeys == nil {
 							session.aliasKeys = make(map[antigravityAgentSessionKey]struct{}, 5)

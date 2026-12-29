@@ -74,8 +74,46 @@ func testCodexStreamLifetime(t *testing.T, buffered, useHTTP2 bool) {
 		if useHTTP2 && r.ProtoMajor != 2 {
 			t.Errorf("upstream protocol = %s, want HTTP/2", r.Proto)
 		}
-		if n, errRead := io.Copy(io.Discard, r.Body); errRead != nil || n < imageBytes {
-			t.Errorf("upstream consumed %d bytes: %v", n, errRead)
+		var total int64
+		needle := []byte(`"audit":["once"]`)
+		sawAudit := !buffered
+		buf := make([]byte, 32*1024)
+		var overlap []byte
+		for {
+			n, errRead := r.Body.Read(buf)
+			if n > 0 {
+				total += int64(n)
+				if !sawAudit {
+					chunk := buf[:n]
+					if len(overlap) > 0 {
+						combined := append(overlap, chunk[:min(len(chunk), len(needle))]...)
+						if bytes.Contains(combined, needle) {
+							sawAudit = true
+						}
+					}
+					if !sawAudit && bytes.Contains(chunk, needle) {
+						sawAudit = true
+					}
+					if !sawAudit {
+						keep := min(len(chunk), len(needle)-1)
+						overlap = append(overlap[:0], chunk[len(chunk)-keep:]...)
+					}
+				}
+			}
+			if errRead == io.EOF {
+				break
+			}
+			if errRead != nil {
+				t.Errorf("upstream consumed %d bytes: %v", total, errRead)
+				return
+			}
+		}
+		if total < imageBytes {
+			t.Errorf("upstream consumed %d bytes, want >= %d", total, imageBytes)
+			return
+		}
+		if !sawAudit {
+			t.Errorf("upstream wire request missing finalized payload override")
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -176,8 +214,8 @@ func testCodexStreamLifetime(t *testing.T, buffered, useHTTP2 bool) {
 		t.Error("upstream request still reachable after first delta")
 	}
 	logged := capture.RenderAPIRequests()
-	if len(logged) < imageBytes || (buffered && !bytes.Contains(logged, []byte(`"audit":["once"]`))) {
-		t.Errorf("deferred log missing finalized request: %d bytes", len(logged))
+	if len(logged) < logging.MaxDeferredAPIRequestBodyBytes || len(logged) >= imageBytes {
+		t.Errorf("deferred log length = %d bytes, want bounded in [%d, %d)", len(logged), logging.MaxDeferredAPIRequestBodyBytes, imageBytes)
 	}
 	unblock()
 	rest, errRest := io.ReadAll(reader)

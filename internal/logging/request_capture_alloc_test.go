@@ -145,7 +145,7 @@ func TestDeferredAPICaptureWriteAPIRequestsToAvoidsLargeAllocationsAndMatchesRen
 	capture := NewDeferredAPICapture()
 	defer capture.Close()
 
-	largeBody := bytes.Repeat([]byte("R"), 8<<20)
+	largeBody := bytes.Repeat([]byte("R"), MaxDeferredAPIRequestBodyBytes/2)
 	capture.RecordRequestRenderer(largeBody, func(index int, _ time.Time, body []byte, _, _ bool) DeferredAPIRequestRenderer {
 		return &testStreamingDeferredRenderer{
 			header: fmt.Sprintf("=== API REQUEST %d ===\nBody:\n", index),
@@ -190,7 +190,7 @@ func TestDeferredAPICaptureWriteAPIRequestsToAvoidsLargeAllocationsAndMatchesRen
 		}
 	})
 	if res.AllocedBytesPerOp() > 64<<10 {
-		t.Fatalf("WriteAPIRequestsTo allocated %d B/op for 8 MiB multi-attempt capture, want <= %d", res.AllocedBytesPerOp(), 64<<10)
+		t.Fatalf("WriteAPIRequestsTo allocated %d B/op for multi-attempt capture, want <= %d", res.AllocedBytesPerOp(), 64<<10)
 	}
 }
 

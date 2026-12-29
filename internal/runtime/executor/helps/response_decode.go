@@ -100,16 +100,13 @@ func DecodeResponseBody(body io.ReadCloser, header http.Header) (io.ReadCloser, 
 		case "br":
 			reader = brotli.NewReader(reader)
 		case "zstd":
-			decoder, errZstd := newResponseZstdReader(reader)
+			decoder, errZstd := acquireResponseZstdReader(reader)
 			if errZstd != nil {
 				cleanup()
 				return nil, fmt.Errorf("failed to create zstd reader: %w", errZstd)
 			}
 			reader = decoder
-			decoderClosers = append(decoderClosers, func() error {
-				decoder.Close()
-				return nil
-			})
+			decoderClosers = append(decoderClosers, decoder.Close)
 		default:
 			cleanup()
 			return nil, fmt.Errorf("unsupported content encoding %q", encoding)
@@ -119,10 +116,11 @@ func DecodeResponseBody(body io.ReadCloser, header http.Header) (io.ReadCloser, 
 		return body, nil
 	}
 	closers := make([]func() error, 0, len(decoderClosers)+1)
+	// Close the underlying body first to unblock any in-flight Read before releasing pooled decoders.
+	closers = append(closers, body.Close)
 	for index := len(decoderClosers) - 1; index >= 0; index-- {
 		closers = append(closers, decoderClosers[index])
 	}
-	closers = append(closers, body.Close)
 	return &compositeReadCloser{Reader: reader, closers: closers}, nil
 }
 
@@ -147,11 +145,78 @@ func isZlibHeader(header []byte) bool {
 	return cmf&0x0f == 8 && cmf>>4 <= 7 && (uint16(cmf)<<8|uint16(flg))%31 == 0
 }
 
-// newResponseZstdReader decodes one response synchronously. The default decoder hands blocks to up
-// to four asynchronous block decoders, which costs allocations and handoff latency and gains
-// nothing on bodies that are read as they arrive.
-func newResponseZstdReader(reader io.Reader) (*zstd.Decoder, error) {
-	return zstd.NewReader(reader, zstd.WithDecoderConcurrency(1))
+const maxResponseZstdWindowBytes = 8 << 20 // 8 MiB: covers every zstd level up to 19
+
+// responseZstdDecoderPool reuses synchronous low-memory zstd decoders across upstream responses
+// so each active stream avoids allocating multi-megabyte default decoder windows and workers.
+var responseZstdDecoderPool = sync.Pool{
+	New: func() any {
+		decoder, errNewReader := zstd.NewReader(
+			nil,
+			zstd.WithDecoderLowmem(true),
+			zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderMaxWindow(maxResponseZstdWindowBytes),
+		)
+		if errNewReader != nil {
+			log.Errorf("response decoder: create pooled zstd decoder error: %v", errNewReader)
+			return nil
+		}
+		return decoder
+	},
+}
+
+type pooledZstdReader struct {
+	mu      sync.Mutex
+	decoder *zstd.Decoder
+}
+
+func (r *pooledZstdReader) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.decoder == nil {
+		return 0, io.ErrClosedPipe
+	}
+	return r.decoder.Read(p)
+}
+
+// Close detaches the upstream reader and returns the decoder to responseZstdDecoderPool at most once.
+func (r *pooledZstdReader) Close() error {
+	r.mu.Lock()
+	decoder := r.decoder
+	r.decoder = nil
+	r.mu.Unlock()
+	if decoder == nil {
+		return nil
+	}
+	if errReset := decoder.Reset(nil); errReset != nil {
+		decoder.Close()
+		return nil
+	}
+	responseZstdDecoderPool.Put(decoder)
+	return nil
+}
+
+// acquireResponseZstdReader takes a pooled synchronous low-memory zstd decoder and resets it to reader.
+func acquireResponseZstdReader(reader io.Reader) (*pooledZstdReader, error) {
+	decoder, _ := responseZstdDecoderPool.Get().(*zstd.Decoder)
+	if decoder == nil {
+		var errNewReader error
+		decoder, errNewReader = zstd.NewReader(
+			reader,
+			zstd.WithDecoderLowmem(true),
+			zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderMaxWindow(maxResponseZstdWindowBytes),
+		)
+		if errNewReader != nil {
+			return nil, errNewReader
+		}
+		return &pooledZstdReader{decoder: decoder}, nil
+	}
+	if errReset := decoder.Reset(reader); errReset != nil {
+		decoder.Close()
+		return nil, errReset
+	}
+	return &pooledZstdReader{decoder: decoder}, nil
 }
 
 // sniffedResponseBody decodes a body that arrived without Content-Encoding but starts with
@@ -163,6 +228,7 @@ type sniffedResponseBody struct {
 	mu      sync.Mutex
 	reader  io.Reader
 	decoder func() error
+	closed  bool
 	err     error
 }
 
@@ -170,9 +236,19 @@ func (s *sniffedResponseBody) detect() {
 	reader := io.Reader(s.body)
 	var closeDecoder func() error
 	defer func() {
+		var leakCloser func() error
 		s.mu.Lock()
-		s.reader, s.decoder = reader, closeDecoder
+		if s.closed {
+			leakCloser = closeDecoder
+		} else {
+			s.reader, s.decoder = reader, closeDecoder
+		}
 		s.mu.Unlock()
+		if leakCloser != nil {
+			if errClose := leakCloser(); errClose != nil {
+				log.Errorf("response decoder: close leaked sniffed decoder error: %v", errClose)
+			}
+		}
 	}()
 	first, _ := s.body.Peek(1)
 	if len(first) == 0 || (first[0] != 0x1f && first[0] != 0x28) {
@@ -191,12 +267,12 @@ func (s *sniffedResponseBody) detect() {
 		}
 		reader, closeDecoder = gzipReader, gzipReader.Close
 	case len(magic) >= 4 && magic[0] == 0x28 && magic[1] == 0xb5 && magic[2] == 0x2f && magic[3] == 0xfd:
-		decoder, errZstd := newResponseZstdReader(s.body)
+		decoder, errZstd := acquireResponseZstdReader(s.body)
 		if errZstd != nil {
 			s.err = fmt.Errorf("magic-byte zstd: failed to create reader: %w", errZstd)
 			return
 		}
-		reader, closeDecoder = decoder, func() error { decoder.Close(); return nil }
+		reader, closeDecoder = decoder, decoder.Close
 	}
 }
 
@@ -205,18 +281,28 @@ func (s *sniffedResponseBody) Read(p []byte) (int, error) {
 	if s.err != nil {
 		return 0, s.err
 	}
-	return s.reader.Read(p)
+	s.mu.Lock()
+	reader := s.reader
+	s.mu.Unlock()
+	if reader == nil {
+		return 0, io.ErrClosedPipe
+	}
+	return reader.Read(p)
 }
 
 func (s *sniffedResponseBody) Close() error {
+	errClose := s.body.Close()
 	s.mu.Lock()
+	s.closed = true
 	closeDecoder := s.decoder
+	s.decoder = nil
+	s.reader = nil
 	s.mu.Unlock()
 	var errDecoder error
 	if closeDecoder != nil {
 		errDecoder = closeDecoder()
 	}
-	if errClose := s.body.Close(); errClose != nil {
+	if errClose != nil {
 		return errClose
 	}
 	return errDecoder

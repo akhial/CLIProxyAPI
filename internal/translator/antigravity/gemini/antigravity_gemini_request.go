@@ -60,30 +60,34 @@ func ConvertGeminiRequestToAntigravity(modelName string, inputRawJSON []byte, _ 
 	normalizeGeminiGenerationConfigResponseSchemaDocAt(reqDoc, "")
 
 	// Normalize roles in request.contents: default to valid values if missing/invalid.
-	// The contents array is only materialized when a role actually changes; copying
-	// every content up front duplicates the whole payload for large inline data.
+	// Only update individual role fields in place so large untouched inline data
+	// contents are never copied during role normalization.
 	contents := reqDoc.Get("contents")
 	if contents.IsArray() && geminiContentRolesNeedNormalization(contents) {
-		contentItems := translatorcommon.NewRawArrayItems(contents.Get("#").Int())
+		type roleUpdate struct {
+			index int64
+			role  string
+		}
+		var updates []roleUpdate
 		previousRole := ""
-		contents.ForEach(func(_, value ojson.Result) bool {
+		contents.ForEach(func(key, value ojson.Result) bool {
 			role := value.Get("role").String()
-			content := []byte(value.Raw)
 			if role != "user" && role != "model" {
-				if translatorcommon.ContentHasGeminiFunctionResponse([]byte(value.Raw)) {
+				if translatorcommon.GeminiPartsHaveFunctionResponse(value.Get("parts")) {
 					role = "user"
 				} else if previousRole == "" || previousRole == "model" {
 					role = "user"
 				} else {
 					role = "model"
 				}
-				content, _ = ojson.SetBytes(content, "role", role)
+				updates = append(updates, roleUpdate{index: key.Int(), role: role})
 			}
 			previousRole = role
-			contentItems = append(contentItems, content)
 			return true
 		})
-		_ = reqDoc.SetRawBytes("contents", translatorcommon.JoinRawArray(contentItems))
+		for _, update := range updates {
+			_ = reqDoc.Set(fmt.Sprintf("contents.%d.role", update.index), update.role)
+		}
 	}
 
 	toolsResult := reqDoc.Get("tools")
@@ -426,59 +430,61 @@ func rewriteGeminiFunctionNamesDocAt(doc *ojson.Doc, prefix string, functionName
 	changed := false
 	contentsPath := prefix + "contents"
 	contents := doc.Get(contentsPath)
-	canBatchContents := contents.IsArray()
-	if canBatchContents {
-		contents.ForEach(func(_, content ojson.Result) bool {
-			parts := content.Get("parts")
-			if parts.Exists() && !parts.IsArray() {
-				canBatchContents = false
-				return false
-			}
-			return true
-		})
+	// Update only function name paths that actually need rewriting so untouched
+	// contents carrying large inline media are never copied.
+	type nameUpdate struct {
+		path string
+		name string
 	}
-	// Rebuilding the contents array copies every content and part, so only pay for
-	// it once a name actually needs rewriting.
-	if canBatchContents && geminiFunctionNamesNeedRewrite(contents, functionNameMap) {
-		contentItems := translatorcommon.NewRawArrayItems(contents.Get("#").Int())
-		contents.ForEach(func(_, content ojson.Result) bool {
-			contentJSON := []byte(content.Raw)
-			partsChanged := false
-			partItems := make([][]byte, 0, 4)
-			content.Get("parts").ForEach(func(_, part ojson.Result) bool {
-				var partDoc *ojson.Doc
-				for _, field := range geminiFunctionNameFields {
-					nameResult := part.Get(field + ".name")
-					name := nameResult.String()
-					if name == "" {
-						continue
-					}
-					mappedName := util.MapSanitizedFunctionName(functionNameMap, name)
-					if nameResult.Type == ojson.String && mappedName == name {
-						continue
-					}
-					if partDoc == nil {
-						partDoc = ojson.NewDocString(part.Raw)
-					}
-					_ = partDoc.Set(field+".name", mappedName)
-					partsChanged = true
-				}
-				if partDoc != nil {
-					partItems = append(partItems, partDoc.Bytes())
+	var contentUpdates []nameUpdate
+	if contents.IsArray() {
+		if geminiFunctionNamesNeedRewrite(contents, functionNameMap) {
+			contents.ForEach(func(contentKey, content ojson.Result) bool {
+				contentIndex := contentKey.Int()
+				parts := content.Get("parts")
+				if parts.IsArray() {
+					parts.ForEach(func(partKey, part ojson.Result) bool {
+						partIndex := partKey.Int()
+						for _, field := range geminiFunctionNameFields {
+							nameResult := part.Get(field + ".name")
+							name := nameResult.String()
+							if name == "" {
+								continue
+							}
+							mappedName := util.MapSanitizedFunctionName(functionNameMap, name)
+							if nameResult.Type == ojson.String && mappedName == name {
+								continue
+							}
+							contentUpdates = append(contentUpdates, nameUpdate{
+								path: fmt.Sprintf("%s.%d.parts.%d.%s.name", contentsPath, contentIndex, partIndex, field),
+								name: mappedName,
+							})
+						}
+						return true
+					})
 				} else {
-					partItems = append(partItems, []byte(part.Raw))
+					for partIndex, part := range parts.Array() {
+						for _, field := range geminiFunctionNameFields {
+							nameResult := part.Get(field + ".name")
+							name := nameResult.String()
+							if name == "" {
+								continue
+							}
+							mappedName := util.MapSanitizedFunctionName(functionNameMap, name)
+							if nameResult.Type == ojson.String && mappedName == name {
+								continue
+							}
+							contentUpdates = append(contentUpdates, nameUpdate{
+								path: fmt.Sprintf("%s.%d.parts.%d.%s.name", contentsPath, contentIndex, partIndex, field),
+								name: mappedName,
+							})
+						}
+					}
 				}
 				return true
 			})
-			if partsChanged {
-				contentJSON, _ = ojson.SetRawBytes(contentJSON, "parts", translatorcommon.JoinRawArray(partItems))
-			}
-			contentItems = append(contentItems, contentJSON)
-			return true
-		})
-		_ = doc.SetRawBytes(contentsPath, translatorcommon.JoinRawArray(contentItems))
-		changed = true
-	} else if !canBatchContents {
+		}
+	} else {
 		for contentIndex, content := range contents.Array() {
 			for partIndex, part := range content.Get("parts").Array() {
 				for _, field := range geminiFunctionNameFields {
@@ -491,12 +497,17 @@ func rewriteGeminiFunctionNamesDocAt(doc *ojson.Doc, prefix string, functionName
 					if nameResult.Type == ojson.String && mappedName == name {
 						continue
 					}
-					path := fmt.Sprintf("%s.%d.parts.%d.%s.name", contentsPath, contentIndex, partIndex, field)
-					_ = doc.Set(path, mappedName)
-					changed = true
+					contentUpdates = append(contentUpdates, nameUpdate{
+						path: fmt.Sprintf("%s.%d.parts.%d.%s.name", contentsPath, contentIndex, partIndex, field),
+						name: mappedName,
+					})
 				}
 			}
 		}
+	}
+	for _, update := range contentUpdates {
+		_ = doc.Set(update.path, update.name)
+		changed = true
 	}
 
 	for _, allowedPath := range []string{
@@ -1216,26 +1227,37 @@ func selectGroupResponses(collected []ojson.Result, group *FunctionCallGroup) ([
 	return selected, remaining
 }
 
-func normalizeAntigravityInlineDataPart(part ojson.Result) ([]byte, bool) {
+func normalizeAntigravityInlineDataPartRaw(part ojson.Result) (raw string, changed bool, ok bool) {
 	if !part.IsObject() {
-		return nil, false
+		return "", false, false
+	}
+	if _, canonical := isCanonicalAntigravityInlineDataPart(part); canonical {
+		return part.Raw, false, true
 	}
 	inline := part.Get("inlineData")
 	if !inline.IsObject() {
 		inline = part.Get("inline_data")
 	}
 	if !inline.IsObject() {
-		return nil, false
+		return "", false, false
 	}
 	data := inline.Get("data").String()
 	if data == "" {
-		return nil, false
+		return "", false, false
 	}
 	mimeType := antigravityMediaMIMEType(inline)
 	if ValidateAntigravityMediaMIMEType(mimeType) != nil {
+		return "", false, false
+	}
+	return string(AntigravityInlineDataPart(mimeType, data)), true, true
+}
+
+func normalizeAntigravityInlineDataPart(part ojson.Result) ([]byte, bool) {
+	raw, _, ok := normalizeAntigravityInlineDataPartRaw(part)
+	if !ok {
 		return nil, false
 	}
-	return AntigravityInlineDataPart(mimeType, data), true
+	return []byte(raw), true
 }
 
 func functionResponseFieldKey(part ojson.Result) string {
@@ -1251,7 +1273,7 @@ func functionResponseFieldKey(part ojson.Result) string {
 	return ""
 }
 
-func attachInlineDataToFunctionResponse(response ojson.Result, images [][]byte) ojson.Result {
+func attachInlineDataToFunctionResponse(response ojson.Result, images []string) ojson.Result {
 	if len(images) == 0 {
 		return response
 	}
@@ -1261,7 +1283,7 @@ func attachInlineDataToFunctionResponse(response ojson.Result, images [][]byte) 
 	}
 	targetDoc := ojson.NewDocString(response.Raw)
 	for _, img := range images {
-		_ = targetDoc.SetRawBytes(key+".parts.-1", img)
+		_ = targetDoc.SetRaw(key+".parts.-1", img)
 	}
 	return util.ParseGJSONBytesNoCopy(targetDoc.Bytes())
 }
@@ -1270,34 +1292,42 @@ func attachInlineDataToFunctionResponse(response ojson.Result, images [][]byte) 
 // moves sibling inline_data/inlineData onto the nearest preceding functionResponse.
 // Leading images before the first functionResponse attach to that first response.
 // Parts not associated with a function response are returned separately for preservation.
-func collectFunctionResponsesWithSiblingInlineData(parts ojson.Result) ([]ojson.Result, [][]byte) {
-	responses := make([]ojson.Result, 0)
-	otherParts := make([][]byte, 0)
-	leadingImages := make([][]byte, 0)
+func collectFunctionResponsesWithSiblingInlineData(parts ojson.Result) (responses []ojson.Result, otherParts []string, modifiedParts bool) {
+	responses = make([]ojson.Result, 0)
+	otherParts = make([]string, 0)
+	var leadingImages []string
+	var attachedImages [][]string
 	current := -1
 	parts.ForEach(func(_, part ojson.Result) bool {
 		if translatorcommon.GeminiPartFunctionResponse(part).Exists() {
 			responses = append(responses, part)
+			attachedImages = append(attachedImages, nil)
 			current = len(responses) - 1
 			if len(leadingImages) > 0 {
-				responses[current] = attachInlineDataToFunctionResponse(responses[current], leadingImages)
+				attachedImages[current] = append(attachedImages[current], leadingImages...)
 				leadingImages = nil
 			}
 			return true
 		}
-		imagePart, ok := normalizeAntigravityInlineDataPart(part)
+		imagePart, _, ok := normalizeAntigravityInlineDataPartRaw(part)
 		if !ok {
-			otherParts = append(otherParts, []byte(part.Raw))
+			otherParts = append(otherParts, part.Raw)
 			return true
 		}
 		if current >= 0 {
-			responses[current] = attachInlineDataToFunctionResponse(responses[current], [][]byte{imagePart})
+			attachedImages[current] = append(attachedImages[current], imagePart)
 			return true
 		}
 		leadingImages = append(leadingImages, imagePart)
 		return true
 	})
-	return responses, otherParts
+	for idx, images := range attachedImages {
+		if len(images) > 0 {
+			responses[idx] = attachInlineDataToFunctionResponse(responses[idx], images)
+			modifiedParts = true
+		}
+	}
+	return responses, otherParts, modifiedParts
 }
 
 // parseFunctionResponseRaw attempts to normalize a function response part into a JSON object string.
@@ -1370,6 +1400,95 @@ func fixCLIToolResponseDoc(doc *ojson.Doc) (bool, error) {
 	return fixCLIToolResponseDocAt(doc, "request.")
 }
 
+func joinRawJSONStringArray(items []string) []byte {
+	if len(items) == 0 {
+		return []byte("[]")
+	}
+	totalLen := 2 + len(items) - 1
+	for _, item := range items {
+		totalLen += len(item)
+	}
+	out := make([]byte, 0, totalLen)
+	out = append(out, '[')
+	for i, item := range items {
+		if i > 0 {
+			out = append(out, ',')
+		}
+		out = append(out, item...)
+	}
+	out = append(out, ']')
+	return out
+}
+
+func buildFunctionResponseContentRaw(partItems []string) string {
+	totalLen := len(`{"parts":[],"role":"function"}`)
+	for i, p := range partItems {
+		if i > 0 {
+			totalLen++
+		}
+		totalLen += len(p)
+	}
+	var b strings.Builder
+	b.Grow(totalLen)
+	b.WriteString(`{"parts":[`)
+	for i, p := range partItems {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(p)
+	}
+	b.WriteString(`],"role":"function"}`)
+	return b.String()
+}
+
+func geminiPartsHaveAnyFunctionResponse(parts ojson.Result) bool {
+	if translatorcommon.GeminiPartsHaveFunctionResponse(parts) {
+		return true
+	}
+	if !parts.IsObject() {
+		return false
+	}
+	found := false
+	parts.ForEach(func(_, part ojson.Result) bool {
+		if translatorcommon.GeminiPartFunctionResponse(part).Exists() {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func contentHasOnlyRoleAndPartsKeys(content ojson.Result) bool {
+	if !content.IsObject() {
+		return false
+	}
+	roleCount := 0
+	partsCount := 0
+	valid := true
+	content.ForEach(func(key, val ojson.Result) bool {
+		switch key.Str {
+		case "role":
+			roleCount++
+			if roleCount > 1 {
+				valid = false
+				return false
+			}
+		case "parts":
+			partsCount++
+			if partsCount > 1 || !val.IsArray() {
+				valid = false
+				return false
+			}
+		default:
+			valid = false
+			return false
+		}
+		return true
+	})
+	return valid && partsCount == 1
+}
+
 func fixCLIToolResponseDocAt(doc *ojson.Doc, prefix string) (bool, error) {
 	if doc == nil {
 		return false, fmt.Errorf("contents not found in input")
@@ -1384,30 +1503,41 @@ func fixCLIToolResponseDocAt(doc *ojson.Doc, prefix string) (bool, error) {
 
 	needsGrouping := false
 	allContentsAreObjects := true
+	origCount := 0
 	contents.ForEach(func(_, content ojson.Result) bool {
+		origCount++
 		if !content.IsObject() {
 			allContentsAreObjects = false
 			return true
 		}
-		if translatorcommon.GeminiPartsHaveFunctionResponse(content.Get("parts")) {
+		if !needsGrouping && geminiPartsHaveAnyFunctionResponse(content.Get("parts")) {
 			needsGrouping = true
 		}
-		return !needsGrouping
+		return true
 	})
 	if contents.IsArray() && allContentsAreObjects && !needsGrouping {
 		return false, nil
 	}
 
-	// Initialize data structures for processing and grouping
-	contentItems := translatorcommon.NewRawArrayItems(contents.Get("#").Int())
+	type cliToolContentItem struct {
+		raw                string
+		partsRaw           string
+		origIndex          int
+		unchanged          bool
+		onlyRoleToFunction bool
+	}
+
+	// Initialize data structures for processing and grouping without copying
+	// raw bytes of untouched contents.
+	contentItems := make([]cliToolContentItem, 0, origCount)
 	var pendingGroups []*FunctionCallGroup // Groups awaiting completion with responses
 	var collectedResponses []ojson.Result  // Standalone responses to be matched
-	var deferredOtherContents [][]byte
+	var deferredOtherContents []cliToolContentItem
 	flushDeferredOtherContents := func() {
 		contentItems = append(contentItems, deferredOtherContents...)
 		deferredOtherContents = nil
 	}
-	appendFunctionResponses := func(responses []ojson.Result, group *FunctionCallGroup) {
+	appendFunctionResponses := func(responses []ojson.Result, group *FunctionCallGroup, inPlaceValue ojson.Result, inPlaceParts ojson.Result, inPlaceOrigIdx int, inPlaceOrigResponses []ojson.Result) {
 		var callNameByID map[string]string
 		for idx, id := range group.CallIDs {
 			if id == "" || idx >= len(group.CallNames) {
@@ -1420,7 +1550,8 @@ func fixCLIToolResponseDocAt(doc *ojson.Doc, prefix string) (bool, error) {
 				callNameByID[id] = group.CallNames[idx]
 			}
 		}
-		partItems := make([][]byte, 0, len(responses))
+		partItems := make([]string, 0, len(responses))
+		partsIdentical := inPlaceOrigIdx >= 0 && len(responses) == len(inPlaceOrigResponses)
 		for responseIndex, response := range responses {
 			fallbackName := ""
 			if callNameByID != nil {
@@ -1433,13 +1564,41 @@ func fixCLIToolResponseDocAt(doc *ojson.Doc, prefix string) (bool, error) {
 			}
 			partRaw := parseFunctionResponseRaw(response, fallbackName)
 			if partRaw != "" {
-				partItems = append(partItems, []byte(partRaw))
+				if partsIdentical && partRaw != inPlaceOrigResponses[responseIndex].Raw {
+					partsIdentical = false
+				}
+				partItems = append(partItems, partRaw)
+			} else {
+				partsIdentical = false
 			}
 		}
 		if len(partItems) > 0 {
-			functionResponseContent := []byte(`{"parts":[],"role":"function"}`)
-			functionResponseContent, _ = ojson.SetRawBytes(functionResponseContent, "parts", translatorcommon.JoinRawArray(partItems))
-			contentItems = append(contentItems, functionResponseContent)
+			if partsIdentical && len(partItems) == len(inPlaceOrigResponses) && len(contentItems) == inPlaceOrigIdx {
+				roleVal := inPlaceValue.Get("role")
+				if roleVal.Type == ojson.String && roleVal.String() == "function" {
+					contentItems = append(contentItems, cliToolContentItem{
+						raw:       inPlaceValue.Raw,
+						origIndex: inPlaceOrigIdx,
+						unchanged: true,
+					})
+				} else {
+					contentItems = append(contentItems, cliToolContentItem{
+						raw:                inPlaceValue.Raw,
+						partsRaw:           inPlaceParts.Raw,
+						origIndex:          inPlaceOrigIdx,
+						onlyRoleToFunction: true,
+					})
+				}
+			} else {
+				slotIdx := -1
+				if inPlaceOrigIdx >= 0 && len(contentItems) == inPlaceOrigIdx {
+					slotIdx = inPlaceOrigIdx
+				}
+				contentItems = append(contentItems, cliToolContentItem{
+					raw:       buildFunctionResponseContentRaw(partItems),
+					origIndex: slotIdx,
+				})
+			}
 		}
 		if len(pendingGroups) == 0 {
 			flushDeferredOtherContents()
@@ -1448,47 +1607,74 @@ func fixCLIToolResponseDocAt(doc *ojson.Doc, prefix string) (bool, error) {
 
 	// Process each content object in the conversation
 	// This iterates through messages and groups function calls with their responses
+	contentsIsArray := contents.IsArray()
 	contents.ForEach(func(key, value ojson.Result) bool {
+		origIdx := -1
+		if contentsIsArray {
+			origIdx = int(key.Int())
+		}
 		role := value.Get("role").String()
 		parts := value.Get("parts")
 
-		// Collect function responses and attach sibling inlineData to the nearest one.
-		responsePartsInThisContent, otherPartsInThisContent := collectFunctionResponsesWithSiblingInlineData(parts)
+		// Only scan/attach sibling inlineData when this content actually carries
+		// function responses; otherwise leave large media parts completely untouched.
+		if geminiPartsHaveAnyFunctionResponse(parts) {
+			responsePartsInThisContent, otherPartsInThisContent, modifiedParts := collectFunctionResponsesWithSiblingInlineData(parts)
+			if len(responsePartsInThisContent) > 0 {
+				hadPriorCollected := len(collectedResponses) > 0
+				collectedResponses = append(collectedResponses, responsePartsInThisContent...)
 
-		// If this content has function responses, collect them
-		if len(responsePartsInThisContent) > 0 {
-			collectedResponses = append(collectedResponses, responsePartsInThisContent...)
+				// Check if pending groups can be satisfied (FIFO: oldest group first)
+				firstGroup := true
+				for len(pendingGroups) > 0 && len(collectedResponses) >= pendingGroups[0].ResponsesNeeded {
+					group := pendingGroups[0]
+					pendingGroups = pendingGroups[1:]
 
-			// Check if pending groups can be satisfied (FIFO: oldest group first)
-			for len(pendingGroups) > 0 && len(collectedResponses) >= pendingGroups[0].ResponsesNeeded {
-				group := pendingGroups[0]
-				pendingGroups = pendingGroups[1:]
+					// Take the needed responses for this group
+					var groupResponses []ojson.Result
+					groupResponses, collectedResponses = selectGroupResponses(collectedResponses, group)
 
-				// Take the needed responses for this group
-				var groupResponses []ojson.Result
-				groupResponses, collectedResponses = selectGroupResponses(collectedResponses, group)
-
-				appendFunctionResponses(groupResponses, group)
-			}
-			if len(pendingGroups) == 0 {
-				// Any remaining responses in this turn have no preceding functionCall group
-				// to match and must not leak into subsequent model turns.
-				collectedResponses = nil
-			}
-			if len(otherPartsInThisContent) > 0 && value.IsObject() {
-				userContentDoc := ojson.NewDocString(value.Raw)
-				if errSetRole := userContentDoc.Set("role", "user"); errSetRole != nil {
-					log.Warnf("failed to preserve user role in function response content: %v", errSetRole)
-				} else if errSetParts := userContentDoc.SetRawBytes("parts", translatorcommon.JoinRawArray(otherPartsInThisContent)); errSetParts != nil {
-					log.Warnf("failed to preserve user parts in function response content: %v", errSetParts)
-				} else if len(pendingGroups) > 0 {
-					deferredOtherContents = append(deferredOtherContents, userContentDoc.Bytes())
-				} else {
-					contentItems = append(contentItems, userContentDoc.Bytes())
+					canReuseInPlace := firstGroup &&
+						origIdx >= 0 &&
+						!hadPriorCollected &&
+						!modifiedParts &&
+						len(otherPartsInThisContent) == 0 &&
+						len(collectedResponses) == 0 &&
+						contentHasOnlyRoleAndPartsKeys(value)
+					if canReuseInPlace {
+						appendFunctionResponses(groupResponses, group, value, parts, origIdx, responsePartsInThisContent)
+					} else {
+						singleSlotIdx := -1
+						if firstGroup && origIdx >= 0 && !hadPriorCollected && len(otherPartsInThisContent) == 0 && len(collectedResponses) == 0 {
+							singleSlotIdx = origIdx
+						}
+						appendFunctionResponses(groupResponses, group, ojson.Result{}, ojson.Result{}, singleSlotIdx, nil)
+					}
+					firstGroup = false
 				}
-			}
+				if len(pendingGroups) == 0 {
+					// Any remaining responses in this turn have no preceding functionCall group
+					// to match and must not leak into subsequent model turns.
+					collectedResponses = nil
+				}
+				if len(otherPartsInThisContent) > 0 && value.IsObject() {
+					userContentDoc := ojson.NewDocString(value.Raw)
+					if errSetRole := userContentDoc.Set("role", "user"); errSetRole != nil {
+						log.Warnf("failed to preserve user role in function response content: %v", errSetRole)
+					} else if errSetParts := userContentDoc.SetRawBytes("parts", joinRawJSONStringArray(otherPartsInThisContent)); errSetParts != nil {
+						log.Warnf("failed to preserve user parts in function response content: %v", errSetParts)
+					} else {
+						item := cliToolContentItem{raw: userContentDoc.String(), origIndex: -1}
+						if len(pendingGroups) > 0 {
+							deferredOtherContents = append(deferredOtherContents, item)
+						} else {
+							contentItems = append(contentItems, item)
+						}
+					}
+				}
 
-			return true // Skip adding the original content; responses are merged and other parts preserved.
+				return true // Skip adding the original content; responses are merged and other parts preserved.
+			}
 		}
 
 		// If this is a model turn (or an untagged/non-user turn carrying function calls), create a new group
@@ -1509,7 +1695,11 @@ func fixCLIToolResponseDocAt(doc *ojson.Doc, prefix string) (bool, error) {
 					log.Warnf("failed to parse model content")
 					return true
 				}
-				contentItems = append(contentItems, []byte(value.Raw))
+				contentItems = append(contentItems, cliToolContentItem{
+					raw:       value.Raw,
+					origIndex: origIdx,
+					unchanged: true,
+				})
 
 				// Create a new group for tracking responses
 				group := &FunctionCallGroup{
@@ -1524,7 +1714,11 @@ func fixCLIToolResponseDocAt(doc *ojson.Doc, prefix string) (bool, error) {
 					log.Warnf("failed to parse content")
 					return true
 				}
-				contentItems = append(contentItems, []byte(value.Raw))
+				contentItems = append(contentItems, cliToolContentItem{
+					raw:       value.Raw,
+					origIndex: origIdx,
+					unchanged: true,
+				})
 			}
 		} else {
 			// Non-model content (user, etc.)
@@ -1532,10 +1726,15 @@ func fixCLIToolResponseDocAt(doc *ojson.Doc, prefix string) (bool, error) {
 				log.Warnf("failed to parse content")
 				return true
 			}
+			item := cliToolContentItem{
+				raw:       value.Raw,
+				origIndex: origIdx,
+				unchanged: true,
+			}
 			if len(pendingGroups) > 0 {
-				deferredOtherContents = append(deferredOtherContents, []byte(value.Raw))
+				deferredOtherContents = append(deferredOtherContents, item)
 			} else {
-				contentItems = append(contentItems, []byte(value.Raw))
+				contentItems = append(contentItems, item)
 			}
 		}
 
@@ -1548,12 +1747,66 @@ func fixCLIToolResponseDocAt(doc *ojson.Doc, prefix string) (bool, error) {
 			groupResponses, remaining := selectGroupResponses(collectedResponses, group)
 			collectedResponses = remaining
 
-			appendFunctionResponses(groupResponses, group)
+			appendFunctionResponses(groupResponses, group, ojson.Result{}, ojson.Result{}, -1, nil)
 		}
 	}
 	flushDeferredOtherContents()
 
-	// Update the document with the new contents
-	_ = doc.SetRawBytes(contentsPath, translatorcommon.JoinRawArray(contentItems))
+	// When no contents were inserted, removed, or reordered, apply only the
+	// modified slots in place on doc so large untouched contents are never copied.
+	canApplyInPlace := contentsIsArray && len(contentItems) == origCount
+	if canApplyInPlace {
+		for idx, item := range contentItems {
+			if item.origIndex != idx {
+				canApplyInPlace = false
+				break
+			}
+		}
+	}
+	if canApplyInPlace {
+		anyChanged := false
+		for idx, item := range contentItems {
+			if item.unchanged {
+				continue
+			}
+			if item.onlyRoleToFunction {
+				_ = doc.Set(fmt.Sprintf("%s.%d.role", contentsPath, idx), "function")
+			} else {
+				_ = doc.SetRaw(fmt.Sprintf("%s.%d", contentsPath, idx), item.raw)
+			}
+			anyChanged = true
+		}
+		return anyChanged, nil
+	}
+
+	// Materialize the rebuilt contents array in a single allocation without
+	// per-element copies.
+	totalLen := 2
+	if len(contentItems) > 1 {
+		totalLen += len(contentItems) - 1
+	}
+	for _, item := range contentItems {
+		if item.onlyRoleToFunction {
+			totalLen += len(`{"parts":,"role":"function"}`) + len(item.partsRaw)
+		} else {
+			totalLen += len(item.raw)
+		}
+	}
+	out := make([]byte, 0, totalLen)
+	out = append(out, '[')
+	for idx, item := range contentItems {
+		if idx > 0 {
+			out = append(out, ',')
+		}
+		if item.onlyRoleToFunction {
+			out = append(out, `{"parts":`...)
+			out = append(out, item.partsRaw...)
+			out = append(out, `,"role":"function"}`...)
+		} else {
+			out = append(out, item.raw...)
+		}
+	}
+	out = append(out, ']')
+	_ = doc.SetRawBytes(contentsPath, out)
 	return true, nil
 }

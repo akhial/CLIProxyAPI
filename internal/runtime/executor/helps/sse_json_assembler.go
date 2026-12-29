@@ -7,8 +7,9 @@ import (
 )
 
 const (
-	maxRawJSONCandidates             = 8
-	sseDeferredTrailingEntryOverhead = 24
+	maxRawJSONCandidates              = 4
+	sseDeferredTrailingEntryOverhead  = 24
+	sseOversizedFrameReleaseThreshold = 1 << 20
 )
 
 type rawJSONCandidate struct {
@@ -300,7 +301,7 @@ func (a *SSEJSONAssembler) pushFreshOrDataLine(line, trimmed []byte, maxBytes in
 		if !ojson.ValidBytes(a.pending) {
 			return nil
 		}
-		payload := a.pending
+		payload := detachOversizedFrame(a.pending)
 		a.resetActiveState()
 		return payload
 	}
@@ -431,13 +432,14 @@ func (a *SSEJSONAssembler) pushRawColonLine(line, trimmed []byte, maxBytes int) 
 	for i := 0; i < forkedLen; i++ {
 		a.rawCandidates = addRawJSONCandidate(a.rawCandidates, forked[i])
 	}
+	a.rawCandidates = enforceRawCandidateByteBudget(a.rawCandidates, maxBytes)
 	consumedCurrentLine := false
 	if completed != nil {
 		consumedCurrentLine = a.recordDeferredComplete(completed, completedSkipped, completedPrio)
 		minSkipped, hasValid := minValidCandidateSkipped(a.rawCandidates)
 		if !hasValid || minSkipped >= a.deferredCompleteSkipped {
 			if consumedCurrentLine {
-				payload := a.deferredComplete
+				payload := detachOversizedFrame(a.deferredComplete)
 				a.resetActiveState()
 				return payload
 			}
@@ -474,7 +476,7 @@ func (a *SSEJSONAssembler) pushRawLine(line, trimmed []byte, maxBytes int) []byt
 		buf = append(buf, trimmed...)
 		if ojson.ValidBytes(buf) {
 			a.resetActiveState()
-			return buf
+			return detachOversizedFrame(buf)
 		}
 		a.rawCandidates[0].buf = buf
 		a.rawCandidates[0].scanned = false
@@ -491,7 +493,7 @@ func (a *SSEJSONAssembler) pushRawLine(line, trimmed []byte, maxBytes int) []byt
 			cand.valid, cand.state = scanRawJSONPrefixState(cand.buf)
 			cand.scanned = true
 		}
-		joined, ok := joinRawJSONLine(cand.buf, trimmed, maxBytes)
+		joined, ok := appendRawJSONLineInPlace(cand.buf, trimmed, maxBytes)
 		if !ok {
 			continue
 		}
@@ -519,6 +521,7 @@ func (a *SSEJSONAssembler) pushRawLine(line, trimmed []byte, maxBytes int) []byt
 			})
 		}
 	}
+	next = enforceRawCandidateByteBudget(next, maxBytes)
 	consumedCurrentLine := false
 	if completed != nil {
 		consumedCurrentLine = a.recordDeferredComplete(completed, completedSkipped, completedPrio)
@@ -527,7 +530,7 @@ func (a *SSEJSONAssembler) pushRawLine(line, trimmed []byte, maxBytes int) []byt
 		minSkipped, hasValid := minValidCandidateSkipped(next)
 		if !hasValid || minSkipped >= a.deferredCompleteSkipped {
 			if consumedCurrentLine {
-				payload := a.deferredComplete
+				payload := detachOversizedFrame(a.deferredComplete)
 				a.resetActiveState()
 				return payload
 			}
@@ -898,4 +901,95 @@ func joinRawJSONLine(base, line []byte, maxBytes int) ([]byte, bool) {
 	out = append(out, '\n')
 	out = append(out, line...)
 	return out, true
+}
+
+func appendRawJSONLineInPlace(base, line []byte, maxBytes int) ([]byte, bool) {
+	if maxBytes > 0 && len(base)+1+len(line) > maxBytes {
+		return nil, false
+	}
+	out := append(base, '\n')
+	out = append(out, line...)
+	return out, true
+}
+
+func totalRawCandidateBytes(candidates []rawJSONCandidate) int {
+	total := 0
+	for _, cand := range candidates {
+		total += len(cand.buf)
+	}
+	return total
+}
+
+// enforceRawCandidateByteBudget ensures the combined payload bytes across all
+// speculative raw JSON candidates stay within maxBytes by evicting the largest
+// non-verbatim (or heartbeat) candidates first.
+func enforceRawCandidateByteBudget(candidates []rawJSONCandidate, maxBytes int) []rawJSONCandidate {
+	if maxBytes <= 0 || len(candidates) <= 1 {
+		return candidates
+	}
+	total := totalRawCandidateBytes(candidates)
+	for total > maxBytes && len(candidates) > 1 {
+		evictIdx := findLargestEvictableRawJSONCandidate(candidates)
+		if evictIdx < 0 {
+			break
+		}
+		total -= len(candidates[evictIdx].buf)
+		copy(candidates[evictIdx:], candidates[evictIdx+1:])
+		candidates[len(candidates)-1] = rawJSONCandidate{}
+		candidates = candidates[:len(candidates)-1]
+	}
+	return candidates
+}
+
+func findLargestEvictableRawJSONCandidate(candidates []rawJSONCandidate) int {
+	evictIdx := -1
+	var worst rawJSONCandidate
+	worstPrio := 0
+	for i, existing := range candidates {
+		if existing.skippedLines == 0 {
+			continue
+		}
+		prio := rawJSONCandidatePriority(existing)
+		if evictIdx < 0 || isMoreByteEvictable(existing, prio, worst, worstPrio) {
+			evictIdx = i
+			worst = existing
+			worstPrio = prio
+		}
+	}
+	if evictIdx >= 0 {
+		return evictIdx
+	}
+	// Fallback if all candidates have skippedLines == 0: preserve slot 0 and
+	// evict the largest remaining candidate.
+	for i := 1; i < len(candidates); i++ {
+		if evictIdx < 0 || len(candidates[i].buf) > len(candidates[evictIdx].buf) {
+			evictIdx = i
+		}
+	}
+	return evictIdx
+}
+
+func isMoreByteEvictable(cand rawJSONCandidate, prio int, cur rawJSONCandidate, curPrio int) bool {
+	candHeartbeat := prio == 1
+	curHeartbeat := curPrio == 1
+	if candHeartbeat != curHeartbeat {
+		return candHeartbeat
+	}
+	if len(cand.buf) != len(cur.buf) {
+		return len(cand.buf) > len(cur.buf)
+	}
+	if cand.skippedLines != cur.skippedLines {
+		return cand.skippedLines > cur.skippedLines
+	}
+	return prio < curPrio
+}
+
+// detachOversizedFrame trims large excess backing-array slack (>25% of threshold)
+// on emitted frames larger than sseOversizedFrameReleaseThreshold so callers do
+// not pin oversized append buffers after a single large media frame.
+func detachOversizedFrame(buf []byte) []byte {
+	if cap(buf) > sseOversizedFrameReleaseThreshold && cap(buf)-len(buf) > sseOversizedFrameReleaseThreshold/4 {
+		return bytes.Clone(buf)
+	}
+	return buf
 }

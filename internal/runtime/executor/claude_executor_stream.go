@@ -104,7 +104,15 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	if isCompat && responseFormat == sdktranslator.FormatGemini {
 		ctx = claudegemini.WithCompatThoughtSignature(ctx, true)
 	}
-	originalTranslated, body, err := helps.TranslateRequestPairReturningError(ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, true, isCompat)
+	const claudeStreamMaxErrorBodyBytes = 512 << 10
+	needsFullOriginal, _ := helps.NeedsOriginalPayloadSnapshot(e.cfg, e.Identifier(), baseModel, to.String(), req, opts, auth)
+	var originalTranslated []byte
+	var body []byte
+	if needsFullOriginal {
+		originalTranslated, body, err = helps.TranslateRequestPairReturningError(ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, true, isCompat)
+	} else {
+		body, err = helps.TranslateRequestReturningError(ctx, opts.Headers, e.cfg, from, to, baseModel, req.Payload, true, isCompat)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -299,6 +307,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers,
 		"diagnostics", "betas",
 	)
+	originalTranslated = nil
 	if touchedPayloadPaths["diagnostics"] {
 		diagnosticsState.skipMessageIDCommit = true
 	}
@@ -385,7 +394,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			}
 			return nil, errClassified
 		}
-		b, readErr := io.ReadAll(errBody)
+		b, readErr := io.ReadAll(io.LimitReader(errBody, claudeStreamMaxErrorBodyBytes))
 		helps.AppendAPIResponseChunk(ctx, e.cfg, b)
 		if readErr != nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, readErr)
@@ -412,6 +421,33 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		}
 		return nil, wrapClaudeFastRequestError(fastRequest, httpResp.StatusCode, err)
 	}
+	respStatusCode := httpResp.StatusCode
+	respHeaders := httpResp.Header.Clone()
+	respRequestID := helps.HeaderValueCaseInsensitive(httpResp.Header, "request-id")
+	reqModel := req.Model
+	var aliasPayload []byte
+	if threadRes := ojson.GetBytesNoCopy(body, "thread"); threadRes.Exists() && threadRes.Get("type").String() != "" {
+		aliasDoc := ojson.NewDoc([]byte("{}"))
+		_ = aliasDoc.SetRawBytes("thread", []byte(threadRes.Raw))
+		aliasPayload = aliasDoc.Bytes()
+	}
+	var translateOriginalReq []byte
+	var translateBody []byte
+	if responseFormat != to {
+		translateOriginalReq = helps.ApplyPatchOriginalRequest(req, opts)
+		translateBody = bodyForTranslation
+	}
+	// Release request payloads and httpResp before starting the stream goroutine so
+	// the closure does not retain Request.Body or full request buffers for the stream duration.
+	req.Payload = nil
+	opts.OriginalRequest = nil
+	originalPayload = nil
+	originalPayloadSource = nil
+	doc = nil
+	body = nil
+	bodyForUpstream = nil
+	bodyForTranslation = nil
+	httpResp = nil
 	out := make(chan cliproxyexecutor.StreamChunk, 1)
 	go func() {
 		defer close(out)
@@ -445,7 +481,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			return false
 		}
 		emitResponseError := func(errResponse error) {
-			errResponse = wrapClaudeFastRequestError(fastRequest, httpResp.StatusCode, errResponse)
+			errResponse = wrapClaudeFastRequestError(fastRequest, respStatusCode, errResponse)
 			helps.RecordAPIResponseError(ctx, e.cfg, errResponse)
 			streamUsage.PublishFailure(ctx, reporter, errResponse)
 			select {
@@ -461,8 +497,8 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				return
 			}
 			continuityCommitted = true
-			commitClaudeContinuityWithResponse(diagnosticsState, messageID, helps.HeaderValueCaseInsensitive(httpResp.Header, "request-id"), responseContentHash, responseDetailHash)
-			e.rememberClaudeOAuthToolAliases(body, oauthToolNamesReverseMap, messageID)
+			commitClaudeContinuityWithResponse(diagnosticsState, messageID, respRequestID, responseContentHash, responseDetailHash)
+			e.rememberClaudeOAuthToolAliases(aliasPayload, oauthToolNamesReverseMap, messageID)
 		}
 		var lineageObserver *helps.ClaudeAssistantStreamObserver
 		if diagnosticsState.matchHistoryLineage && diagnosticsState.key != "" {
@@ -498,7 +534,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				}
 				cloned = restoredEvent
 				if isRawJSON {
-					cloned = e.restoreResponseModel(cloned, req.Model)
+					cloned = e.restoreResponseModel(cloned, reqModel)
 				}
 				for _, evLine := range bytes.Split(cloned, []byte("\n")) {
 					advisorState.ObserveSSELine(evLine)
@@ -540,7 +576,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				reporter.ObserveResponseModel(line)
 				streamUsage.ObserveClaudeStream(line)
 				if !isRawJSON {
-					line = e.restoreResponseModel(line, req.Model)
+					line = e.restoreResponseModel(line, reqModel)
 				}
 				event.Write(line)
 				event.WriteByte('\n')
@@ -578,7 +614,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 					errScan = statusErr{code: http.StatusBadGateway, msg: "upstream stream closed before message_stop"}
 				}
 				if errScan != nil {
-					errScan = wrapClaudeFastRequestError(fastRequest, httpResp.StatusCode, errScan)
+					errScan = wrapClaudeFastRequestError(fastRequest, respStatusCode, errScan)
 					helps.RecordAPIResponseError(ctx, e.cfg, errScan)
 					streamUsage.PublishFailure(ctx, reporter, errScan)
 					select {
@@ -611,7 +647,9 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		scanner := bufio.NewScanner(streamBody)
 		scanner.Buffer(nil, 52_428_800) // 50MB
 		var param any
-		helps.InitializeApplyPatchStream(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), bodyForTranslation, &param)
+		if responseFormat == sdktranslator.FormatOpenAIResponse {
+			helps.InitializeApplyPatchStream(ctx, to, responseFormat, reqModel, translateOriginalReq, translateBody, &param)
+		}
 		var upstreamMessageID string
 		var upstreamStreamErr error
 		var eventBuf bytes.Buffer
@@ -630,7 +668,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				emitResponseError(fmt.Errorf("restore Claude OAuth tool name from streaming response: %w", errRestore))
 				return false
 			}
-			procLine := e.restoreResponseModel(restoredLine, req.Model)
+			procLine := e.restoreResponseModel(restoredLine, reqModel)
 			restoredEventBuf.Write(procLine)
 			restoredEventBuf.WriteByte('\n')
 			advisorState.ObserveSSELine(procLine)
@@ -654,9 +692,9 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				ctx,
 				to,
 				responseFormat,
-				req.Model,
-				helps.ApplyPatchOriginalRequest(req, opts),
-				bodyForTranslation,
+				reqModel,
+				translateOriginalReq,
+				translateBody,
 				bytes.Clone(procLine),
 				&param,
 			)
@@ -800,7 +838,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 				errScan = statusErr{code: http.StatusBadGateway, msg: "upstream stream closed before message_stop"}
 			}
 			if errScan != nil {
-				errScan = wrapClaudeFastRequestError(fastRequest, httpResp.StatusCode, errScan)
+				errScan = wrapClaudeFastRequestError(fastRequest, respStatusCode, errScan)
 				helps.RecordAPIResponseError(ctx, e.cfg, errScan)
 				streamUsage.PublishFailure(ctx, reporter, errScan)
 				select {
@@ -811,7 +849,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			}
 		}
 		if upstreamCompleted && !hasTranslatedOutput {
-			errEmpty := wrapClaudeFastRequestError(fastRequest, httpResp.StatusCode, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
+			errEmpty := wrapClaudeFastRequestError(fastRequest, respStatusCode, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 			helps.RecordAPIResponseError(ctx, e.cfg, errEmpty)
 			streamUsage.PublishFailure(ctx, reporter, errEmpty)
 			select {
@@ -837,7 +875,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			}
 		}
 	}()
-	result := &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}
+	result := &cliproxyexecutor.StreamResult{Headers: respHeaders, Chunks: out}
 	if replayScope.valid() {
 		result = wrapClaudeThinkingReplayStream(ctx, result, replayScope)
 	}

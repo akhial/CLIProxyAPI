@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -23,9 +24,9 @@ import (
 )
 
 const (
-	maxErrorOnlyCapturedRequestBodyBytes       int64  = 1 << 20  // 1 MiB
-	maxDeferredErrorRequestBodyBytes           int64  = 32 << 20 // 32 MiB
-	maxCapturedZstdWindowBytes                        = 8 << 20  // 8 MiB: covers every zstd level up to 19
+	maxErrorOnlyCapturedRequestBodyBytes       int64  = 256 << 10 // 256 KiB
+	maxDeferredErrorRequestBodyBytes           int64  = 2 << 20   // 2 MiB
+	maxCapturedZstdWindowBytes                        = 8 << 20   // 8 MiB: covers every zstd level up to 19
 	authenticatedRequestBodyCapturerContextKey string = "CPA_AUTHENTICATED_REQUEST_BODY_CAPTURER"
 )
 
@@ -89,6 +90,29 @@ func RequestLoggingMiddleware(logger logging.RequestLogger) gin.HandlerFunc {
 						c.Header("Connection", "close")
 						c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{"error": errCapture.Error()})
 					}
+					return
+				}
+				// Spool large uncompressed request bodies to disk so request-log mode
+				// does not pin multi-megabyte payloads in RAM for the full stream lifetime.
+				if factory, ok := logger.(fileBodySourceFactory); ok && factory != nil &&
+					len(requestInfo.Body) > int(maxErrorOnlyCapturedRequestBodyBytes) &&
+					!needsRequestBodyLogDecoding(requestContentEncoding(requestInfo.Headers)) {
+					if source, errSource := factory.NewFileBodySource("request-body"); errSource == nil {
+						if errAppend := source.AppendBytes(requestInfo.Body); errAppend == nil {
+							bodyLen := int64(len(requestInfo.Body))
+							requestInfo.deferredBodyCapture = &deferredRequestBodyCapture{
+								source:        source,
+								contentLength: bodyLen,
+								bytesRead:     bodyLen,
+								bytesCaptured: bodyLen,
+								finished:      true,
+								sawEOF:        true,
+							}
+							requestInfo.Body = nil
+						} else if errCleanup := source.Cleanup(); errCleanup != nil {
+							log.WithError(errCleanup).Warn("failed to clean up request body log spool")
+						}
+					}
 				}
 			})
 		}
@@ -110,6 +134,7 @@ func RequestLoggingMiddleware(logger logging.RequestLogger) gin.HandlerFunc {
 				// Log error but don't interrupt the response
 				// In a real implementation, you might want to use a proper logger here
 			}
+			requestInfo.Body = nil
 			if recovered != nil {
 				panic(recovered)
 			}
@@ -197,7 +222,11 @@ func (c *deferredRequestBodyCapture) Read(payload []byte) (int, error) {
 		return n, errRead
 	}
 
-	remaining := maxDeferredErrorRequestBodyBytes - c.bytesCaptured
+	maxCaptureBytes := maxDeferredErrorRequestBodyBytes
+	if c.factory == nil {
+		maxCaptureBytes = maxErrorOnlyCapturedRequestBodyBytes
+	}
+	remaining := maxCaptureBytes - c.bytesCaptured
 	if remaining <= 0 {
 		c.truncated = true
 		return n, errRead
@@ -260,6 +289,12 @@ func (c *deferredRequestBodyCapture) Read(payload []byte) (int, error) {
 	if c.captureErr != nil {
 		if errClose := c.file.Close(); errClose != nil {
 			c.captureErr = fmt.Errorf("%v; close capture file: %w", c.captureErr, errClose)
+		}
+		c.file = nil
+	} else if c.bytesCaptured >= maxCaptureBytes {
+		// Release the spool file descriptor once the capture cap is reached.
+		if errClose := c.file.Close(); errClose != nil {
+			c.captureErr = errClose
 		}
 		c.file = nil
 	}
@@ -546,6 +581,43 @@ func captureRequestInfo(c *gin.Context, captureBody bool) (*RequestInfo, error) 
 	return info, nil
 }
 
+type releasingBytesReadCloser struct {
+	mu   sync.Mutex
+	data []byte
+	off  int
+}
+
+func (r *releasingBytesReadCloser) Read(p []byte) (int, error) {
+	if r == nil {
+		return 0, io.EOF
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.off >= len(r.data) {
+		r.data = nil
+		r.off = 0
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.off:])
+	r.off += n
+	if r.off >= len(r.data) {
+		r.data = nil
+		r.off = 0
+	}
+	return n, nil
+}
+
+func (r *releasingBytesReadCloser) Close() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	r.data = nil
+	r.off = 0
+	r.mu.Unlock()
+	return nil
+}
+
 func captureRequestInfoBody(c *gin.Context, info *RequestInfo) error {
 	if c == nil || c.Request == nil || c.Request.Body == nil || info == nil {
 		return nil
@@ -554,7 +626,7 @@ func captureRequestInfoBody(c *gin.Context, info *RequestInfo) error {
 	if err != nil {
 		return err
 	}
-	c.Request.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
+	c.Request.Body = &releasingBytesReadCloser{data: bodyBytes}
 	// The decoded body is bounded even when no max-request-body-bytes is configured:
 	// a small zstd body can expand to gigabytes.
 	maxBytes := c.GetInt64("maxRequestBodyBytes")
@@ -639,7 +711,7 @@ func decodeCapturedGzipRequestBodyWithLimit(raw []byte, limit int64) ([]byte, bo
 
 func decodeCapturedZstdRequestBodyWithLimit(raw []byte, limit int64) ([]byte, bool, error) {
 	// One decoder goroutine and a bounded window: a frame that declares a larger window is not decoded (the raw bytes are logged).
-	decoder, errNewReader := zstd.NewReader(bytes.NewReader(raw), zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(maxCapturedZstdWindowBytes))
+	decoder, errNewReader := zstd.NewReader(bytes.NewReader(raw), zstd.WithDecoderLowmem(true), zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(maxCapturedZstdWindowBytes))
 	if errNewReader != nil {
 		return nil, false, fmt.Errorf("failed to create zstd request decoder: %w", errNewReader)
 	}

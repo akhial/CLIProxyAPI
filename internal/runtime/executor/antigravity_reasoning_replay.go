@@ -9,13 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"hash"
-	"io"
 	"maps"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
@@ -935,7 +936,7 @@ func prepareAntigravityGeminiReasoningReplayPayloadDocWithMode(ctx context.Conte
 	if antigravityDocHasClaudeToolProvenanceID(doc) {
 		contents := doc.Get("request.contents")
 		if contents.IsArray() {
-			wrapped := []byte(`{"request":{"contents":` + contents.Raw + `}}`)
+			wrapped := wrapAntigravityRequestContentsBytes(contents.Raw)
 			degradedPayload, degradedCount := degradeAntigravityClaudeToolProvenanceIDs(wrapped)
 			helps.LogWithRequestID(ctx).Warnf("antigravity executor: replay state missing for %d tool ID(s); rewriting them to synthetic IDs and continuing without reasoning replay for those calls", degradedCount)
 			updatedContents := util.GetGJSONBytesNoCopy(degradedPayload, "request.contents")
@@ -960,11 +961,7 @@ func prepareAntigravityGeminiReasoningReplayPayloadDocWithMode(ctx context.Conte
 	if countTokens && !changed {
 		return scope, false, nil
 	}
-	currentContentsRaw := doc.Get("request.contents").Raw
-	currentWrapped := []byte(`{}`)
-	if currentContentsRaw != "" {
-		currentWrapped = []byte(`{"request":{"contents":` + currentContentsRaw + `}}`)
-	}
+	currentWrapped := antigravityPairingValidationPayload(doc.Get("request.contents"))
 	if errPairing := internalsignature.ValidateGeminiFunctionCallPairing(currentWrapped); errPairing != nil {
 		if countTokens {
 			if originalContentsRaw != "" && doc.Get("request.contents").Raw != originalContentsRaw {
@@ -974,7 +971,7 @@ func prepareAntigravityGeminiReasoningReplayPayloadDocWithMode(ctx context.Conte
 		}
 		origWrapped := []byte(`{}`)
 		if originalContentsRaw != "" {
-			origWrapped = []byte(`{"request":{"contents":` + originalContentsRaw + `}}`)
+			origWrapped = antigravityPairingValidationPayload(ojson.Parse(originalContentsRaw))
 		}
 		originalPairingValid := internalsignature.ValidateGeminiFunctionCallPairing(origWrapped) == nil
 		if replayApplied && originalPairingValid {
@@ -1085,12 +1082,132 @@ func applyAntigravityReasoningReplayCacheDocWithOptions(ctx context.Context, mod
 	return scope, changed, nil
 }
 
+func wrapAntigravityRequestContentsBytes(contentsRaw string) []byte {
+	if contentsRaw == "" {
+		return []byte(`{}`)
+	}
+	out := make([]byte, 0, len(`{"request":{"contents":}}`)+len(contentsRaw))
+	out = append(out, `{"request":{"contents":`...)
+	out = append(out, contentsRaw...)
+	out = append(out, `}}`...)
+	return out
+}
+
+func antigravityContentsHaveFunctionParts(contents ojson.Result) bool {
+	if !contents.IsArray() {
+		return false
+	}
+	found := false
+	contents.ForEach(func(_, content ojson.Result) bool {
+		parts := content.Get("parts")
+		if !parts.IsArray() {
+			return true
+		}
+		parts.ForEach(func(_, part ojson.Result) bool {
+			if part.Get("functionCall").IsObject() || part.Get("function_call").IsObject() ||
+				part.Get("functionResponse").IsObject() || part.Get("function_response").IsObject() {
+				found = true
+				return false
+			}
+			return true
+		})
+		return !found
+	})
+	return found
+}
+
+// antigravityPairingValidationPayload builds a minimal {"request":{"contents":...}}
+// projection containing only role, parts structure, and function call/response
+// id/name metadata inspected by ValidateGeminiFunctionCallPairing so large media
+// payloads are not copied during pairing validation.
+func antigravityPairingValidationPayload(contents ojson.Result) []byte {
+	if !contents.IsArray() || !antigravityContentsHaveFunctionParts(contents) {
+		return []byte(`{}`)
+	}
+	var buf bytes.Buffer
+	buf.WriteString(`{"request":{"contents":[`)
+	firstContent := true
+	contents.ForEach(func(_, content ojson.Result) bool {
+		if !firstContent {
+			buf.WriteByte(',')
+		}
+		firstContent = false
+		buf.WriteByte('{')
+		wroteField := false
+		if role := content.Get("role"); role.Exists() {
+			if roleJSON, errMarshal := json.Marshal(role.String()); errMarshal == nil {
+				buf.WriteString(`"role":`)
+				buf.Write(roleJSON)
+				wroteField = true
+			}
+		}
+		parts := content.Get("parts")
+		if parts.IsArray() {
+			if wroteField {
+				buf.WriteByte(',')
+			}
+			buf.WriteString(`"parts":[`)
+			firstPart := true
+			parts.ForEach(func(_, part ojson.Result) bool {
+				if !firstPart {
+					buf.WriteByte(',')
+				}
+				firstPart = false
+				buf.WriteByte('{')
+				wrotePartField := false
+				for _, key := range []string{"functionCall", "function_call", "functionResponse", "function_response"} {
+					obj := part.Get(key)
+					if !obj.IsObject() {
+						continue
+					}
+					if wrotePartField {
+						buf.WriteByte(',')
+					}
+					buf.WriteByte('"')
+					buf.WriteString(key)
+					buf.WriteString(`":{`)
+					wroteSub := false
+					if id := obj.Get("id"); id.Exists() {
+						if idJSON, errMarshal := json.Marshal(id.String()); errMarshal == nil {
+							buf.WriteString(`"id":`)
+							buf.Write(idJSON)
+							wroteSub = true
+						}
+					}
+					if name := obj.Get("name"); name.Exists() {
+						if nameJSON, errMarshal := json.Marshal(name.String()); errMarshal == nil {
+							if wroteSub {
+								buf.WriteByte(',')
+							}
+							buf.WriteString(`"name":`)
+							buf.Write(nameJSON)
+						}
+					}
+					buf.WriteByte('}')
+					wrotePartField = true
+				}
+				buf.WriteByte('}')
+				return true
+			})
+			buf.WriteByte(']')
+		}
+		buf.WriteByte('}')
+		return true
+	})
+	buf.WriteString(`]}}`)
+	return buf.Bytes()
+}
+
 func antigravityReplayRequestEnvelopeFromDoc(doc *ojson.Doc) ([]byte, bool) {
 	if doc == nil {
 		return nil, false
 	}
 	if requestNode := doc.Get("request"); requestNode.IsObject() {
-		return []byte(`{"request":` + requestNode.Raw + `}`), true
+		out := make([]byte, 0, len(`{"request":}`)+len(requestNode.Raw))
+		out = append(out, `{"request":`...)
+		out = append(out, requestNode.Raw...)
+		out = append(out, '}')
+		return out, true
 	}
 	prefix := "request."
 	contents := doc.Get("request.contents")
@@ -1101,10 +1218,14 @@ func antigravityReplayRequestEnvelopeFromDoc(doc *ojson.Doc) ([]byte, bool) {
 			return nil, false
 		}
 	}
-	var buf bytes.Buffer
-	buf.WriteString(`{"request":{`)
-	wrote := false
-	for _, field := range []struct {
+	type envelopeField struct {
+		key string
+		raw string
+	}
+	var fields [4]envelopeField
+	fieldCount := 0
+	totalLen := len(`{"request":{}}`)
+	for _, spec := range [4]struct {
 		key  string
 		path string
 	}{
@@ -1113,21 +1234,30 @@ func antigravityReplayRequestEnvelopeFromDoc(doc *ojson.Doc) ([]byte, bool) {
 		{key: "toolConfig", path: prefix + "toolConfig"},
 		{key: "contents", path: prefix + "contents"},
 	} {
-		val := doc.Get(field.path)
+		val := doc.Get(spec.path)
 		if !val.Exists() {
 			continue
 		}
-		if wrote {
-			buf.WriteByte(',')
+		if fieldCount > 0 {
+			totalLen++
 		}
-		buf.WriteByte('"')
-		buf.WriteString(field.key)
-		buf.WriteString(`":`)
-		buf.WriteString(val.Raw)
-		wrote = true
+		totalLen += len(spec.key) + 3 + len(val.Raw)
+		fields[fieldCount] = envelopeField{key: spec.key, raw: val.Raw}
+		fieldCount++
 	}
-	buf.WriteString(`}}`)
-	return buf.Bytes(), true
+	out := make([]byte, 0, totalLen)
+	out = append(out, `{"request":{`...)
+	for i := 0; i < fieldCount; i++ {
+		if i > 0 {
+			out = append(out, ',')
+		}
+		out = append(out, '"')
+		out = append(out, fields[i].key...)
+		out = append(out, `":`...)
+		out = append(out, fields[i].raw...)
+	}
+	out = append(out, `}}`...)
+	return out, true
 }
 
 func applyAntigravityReasoningReplayItems(payload []byte, items [][]byte, toolSchemas antigravityReplayToolSchemas) ([]byte, bool) {
@@ -2145,8 +2275,19 @@ func antigravityReplayPartFingerprint(part ojson.Result) (kind, fingerprint stri
 	if part.Get("thought").Bool() {
 		kind = "thought"
 	}
-	sum := sha256.Sum256([]byte(kind + "\x00" + text.String()))
-	return kind, fmt.Sprintf("%x", sum[:])
+	h := sha256.New()
+	antigravityWriteHashString(h, kind)
+	var sep [1]byte
+	_, _ = h.Write(sep[:])
+	antigravityWriteHashString(h, text.String())
+	return kind, hex.EncodeToString(h.Sum(nil))
+}
+
+func antigravityWriteHashString(h hash.Hash, s string) {
+	if s == "" {
+		return
+	}
+	_, _ = h.Write(unsafe.Slice(unsafe.StringData(s), len(s)))
 }
 
 func antigravityReplayPartOccurrence(parts []ojson.Result, targetPartIndex int, targetKind, targetHash string) int {
@@ -2480,6 +2621,7 @@ type antigravityReplayContextFingerprints struct {
 	hasher             hash.Hash
 	sums               []string
 	wroteBytes         bool
+	scratch            [1]byte
 }
 
 func newAntigravityReplayContextFingerprints(
@@ -2528,7 +2670,11 @@ func newAntigravityReplayContextFingerprintsWithOptions(
 			}
 			fingerprints.writeString(path)
 			fingerprints.writeByte(0)
-			fingerprints.write(antigravityCanonicalReplayJSON(rawValue))
+			if path == "request.tools" && opts.functionDeclarationsOnly {
+				fingerprints.write(antigravityCanonicalReplayJSON(rawValue))
+			} else if !fingerprints.writeCanonicalValue(value) {
+				fingerprints.write(antigravityCanonicalReplayJSON([]byte(value.Raw)))
+			}
 			fingerprints.writeByte(0)
 		}
 	}
@@ -2566,6 +2712,226 @@ func antigravityCompactionToolDeclarationsJSON(tools ojson.Result) []byte {
 	return []byte("[" + strings.Join(kept, ",") + "]")
 }
 
+const antigravityCanonicalStreamMaxDepth = 64
+
+type antigravityCanonicalSigStripMode uint8
+
+const (
+	antigravityCanonicalSigStripNone antigravityCanonicalSigStripMode = iota
+	antigravityCanonicalSigStripPartRoot
+	antigravityCanonicalSigStripExtraContent
+	antigravityCanonicalSigStripExtraContentGoogle
+)
+
+type antigravityCanonicalField struct {
+	key    string
+	keyRaw string
+	val    ojson.Result
+}
+
+// isAntigravityCanonicalJSONString reports whether raw is a JSON string token
+// whose marshaled canonical form under moego/json.Marshal is byte-for-byte
+// identical to raw. Base64 media payloads and plain ASCII strings with standard
+// \n, \r, \t, \", \\ escapes satisfy this with zero allocations.
+func isAntigravityCanonicalJSONString(raw string) bool {
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return false
+	}
+	end := len(raw) - 1
+	for i := 1; i < end; i++ {
+		b := raw[i]
+		if b == '\\' {
+			i++
+			if i >= end {
+				return false
+			}
+			switch raw[i] {
+			case '"', '\\', 'n', 'r', 't':
+				continue
+			default:
+				return false
+			}
+		}
+		if b < 0x20 || b >= 0x80 || b == '"' || b == '<' || b == '>' || b == '&' {
+			return false
+		}
+	}
+	return true
+}
+
+func antigravityCanStreamCanonicalValue(r ojson.Result, depth int) bool {
+	if depth > antigravityCanonicalStreamMaxDepth {
+		return false
+	}
+	switch r.Type {
+	case ojson.Null, ojson.True, ojson.False:
+		return true
+	case ojson.Number:
+		if len(r.Raw) == 0 || len(r.Raw) > 64 {
+			return false
+		}
+		var num any
+		return json.Unmarshal([]byte(r.Raw), &num) == nil
+	case ojson.String:
+		return isAntigravityCanonicalJSONString(r.Raw) || len(r.Raw) <= 4096
+	case ojson.JSON:
+		if r.IsArray() {
+			ok := true
+			r.ForEach(func(_, elem ojson.Result) bool {
+				if !antigravityCanStreamCanonicalValue(elem, depth+1) {
+					ok = false
+					return false
+				}
+				return true
+			})
+			return ok
+		}
+		if r.IsObject() {
+			var smallKeys [8]string
+			keyCount := 0
+			var seen map[string]struct{}
+			ok := true
+			r.ForEach(func(key, val ojson.Result) bool {
+				if key.Type != ojson.String || !isAntigravityCanonicalJSONString(key.Raw) {
+					ok = false
+					return false
+				}
+				if seen != nil {
+					if _, dup := seen[key.Str]; dup {
+						ok = false
+						return false
+					}
+					seen[key.Str] = struct{}{}
+				} else {
+					for i := 0; i < keyCount; i++ {
+						if smallKeys[i] == key.Str {
+							ok = false
+							return false
+						}
+					}
+					if keyCount < len(smallKeys) {
+						smallKeys[keyCount] = key.Str
+						keyCount++
+					} else {
+						seen = make(map[string]struct{}, 16)
+						for i := 0; i < keyCount; i++ {
+							seen[smallKeys[i]] = struct{}{}
+						}
+						seen[key.Str] = struct{}{}
+					}
+				}
+				if !antigravityCanStreamCanonicalValue(val, depth+1) {
+					ok = false
+					return false
+				}
+				return true
+			})
+			return ok
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func (f *antigravityReplayContextFingerprints) writeCanonicalJSON(r ojson.Result, stripMode antigravityCanonicalSigStripMode) {
+	switch r.Type {
+	case ojson.Null:
+		f.writeString("null")
+	case ojson.True:
+		f.writeString("true")
+	case ojson.False:
+		f.writeString("false")
+	case ojson.Number:
+		f.write(antigravityCanonicalReplayJSON([]byte(r.Raw)))
+	case ojson.String:
+		if isAntigravityCanonicalJSONString(r.Raw) {
+			f.writeString(r.Raw)
+		} else {
+			f.write(antigravityCanonicalReplayJSON([]byte(r.Raw)))
+		}
+	case ojson.JSON:
+		if r.IsArray() {
+			f.writeByte('[')
+			first := true
+			r.ForEach(func(_, elem ojson.Result) bool {
+				if !first {
+					f.writeByte(',')
+				}
+				first = false
+				f.writeCanonicalJSON(elem, antigravityCanonicalSigStripNone)
+				return true
+			})
+			f.writeByte(']')
+			return
+		}
+		if r.IsObject() {
+			var smallFields [8]antigravityCanonicalField
+			fields := smallFields[:0]
+			r.ForEach(func(key, val ojson.Result) bool {
+				switch stripMode {
+				case antigravityCanonicalSigStripPartRoot:
+					if key.Str == "thoughtSignature" || key.Str == "thought_signature" {
+						return true
+					}
+				case antigravityCanonicalSigStripExtraContentGoogle:
+					if key.Str == "thought_signature" {
+						return true
+					}
+				}
+				fields = append(fields, antigravityCanonicalField{
+					key:    key.Str,
+					keyRaw: key.Raw,
+					val:    val,
+				})
+				return true
+			})
+			if len(fields) > 1 {
+				slices.SortFunc(fields, func(a, b antigravityCanonicalField) int {
+					return strings.Compare(a.key, b.key)
+				})
+			}
+			f.writeByte('{')
+			for idx, field := range fields {
+				if idx > 0 {
+					f.writeByte(',')
+				}
+				f.writeString(field.keyRaw)
+				f.writeByte(':')
+				childMode := antigravityCanonicalSigStripNone
+				switch stripMode {
+				case antigravityCanonicalSigStripPartRoot:
+					if field.key == "extra_content" && field.val.IsObject() {
+						childMode = antigravityCanonicalSigStripExtraContent
+					}
+				case antigravityCanonicalSigStripExtraContent:
+					if field.key == "google" && field.val.IsObject() {
+						childMode = antigravityCanonicalSigStripExtraContentGoogle
+					}
+				}
+				f.writeCanonicalJSON(field.val, childMode)
+			}
+			f.writeByte('}')
+		}
+	}
+}
+
+func (f *antigravityReplayContextFingerprints) writeCanonicalPart(part ojson.Result) bool {
+	if !ojson.Valid(part.Raw) || !antigravityCanStreamCanonicalValue(part, 0) {
+		return false
+	}
+	f.writeCanonicalJSON(part, antigravityCanonicalSigStripPartRoot)
+	return true
+}
+
+func (f *antigravityReplayContextFingerprints) writeCanonicalValue(val ojson.Result) bool {
+	if !ojson.Valid(val.Raw) || !antigravityCanStreamCanonicalValue(val, 0) {
+		return false
+	}
+	f.writeCanonicalJSON(val, antigravityCanonicalSigStripNone)
+	return true
+}
+
 func (f *antigravityReplayContextFingerprints) write(data []byte) {
 	if len(data) == 0 {
 		return
@@ -2578,12 +2944,14 @@ func (f *antigravityReplayContextFingerprints) writeString(value string) {
 	if value == "" {
 		return
 	}
-	_, _ = io.WriteString(f.hasher, value)
+	antigravityWriteHashString(f.hasher, value)
 	f.wroteBytes = true
 }
 
 func (f *antigravityReplayContextFingerprints) writeByte(value byte) {
-	f.write([]byte{value})
+	f.scratch[0] = value
+	_, _ = f.hasher.Write(f.scratch[:])
+	f.wroteBytes = true
 }
 
 // sum reports the empty fingerprint until at least one byte has been hashed,
@@ -2622,11 +2990,13 @@ func (f *antigravityReplayContextFingerprints) at(beforeContentIndex int) string
 			if f.ignoreThoughtParts && isAntigravityReasoningOnlyPart(part) {
 				continue
 			}
-			partDoc := ojson.NewDoc([]byte(part.Raw))
-			for _, signaturePath := range []string{"thoughtSignature", "thought_signature", "extra_content.google.thought_signature"} {
-				_ = partDoc.Delete(signaturePath)
+			if !f.writeCanonicalPart(part) {
+				partDoc := ojson.NewDoc([]byte(part.Raw))
+				for _, signaturePath := range []string{"thoughtSignature", "thought_signature", "extra_content.google.thought_signature"} {
+					_ = partDoc.Delete(signaturePath)
+				}
+				f.write(antigravityCanonicalReplayJSON(partDoc.Bytes()))
 			}
-			f.write(antigravityCanonicalReplayJSON(partDoc.Bytes()))
 			f.writeByte(0)
 		}
 		f.sums = append(f.sums, f.sum())
@@ -3483,6 +3853,10 @@ func newAntigravityReasoningReplayAccumulator(scope antigravityReasoningReplaySc
 	if !scope.valid() {
 		return nil
 	}
+	// Detach scope strings from any caller-owned request buffer so the accumulator
+	// only retains compact derived metadata and never pins requestPayload.
+	scope.modelName = strings.Clone(scope.modelName)
+	scope.sessionKey = strings.Clone(scope.sessionKey)
 	index := newAntigravityReplayRequestIndex(requestPayload)
 	contentIndex, basePartIndex := index.pendingModelContentIndex()
 	items := index.reasoningReplayItemsFromRequest()
@@ -4255,23 +4629,100 @@ func applyAntigravityNativeSignatureReplayIfNeededDoc(modelName string, doc *ojs
 }
 
 const (
-	antigravityPendingContinuationReplayLimit = 256
-	antigravityPendingContinuationReplayTTL   = 30 * time.Minute
+	antigravityPendingContinuationReplayLimit         = 256
+	antigravityPendingContinuationReplayTTL           = 30 * time.Minute
+	antigravityPendingContinuationReplayMaxTotalBytes = 32 << 20
+)
+
+var (
+	antigravityPendingContinuationReplayNow      = time.Now
+	antigravityPendingContinuationReplayMaxBytes = antigravityPendingContinuationReplayMaxTotalBytes
 )
 
 type antigravityPendingContinuationReplayEntry struct {
 	key       string
 	acc       *antigravityReasoningReplayAccumulator
+	sizeBytes int
 	expiresAt time.Time
 }
 
 var antigravityPendingContinuationReplays = struct {
 	sync.Mutex
-	entries map[string]*list.Element
-	order   *list.List
+	entries    map[string]*list.Element
+	order      *list.List
+	totalBytes int
 }{
 	entries: make(map[string]*list.Element),
 	order:   list.New(),
+}
+
+func (a *antigravityReasoningReplayAccumulator) approxBytes() int {
+	if a == nil {
+		return 0
+	}
+	total := len(a.scope.modelName) + len(a.scope.sessionKey) +
+		len(a.responseContextHash) + len(a.responseCompactionContextHash) +
+		a.scope.cacheSnapshot.ApproxBytes() +
+		a.itemBytes + a.visibleText.Len() + a.thoughtText.Len()
+	for k := range a.seenFC {
+		total += len(k)
+	}
+	for k := range a.seenSignatures {
+		total += len(k)
+	}
+	for k := range a.segmentOccurrences {
+		total += len(k)
+	}
+	for k := range a.functionCallOccurrences {
+		total += len(k)
+	}
+	for _, pending := range a.pendingSignatures {
+		total += len(pending.signature) + len(pending.targetKind)
+	}
+	for _, token := range a.pendingContinuationToks {
+		total += len(token)
+	}
+	if a.activeStreamingFC != nil {
+		total += len(a.activeStreamingFC.signature)
+		for _, chunk := range a.activeStreamingFC.rawChunks {
+			total += len(chunk)
+		}
+	}
+	if total <= 0 {
+		total = 1
+	}
+	return total
+}
+
+func removeAntigravityPendingContinuationReplayElemLocked(elem *list.Element) {
+	if elem == nil {
+		return
+	}
+	entry := elem.Value.(antigravityPendingContinuationReplayEntry)
+	delete(antigravityPendingContinuationReplays.entries, entry.key)
+	antigravityPendingContinuationReplays.order.Remove(elem)
+	antigravityPendingContinuationReplays.totalBytes -= entry.sizeBytes
+	if antigravityPendingContinuationReplays.totalBytes < 0 {
+		antigravityPendingContinuationReplays.totalBytes = 0
+	}
+}
+
+func pruneExpiredAntigravityPendingContinuationReplaysLocked(now time.Time) {
+	for elem := antigravityPendingContinuationReplays.order.Back(); elem != nil; {
+		prev := elem.Prev()
+		entry := elem.Value.(antigravityPendingContinuationReplayEntry)
+		if now.After(entry.expiresAt) {
+			removeAntigravityPendingContinuationReplayElemLocked(elem)
+		}
+		elem = prev
+	}
+}
+
+func antigravityPendingContinuationReplayBudgetLocked() int {
+	if antigravityPendingContinuationReplayMaxBytes <= 0 {
+		return antigravityPendingContinuationReplayMaxTotalBytes
+	}
+	return antigravityPendingContinuationReplayMaxBytes
 }
 
 func storeAntigravityPendingContinuationReplay(authScope, continuationToken string, acc *antigravityReasoningReplayAccumulator) {
@@ -4283,29 +4734,51 @@ func storeAntigravityPendingContinuationReplay(authScope, continuationToken stri
 		return
 	}
 	snapshot := acc.Clone()
-	now := time.Now()
+	entryBytes := snapshot.approxBytes()
+	now := antigravityPendingContinuationReplayNow()
+
+	antigravityPendingContinuationReplays.Lock()
+	defer antigravityPendingContinuationReplays.Unlock()
+
+	pruneExpiredAntigravityPendingContinuationReplaysLocked(now)
+	maxBytes := antigravityPendingContinuationReplayBudgetLocked()
+	if entryBytes > maxBytes {
+		if elem, exists := antigravityPendingContinuationReplays.entries[key]; exists {
+			removeAntigravityPendingContinuationReplayElemLocked(elem)
+		}
+		return
+	}
+
 	val := antigravityPendingContinuationReplayEntry{
 		key:       key,
 		acc:       snapshot,
+		sizeBytes: entryBytes,
 		expiresAt: now.Add(antigravityPendingContinuationReplayTTL),
 	}
-	antigravityPendingContinuationReplays.Lock()
-	defer antigravityPendingContinuationReplays.Unlock()
 	if elem, exists := antigravityPendingContinuationReplays.entries[key]; exists {
+		prev := elem.Value.(antigravityPendingContinuationReplayEntry)
+		antigravityPendingContinuationReplays.totalBytes -= prev.sizeBytes
+		if antigravityPendingContinuationReplays.totalBytes < 0 {
+			antigravityPendingContinuationReplays.totalBytes = 0
+		}
 		elem.Value = val
+		antigravityPendingContinuationReplays.totalBytes += val.sizeBytes
 		antigravityPendingContinuationReplays.order.MoveToFront(elem)
-		return
+	} else {
+		elem := antigravityPendingContinuationReplays.order.PushFront(val)
+		antigravityPendingContinuationReplays.entries[key] = elem
+		antigravityPendingContinuationReplays.totalBytes += val.sizeBytes
 	}
-	elem := antigravityPendingContinuationReplays.order.PushFront(val)
-	antigravityPendingContinuationReplays.entries[key] = elem
-	for antigravityPendingContinuationReplays.order.Len() > antigravityPendingContinuationReplayLimit {
+	for antigravityPendingContinuationReplays.order.Len() > antigravityPendingContinuationReplayLimit ||
+		antigravityPendingContinuationReplays.totalBytes > maxBytes {
 		oldest := antigravityPendingContinuationReplays.order.Back()
 		if oldest == nil {
 			break
 		}
-		evict := oldest.Value.(antigravityPendingContinuationReplayEntry)
-		delete(antigravityPendingContinuationReplays.entries, evict.key)
-		antigravityPendingContinuationReplays.order.Remove(oldest)
+		if oldest.Value.(antigravityPendingContinuationReplayEntry).key == key {
+			break
+		}
+		removeAntigravityPendingContinuationReplayElemLocked(oldest)
 	}
 }
 
@@ -4314,7 +4787,7 @@ func peekAntigravityPendingContinuationReplay(authScope, continuationToken strin
 	if key == "" {
 		return nil
 	}
-	now := time.Now()
+	now := antigravityPendingContinuationReplayNow()
 	antigravityPendingContinuationReplays.Lock()
 	defer antigravityPendingContinuationReplays.Unlock()
 	elem, found := antigravityPendingContinuationReplays.entries[key]
@@ -4323,8 +4796,7 @@ func peekAntigravityPendingContinuationReplay(authScope, continuationToken strin
 	}
 	entry := elem.Value.(antigravityPendingContinuationReplayEntry)
 	if now.After(entry.expiresAt) {
-		delete(antigravityPendingContinuationReplays.entries, key)
-		antigravityPendingContinuationReplays.order.Remove(elem)
+		removeAntigravityPendingContinuationReplayElemLocked(elem)
 		return nil
 	}
 	antigravityPendingContinuationReplays.order.MoveToFront(elem)
@@ -4342,8 +4814,7 @@ func deleteAntigravityPendingContinuationReplayLocked(authScope, continuationTok
 	if !found {
 		return
 	}
-	delete(antigravityPendingContinuationReplays.entries, key)
-	antigravityPendingContinuationReplays.order.Remove(elem)
+	removeAntigravityPendingContinuationReplayElemLocked(elem)
 }
 
 func clearAntigravityPendingContinuationReplays(authScope string, acc *antigravityReasoningReplayAccumulator, tokens ...string) {

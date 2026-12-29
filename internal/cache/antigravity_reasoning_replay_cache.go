@@ -39,6 +39,11 @@ const (
 	AntigravityReasoningReplayCacheMaxItemsPerEntry = 4096
 	AntigravityReasoningReplayCacheMaxBytesPerEntry = 16 << 20
 
+	// AntigravityReasoningReplayCacheMaxTotalBytes caps the aggregate memory held
+	// across all in-process replay entries. Oldest entries are evicted first when
+	// adding or updating an entry would exceed this budget.
+	AntigravityReasoningReplayCacheMaxTotalBytes = 64 << 20
+
 	// JSON encodes each normalized []byte item as base64. Leave enough room for
 	// that expansion while rejecting oversized Home values before unmarshalling.
 	antigravityReasoningReplayCacheMaxSerializedBytes = 24 << 20
@@ -46,6 +51,7 @@ const (
 
 type antigravityReasoningReplayEntry struct {
 	Items     [][]byte
+	Bytes     int
 	Timestamp time.Time
 	Revision  uint64
 	Branch    string
@@ -66,9 +72,17 @@ type AntigravityReasoningReplaySnapshot struct {
 	evictionEpoch uint64
 }
 
+// ApproxBytes reports the approximate payload byte footprint retained by the snapshot.
+func (s AntigravityReasoningReplaySnapshot) ApproxBytes() int {
+	return len(s.raw) + len(s.branch) + antigravityReasoningReplayItemsBytes(s.items)
+}
+
 var (
 	antigravityReasoningReplayMu            sync.Mutex
 	antigravityReasoningReplayEntries       = make(map[string]antigravityReasoningReplayEntry)
+	antigravityReasoningReplayTotalBytes    int
+	antigravityReasoningReplayMaxTotalBytes = AntigravityReasoningReplayCacheMaxTotalBytes
+	antigravityReasoningReplayNow           = time.Now
 	antigravityReasoningReplayNextRevision  uint64
 	antigravityReasoningReplayEvictionEpoch uint64
 )
@@ -126,19 +140,22 @@ func CacheAntigravityReasoningReplayItemsBestEffort(ctx context.Context, modelNa
 	}
 
 	cacheCleanupOnce.Do(startCacheCleanup)
-	now := time.Now()
+	now := antigravityReasoningReplayNow()
+	entryBytes := antigravityReasoningReplayItemsBytes(normalized)
 	antigravityReasoningReplayMu.Lock()
 	defer antigravityReasoningReplayMu.Unlock()
+	if entryBytes > antigravityReasoningReplayBudgetLocked() {
+		return false
+	}
 	antigravityReasoningReplayNextRevision++
-	antigravityReasoningReplayEntries[key] = antigravityReasoningReplayEntry{
+	setAntigravityReasoningReplayEntryLocked(key, antigravityReasoningReplayEntry{
 		Items:     normalized,
+		Bytes:     entryBytes,
 		Timestamp: now,
 		Revision:  antigravityReasoningReplayNextRevision,
 		Branch:    newAntigravityReasoningReplayGeneration(),
-	}
-	if len(antigravityReasoningReplayEntries) > AntigravityReasoningReplayCacheMaxEntries {
-		evictOldestAntigravityReasoningReplayEntries(AntigravityReasoningReplayCacheEvictBatchSize)
-	}
+	})
+	evictAntigravityReasoningReplayToBudgetLocked(now, key)
 	return true
 }
 
@@ -251,7 +268,7 @@ func getAntigravityReasoningReplayItemsWithSnapshot(ctx context.Context, modelNa
 	}
 
 	cacheCleanupOnce.Do(startCacheCleanup)
-	now := time.Now()
+	now := antigravityReasoningReplayNow()
 	antigravityReasoningReplayMu.Lock()
 	defer antigravityReasoningReplayMu.Unlock()
 	entry, ok := antigravityReasoningReplayEntries[key]
@@ -263,7 +280,7 @@ func getAntigravityReasoningReplayItemsWithSnapshot(ctx context.Context, modelNa
 	}
 	if now.Sub(entry.Timestamp) > AntigravityReasoningReplayCacheTTL {
 		antigravityReasoningReplayEvictionEpoch++
-		delete(antigravityReasoningReplayEntries, key)
+		deleteAntigravityReasoningReplayEntryLocked(key)
 		if !reserveOnMiss {
 			return nil, AntigravityReasoningReplaySnapshot{loaded: true, evictionEpoch: antigravityReasoningReplayEvictionEpoch}, false, nil
 		}
@@ -275,7 +292,9 @@ func getAntigravityReasoningReplayItemsWithSnapshot(ctx context.Context, modelNa
 	}
 	entry.Timestamp = now
 	antigravityReasoningReplayEntries[key] = entry
-	snapshot.items = cloneAntigravityReasoningReplayItems(entry.Items)
+	// entry.Items is immutable once stored and snapshot.items is unexported and
+	// read-only, so only the caller-visible return value requires cloning.
+	snapshot.items = entry.Items
 	return cloneAntigravityReasoningReplayItems(entry.Items), snapshot, true, nil
 }
 
@@ -299,7 +318,7 @@ func writeAntigravityReasoningReplayTombstoneLocked(key string, now time.Time) A
 		Branch:    newAntigravityReasoningReplayGeneration(),
 		Deleted:   true,
 	}
-	antigravityReasoningReplayEntries[key] = entry
+	setAntigravityReasoningReplayEntryLocked(key, entry)
 	return AntigravityReasoningReplaySnapshot{
 		loaded:        true,
 		found:         true,
@@ -366,9 +385,13 @@ func ReplaceAntigravityReasoningReplayItemsIfUnchanged(ctx context.Context, mode
 	}
 
 	cacheCleanupOnce.Do(startCacheCleanup)
-	now := time.Now()
+	now := antigravityReasoningReplayNow()
+	entryBytes := antigravityReasoningReplayItemsBytes(normalized)
 	antigravityReasoningReplayMu.Lock()
 	defer antigravityReasoningReplayMu.Unlock()
+	if entryBytes > antigravityReasoningReplayBudgetLocked() {
+		return false, fmt.Errorf("antigravity reasoning replay items exceed cache budget")
+	}
 	entry, found := antigravityReasoningReplayEntries[key]
 	matchesSnapshot := found == snapshot.found && ((found && entry.Revision == snapshot.revision) || (!found && snapshot.evictionEpoch == antigravityReasoningReplayEvictionEpoch))
 	isDescendant := found && !entry.Deleted && snapshot.branch != "" && entry.Branch == snapshot.branch && antigravityReasoningReplayItemsPrefix(entry.Items, normalized)
@@ -380,10 +403,14 @@ func ReplaceAntigravityReasoningReplayItemsIfUnchanged(ctx context.Context, mode
 		branch = newAntigravityReasoningReplayGeneration()
 	}
 	antigravityReasoningReplayNextRevision++
-	antigravityReasoningReplayEntries[key] = antigravityReasoningReplayEntry{Items: normalized, Timestamp: now, Revision: antigravityReasoningReplayNextRevision, Branch: branch}
-	if len(antigravityReasoningReplayEntries) > AntigravityReasoningReplayCacheMaxEntries {
-		evictOldestAntigravityReasoningReplayEntries(AntigravityReasoningReplayCacheEvictBatchSize)
-	}
+	setAntigravityReasoningReplayEntryLocked(key, antigravityReasoningReplayEntry{
+		Items:     normalized,
+		Bytes:     entryBytes,
+		Timestamp: now,
+		Revision:  antigravityReasoningReplayNextRevision,
+		Branch:    branch,
+	})
+	evictAntigravityReasoningReplayToBudgetLocked(now, key)
 	return true, nil
 }
 
@@ -423,7 +450,7 @@ func DeleteAntigravityReasoningReplayItemsIfUnchangedWithSnapshot(ctx context.Co
 		}, true, nil
 	}
 	cacheCleanupOnce.Do(startCacheCleanup)
-	now := time.Now()
+	now := antigravityReasoningReplayNow()
 	antigravityReasoningReplayMu.Lock()
 	defer antigravityReasoningReplayMu.Unlock()
 	entry, found := antigravityReasoningReplayEntries[key]
@@ -470,7 +497,7 @@ func deleteAntigravityReasoningReplayItemWithSnapshot(ctx context.Context, model
 		}, true, nil
 	}
 	cacheCleanupOnce.Do(startCacheCleanup)
-	now := time.Now()
+	now := antigravityReasoningReplayNow()
 	antigravityReasoningReplayMu.Lock()
 	defer antigravityReasoningReplayMu.Unlock()
 	return writeAntigravityReasoningReplayTombstoneLocked(key, now), true, nil
@@ -588,6 +615,7 @@ func newAntigravityReasoningReplayTombstone() []byte {
 func ClearAntigravityReasoningReplayCache() {
 	antigravityReasoningReplayMu.Lock()
 	antigravityReasoningReplayEntries = make(map[string]antigravityReasoningReplayEntry)
+	antigravityReasoningReplayTotalBytes = 0
 	antigravityReasoningReplayEvictionEpoch++
 	antigravityReasoningReplayMu.Unlock()
 }
@@ -737,37 +765,138 @@ func cloneAntigravityReasoningReplayItems(items [][]byte) [][]byte {
 	return cloned
 }
 
+func antigravityReasoningReplayItemsBytes(items [][]byte) int {
+	total := 0
+	for _, item := range items {
+		total += len(item)
+	}
+	return total
+}
+
+func antigravityReasoningReplayBudgetLocked() int {
+	if antigravityReasoningReplayMaxTotalBytes <= 0 {
+		return AntigravityReasoningReplayCacheMaxTotalBytes
+	}
+	return antigravityReasoningReplayMaxTotalBytes
+}
+
+func setAntigravityReasoningReplayEntryLocked(key string, entry antigravityReasoningReplayEntry) {
+	if prev, exists := antigravityReasoningReplayEntries[key]; exists {
+		antigravityReasoningReplayTotalBytes -= prev.Bytes
+	}
+	antigravityReasoningReplayEntries[key] = entry
+	antigravityReasoningReplayTotalBytes += entry.Bytes
+	if antigravityReasoningReplayTotalBytes < 0 {
+		antigravityReasoningReplayTotalBytes = 0
+	}
+}
+
+func deleteAntigravityReasoningReplayEntryLocked(key string) {
+	if prev, exists := antigravityReasoningReplayEntries[key]; exists {
+		antigravityReasoningReplayTotalBytes -= prev.Bytes
+		if antigravityReasoningReplayTotalBytes < 0 {
+			antigravityReasoningReplayTotalBytes = 0
+		}
+		delete(antigravityReasoningReplayEntries, key)
+	}
+}
+
+func purgeExpiredAntigravityReasoningReplayEntriesLocked(now time.Time) {
+	for key, entry := range antigravityReasoningReplayEntries {
+		if now.Sub(entry.Timestamp) > AntigravityReasoningReplayCacheTTL {
+			antigravityReasoningReplayEvictionEpoch++
+			deleteAntigravityReasoningReplayEntryLocked(key)
+		}
+	}
+}
+
+func evictAntigravityReasoningReplayToBudgetLocked(now time.Time, protectedKey string) {
+	maxTotalBytes := antigravityReasoningReplayBudgetLocked()
+	overEntries := len(antigravityReasoningReplayEntries) > AntigravityReasoningReplayCacheMaxEntries
+	overBytes := antigravityReasoningReplayTotalBytes > maxTotalBytes
+	if !overEntries && !overBytes {
+		return
+	}
+	// Reclaim expired entries first before evicting active sessions.
+	purgeExpiredAntigravityReasoningReplayEntriesLocked(now)
+	if len(antigravityReasoningReplayEntries) > AntigravityReasoningReplayCacheMaxEntries {
+		evictOldestAntigravityReasoningReplayEntriesExcludingLocked(AntigravityReasoningReplayCacheEvictBatchSize, protectedKey)
+	}
+	if antigravityReasoningReplayTotalBytes <= maxTotalBytes {
+		return
+	}
+	type candidate struct {
+		key       string
+		timestamp time.Time
+		revision  uint64
+	}
+	candidates := make([]candidate, 0, len(antigravityReasoningReplayEntries))
+	for key, entry := range antigravityReasoningReplayEntries {
+		if key == protectedKey || entry.Bytes <= 0 {
+			continue
+		}
+		candidates = append(candidates, candidate{
+			key:       key,
+			timestamp: entry.Timestamp,
+			revision:  entry.Revision,
+		})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if !candidates[i].timestamp.Equal(candidates[j].timestamp) {
+			return candidates[i].timestamp.Before(candidates[j].timestamp)
+		}
+		return candidates[i].revision < candidates[j].revision
+	})
+	for _, cand := range candidates {
+		if antigravityReasoningReplayTotalBytes <= maxTotalBytes {
+			break
+		}
+		antigravityReasoningReplayEvictionEpoch++
+		deleteAntigravityReasoningReplayEntryLocked(cand.key)
+	}
+}
+
 func evictOldestAntigravityReasoningReplayEntries(count int) {
+	evictOldestAntigravityReasoningReplayEntriesExcludingLocked(count, "")
+}
+
+func evictOldestAntigravityReasoningReplayEntriesExcludingLocked(count int, protectedKey string) {
 	if count <= 0 || len(antigravityReasoningReplayEntries) == 0 {
 		return
 	}
 	type candidate struct {
 		key       string
 		timestamp time.Time
+		revision  uint64
 	}
 	candidates := make([]candidate, 0, len(antigravityReasoningReplayEntries))
 	for key, entry := range antigravityReasoningReplayEntries {
-		candidates = append(candidates, candidate{key: key, timestamp: entry.Timestamp})
+		if protectedKey != "" && key == protectedKey {
+			continue
+		}
+		candidates = append(candidates, candidate{
+			key:       key,
+			timestamp: entry.Timestamp,
+			revision:  entry.Revision,
+		})
 	}
 	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].timestamp.Before(candidates[j].timestamp)
+		if !candidates[i].timestamp.Equal(candidates[j].timestamp) {
+			return candidates[i].timestamp.Before(candidates[j].timestamp)
+		}
+		return candidates[i].revision < candidates[j].revision
 	})
 	if count > len(candidates) {
 		count = len(candidates)
 	}
 	for i := 0; i < count; i++ {
 		antigravityReasoningReplayEvictionEpoch++
-		delete(antigravityReasoningReplayEntries, candidates[i].key)
+		deleteAntigravityReasoningReplayEntryLocked(candidates[i].key)
 	}
 }
 
 func purgeExpiredAntigravityReasoningReplayCache(now time.Time) {
 	antigravityReasoningReplayMu.Lock()
-	for key, entry := range antigravityReasoningReplayEntries {
-		if now.Sub(entry.Timestamp) > AntigravityReasoningReplayCacheTTL {
-			antigravityReasoningReplayEvictionEpoch++
-			delete(antigravityReasoningReplayEntries, key)
-		}
-	}
+	purgeExpiredAntigravityReasoningReplayEntriesLocked(now)
 	antigravityReasoningReplayMu.Unlock()
 }

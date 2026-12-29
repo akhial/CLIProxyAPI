@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,10 +34,34 @@ const (
 
 	// CacheCleanupInterval controls how often stale entries are purged
 	CacheCleanupInterval = 10 * time.Minute
+
+	// SignatureCacheMaxEntries bounds the total number of entries retained in
+	// the in-memory signature cache across all scopes and model groups.
+	SignatureCacheMaxEntries = 50000
+
+	// SignatureCacheMaxBytes bounds the approximate total memory (bytes)
+	// retained in the in-memory signature cache across all scopes and groups.
+	SignatureCacheMaxBytes = 64 << 20
+
+	// signatureCacheCompactMinPeak is the minimum historical map size before a
+	// group's backing map is rebuilt after shrinking so Go GC can reclaim buckets.
+	signatureCacheCompactMinPeak = 64
+
+	// signatureEntryOverheadBytes estimates per-entry Go map and struct overhead.
+	signatureEntryOverheadBytes = 64
 )
 
 // signatureCache stores signatures by credential scope and model group -> textHash -> SignatureEntry
 var signatureCache sync.Map
+
+var (
+	signatureCacheNow          = time.Now
+	signatureCacheMaxEntries   = SignatureCacheMaxEntries
+	signatureCacheMaxBytes     = SignatureCacheMaxBytes
+	signatureCacheTotalEntries atomic.Int64
+	signatureCacheTotalBytes   atomic.Int64
+	signatureCacheEvictMu      sync.Mutex
+)
 
 type signatureCacheScopeContextKey struct{}
 
@@ -101,9 +126,55 @@ var currentSignatureKVClient = func() (signatureKVClient, bool, error) {
 
 // groupCache is the inner map type
 type groupCache struct {
-	mu      sync.RWMutex
-	entries map[string]SignatureEntry
-	deleted bool
+	mu         sync.RWMutex
+	entries    map[string]SignatureEntry
+	peakLen    int
+	totalBytes int64
+	deleted    bool
+}
+
+func signatureEntryBytes(textHash, signature string) int64 {
+	return int64(len(textHash) + len(signature) + signatureEntryOverheadBytes)
+}
+
+func addClampedAtomicInt64(counter *atomic.Int64, delta int64) {
+	if delta == 0 {
+		return
+	}
+	if delta > 0 {
+		counter.Add(delta)
+		return
+	}
+	for {
+		cur := counter.Load()
+		next := cur + delta
+		if next < 0 {
+			next = 0
+		}
+		if counter.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+// compactLocked rebuilds the backing map when live entries drop to <=25% of
+// peakLen so Go's GC can reclaim dead map buckets that delete() never frees.
+func (sc *groupCache) compactLocked() {
+	curLen := len(sc.entries)
+	if curLen == 0 {
+		sc.entries = make(map[string]SignatureEntry)
+		sc.peakLen = 0
+		sc.totalBytes = 0
+		return
+	}
+	if sc.peakLen >= signatureCacheCompactMinPeak && curLen*4 <= sc.peakLen {
+		compacted := make(map[string]SignatureEntry, curLen)
+		for k, v := range sc.entries {
+			compacted[k] = v
+		}
+		sc.entries = compacted
+		sc.peakLen = curLen
+	}
 }
 
 // hashText creates a stable, Unicode-safe key from text content
@@ -139,21 +210,43 @@ func startCacheCleanup() {
 
 // purgeExpiredCaches removes caches with no valid (non-expired) entries.
 func purgeExpiredCaches() {
-	now := time.Now()
+	now := signatureCacheNow()
+	ttl := ThoughtSignatureTTL()
 	signatureCache.Range(func(key, value any) bool {
 		sc := value.(*groupCache)
 		sc.mu.Lock()
+		if sc.deleted {
+			sc.mu.Unlock()
+			return true
+		}
+		var removedEntries int64
+		var removedBytes int64
 		// Remove expired entries
-		ttl := ThoughtSignatureTTL()
 		for k, entry := range sc.entries {
 			if now.Sub(entry.Timestamp) > ttl {
+				size := signatureEntryBytes(k, entry.Signature)
 				delete(sc.entries, k)
+				removedEntries++
+				removedBytes += size
 			}
+		}
+		if removedEntries > 0 {
+			sc.totalBytes -= removedBytes
+			if sc.totalBytes < 0 {
+				sc.totalBytes = 0
+			}
+			addClampedAtomicInt64(&signatureCacheTotalEntries, -removedEntries)
+			addClampedAtomicInt64(&signatureCacheTotalBytes, -removedBytes)
 		}
 		// Remove cache bucket while holding the lock to prevent TOCTOU eviction.
 		if len(sc.entries) == 0 && !sc.deleted {
 			sc.deleted = true
+			sc.entries = nil
+			sc.peakLen = 0
+			sc.totalBytes = 0
 			signatureCache.CompareAndDelete(key, sc)
+		} else if removedEntries > 0 {
+			sc.compactLocked()
 		}
 		sc.mu.Unlock()
 		return true
@@ -164,6 +257,171 @@ func purgeExpiredCaches() {
 	purgeExpiredKimiThinkingReplayCache(now)
 	purgeExpiredClaudeThinkingReplayCache(now)
 	purgeExpiredClaudeWebSearchResultCache(now)
+}
+
+func evictSignatureCacheIfNeeded() {
+	signatureCacheEvictMu.Lock()
+	defer signatureCacheEvictMu.Unlock()
+
+	maxEntries := int64(signatureCacheMaxEntries)
+	maxBytes := int64(signatureCacheMaxBytes)
+	overEntries := maxEntries > 0 && signatureCacheTotalEntries.Load() > maxEntries
+	overBytes := maxBytes > 0 && signatureCacheTotalBytes.Load() > maxBytes
+	if !overEntries && !overBytes {
+		return
+	}
+
+	now := signatureCacheNow()
+	ttl := ThoughtSignatureTTL()
+
+	type evictCandidate struct {
+		groupKey  any
+		sc        *groupCache
+		textHash  string
+		timestamp time.Time
+		size      int64
+	}
+	var candidates []evictCandidate
+	var observedEntries int64
+	var observedBytes int64
+
+	signatureCache.Range(func(key, value any) bool {
+		sc := value.(*groupCache)
+		sc.mu.Lock()
+		if sc.deleted {
+			sc.mu.Unlock()
+			return true
+		}
+		var expiredEntries int64
+		var expiredBytes int64
+		var liveBytes int64
+		for k, entry := range sc.entries {
+			size := signatureEntryBytes(k, entry.Signature)
+			if now.Sub(entry.Timestamp) > ttl {
+				delete(sc.entries, k)
+				expiredEntries++
+				expiredBytes += size
+				continue
+			}
+			liveBytes += size
+			candidates = append(candidates, evictCandidate{
+				groupKey:  key,
+				sc:        sc,
+				textHash:  k,
+				timestamp: entry.Timestamp,
+				size:      size,
+			})
+		}
+		if expiredEntries > 0 {
+			addClampedAtomicInt64(&signatureCacheTotalEntries, -expiredEntries)
+			addClampedAtomicInt64(&signatureCacheTotalBytes, -expiredBytes)
+		}
+		if len(sc.entries) == 0 {
+			sc.deleted = true
+			sc.entries = nil
+			sc.peakLen = 0
+			sc.totalBytes = 0
+			signatureCache.CompareAndDelete(key, sc)
+			sc.mu.Unlock()
+			return true
+		}
+		sc.totalBytes = liveBytes
+		if expiredEntries > 0 {
+			sc.compactLocked()
+		}
+		observedEntries += int64(len(sc.entries))
+		observedBytes += liveBytes
+		sc.mu.Unlock()
+		return true
+	})
+
+	overEntries = maxEntries > 0 && observedEntries > maxEntries
+	overBytes = maxBytes > 0 && observedBytes > maxBytes
+	if !overEntries && !overBytes {
+		return
+	}
+
+	targetEntries := maxEntries
+	if overEntries {
+		targetEntries = maxEntries - maxEntries/10
+		if targetEntries < 1 {
+			targetEntries = 1
+		}
+	}
+	targetBytes := maxBytes
+	if overBytes {
+		targetBytes = maxBytes - maxBytes/10
+		if targetBytes < 1 {
+			targetBytes = 1
+		}
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].timestamp.Before(candidates[j].timestamp)
+	})
+
+	type groupVictims struct {
+		groupKey any
+		hashes   []string
+	}
+	byGroup := make(map[*groupCache]*groupVictims)
+	remainingEntries := observedEntries
+	remainingBytes := observedBytes
+	for _, cand := range candidates {
+		needMoreEntries := maxEntries > 0 && remainingEntries > targetEntries
+		needMoreBytes := maxBytes > 0 && remainingBytes > targetBytes
+		if !needMoreEntries && !needMoreBytes {
+			break
+		}
+		// Keep the newest entry when it alone fits within the configured caps.
+		if remainingEntries <= 1 && (maxEntries <= 0 || 1 <= maxEntries) && (maxBytes <= 0 || remainingBytes <= maxBytes) {
+			break
+		}
+		gv, ok := byGroup[cand.sc]
+		if !ok {
+			gv = &groupVictims{groupKey: cand.groupKey}
+			byGroup[cand.sc] = gv
+		}
+		gv.hashes = append(gv.hashes, cand.textHash)
+		remainingEntries--
+		remainingBytes -= cand.size
+	}
+
+	for sc, gv := range byGroup {
+		sc.mu.Lock()
+		if sc.deleted {
+			sc.mu.Unlock()
+			continue
+		}
+		var removedEntries int64
+		var removedBytes int64
+		for _, textHash := range gv.hashes {
+			if entry, exists := sc.entries[textHash]; exists {
+				size := signatureEntryBytes(textHash, entry.Signature)
+				delete(sc.entries, textHash)
+				removedEntries++
+				removedBytes += size
+			}
+		}
+		if removedEntries > 0 {
+			sc.totalBytes -= removedBytes
+			if sc.totalBytes < 0 {
+				sc.totalBytes = 0
+			}
+			addClampedAtomicInt64(&signatureCacheTotalEntries, -removedEntries)
+			addClampedAtomicInt64(&signatureCacheTotalBytes, -removedBytes)
+		}
+		if len(sc.entries) == 0 && !sc.deleted {
+			sc.deleted = true
+			sc.entries = nil
+			sc.peakLen = 0
+			sc.totalBytes = 0
+			signatureCache.CompareAndDelete(gv.groupKey, sc)
+		} else if removedEntries > 0 {
+			sc.compactLocked()
+		}
+		sc.mu.Unlock()
+	}
 }
 
 // CacheSignature stores a thinking signature for a given model group and text.
@@ -201,6 +459,11 @@ func CacheSignatureBestEffort(ctx context.Context, modelName, text, signature st
 	groupKey := signatureCacheGroupKey(modelName, scope)
 	textHash := hashText(text)
 	clonedSignature := strings.Clone(signature)
+	newSize := signatureEntryBytes(textHash, clonedSignature)
+	if maxBytes := int64(signatureCacheMaxBytes); maxBytes > 0 && newSize > maxBytes {
+		return false
+	}
+	now := signatureCacheNow()
 	for {
 		sc := getOrCreateGroupCache(groupKey)
 		sc.mu.Lock()
@@ -208,11 +471,34 @@ func CacheSignatureBestEffort(ctx context.Context, modelName, text, signature st
 			sc.mu.Unlock()
 			continue
 		}
-		sc.entries[textHash] = SignatureEntry{
-			Signature: clonedSignature,
-			Timestamp: time.Now(),
+		if old, exists := sc.entries[textHash]; exists {
+			deltaBytes := newSize - signatureEntryBytes(textHash, old.Signature)
+			sc.entries[textHash] = SignatureEntry{
+				Signature: clonedSignature,
+				Timestamp: now,
+			}
+			sc.totalBytes += deltaBytes
+			if sc.totalBytes < 0 {
+				sc.totalBytes = 0
+			}
+			addClampedAtomicInt64(&signatureCacheTotalBytes, deltaBytes)
+		} else {
+			sc.entries[textHash] = SignatureEntry{
+				Signature: clonedSignature,
+				Timestamp: now,
+			}
+			sc.totalBytes += newSize
+			if len(sc.entries) > sc.peakLen {
+				sc.peakLen = len(sc.entries)
+			}
+			signatureCacheTotalEntries.Add(1)
+			signatureCacheTotalBytes.Add(newSize)
 		}
 		sc.mu.Unlock()
+		if (signatureCacheMaxEntries > 0 && signatureCacheTotalEntries.Load() > int64(signatureCacheMaxEntries)) ||
+			(signatureCacheMaxBytes > 0 && signatureCacheTotalBytes.Load() > int64(signatureCacheMaxBytes)) {
+			evictSignatureCacheIfNeeded()
+		}
 		return true
 	}
 }
@@ -281,7 +567,7 @@ func getCachedSignatureRequired(ctx context.Context, modelName, text string, all
 
 	textHash := hashText(text)
 
-	now := time.Now()
+	now := signatureCacheNow()
 
 	sc.mu.Lock()
 	entry, exists := sc.entries[textHash]
@@ -293,7 +579,23 @@ func getCachedSignatureRequired(ctx context.Context, modelName, text string, all
 		return "", nil
 	}
 	if now.Sub(entry.Timestamp) > ThoughtSignatureTTL() {
+		removedSize := signatureEntryBytes(textHash, entry.Signature)
 		delete(sc.entries, textHash)
+		sc.totalBytes -= removedSize
+		if sc.totalBytes < 0 {
+			sc.totalBytes = 0
+		}
+		addClampedAtomicInt64(&signatureCacheTotalEntries, -1)
+		addClampedAtomicInt64(&signatureCacheTotalBytes, -removedSize)
+		if len(sc.entries) == 0 && !sc.deleted {
+			sc.deleted = true
+			sc.entries = nil
+			sc.peakLen = 0
+			sc.totalBytes = 0
+			signatureCache.CompareAndDelete(groupKey, sc)
+		} else {
+			sc.compactLocked()
+		}
 		sc.mu.Unlock()
 		if modelGroup == "gemini" {
 			return "skip_thought_signature_validator", nil
@@ -311,18 +613,38 @@ func getCachedSignatureRequired(ctx context.Context, modelName, text string, all
 
 // ClearSignatureCache clears signature cache for a specific model group or all groups.
 func ClearSignatureCache(modelName string) {
-	if modelName == "" {
-		signatureCache.Range(func(key, _ any) bool {
+	deleteGroup := func(key, value any) {
+		sc, ok := value.(*groupCache)
+		if !ok {
 			signatureCache.Delete(key)
+			return
+		}
+		sc.mu.Lock()
+		if !sc.deleted {
+			removedEntries := int64(len(sc.entries))
+			removedBytes := sc.totalBytes
+			sc.deleted = true
+			sc.entries = nil
+			sc.peakLen = 0
+			sc.totalBytes = 0
+			signatureCache.CompareAndDelete(key, sc)
+			addClampedAtomicInt64(&signatureCacheTotalEntries, -removedEntries)
+			addClampedAtomicInt64(&signatureCacheTotalBytes, -removedBytes)
+		}
+		sc.mu.Unlock()
+	}
+	if modelName == "" {
+		signatureCache.Range(func(key, value any) bool {
+			deleteGroup(key, value)
 			return true
 		})
 		return
 	}
 	groupKey := GetModelGroup(modelName)
-	signatureCache.Range(func(key, _ any) bool {
+	signatureCache.Range(func(key, value any) bool {
 		cacheKey, ok := key.(string)
 		if ok && (cacheKey == groupKey || strings.HasSuffix(cacheKey, "\x00"+groupKey)) {
-			signatureCache.Delete(key)
+			deleteGroup(key, value)
 		}
 		return true
 	})
@@ -352,9 +674,29 @@ func DeleteCachedSignatureRequired(ctx context.Context, modelName, text string) 
 	}
 	sc := val.(*groupCache)
 	sc.mu.Lock()
-	delete(sc.entries, textHash)
-	if len(sc.entries) == 0 && !sc.deleted {
+	if entry, exists := sc.entries[textHash]; exists {
+		removedSize := signatureEntryBytes(textHash, entry.Signature)
+		delete(sc.entries, textHash)
+		sc.totalBytes -= removedSize
+		if sc.totalBytes < 0 {
+			sc.totalBytes = 0
+		}
+		addClampedAtomicInt64(&signatureCacheTotalEntries, -1)
+		addClampedAtomicInt64(&signatureCacheTotalBytes, -removedSize)
+		if len(sc.entries) == 0 && !sc.deleted {
+			sc.deleted = true
+			sc.entries = nil
+			sc.peakLen = 0
+			sc.totalBytes = 0
+			signatureCache.CompareAndDelete(groupKey, sc)
+		} else {
+			sc.compactLocked()
+		}
+	} else if len(sc.entries) == 0 && !sc.deleted {
 		sc.deleted = true
+		sc.entries = nil
+		sc.peakLen = 0
+		sc.totalBytes = 0
 		signatureCache.CompareAndDelete(groupKey, sc)
 	}
 	sc.mu.Unlock()
