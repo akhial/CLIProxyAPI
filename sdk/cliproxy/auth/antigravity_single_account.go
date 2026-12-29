@@ -579,8 +579,8 @@ func (m *Manager) antigravityBackAt(ctx context.Context, model string, now time.
 		if long, next := m.hasLongQuotaCooldown(current, model, now); long && usesAntigravitySharedPool(current, m.antigravitySingleAccountModel(current, model)) {
 			switchUntil = laterTime(switchUntil, next.Add(-antigravitySingleAccountWaitForReset))
 		}
-		if m.antigravityLacksModel(current, strings.TrimSpace(model)) {
-			backAt = time.Time{}
+		if m.antigravityLacksModel(current, strings.TrimSpace(model)) || subscriptionEnded(current, backAt) {
+			backAt = time.Time{} // it will not serve model then
 		}
 	}
 	for _, auth := range auths {
