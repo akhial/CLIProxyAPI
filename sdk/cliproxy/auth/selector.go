@@ -1956,7 +1956,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	defer func() {
 		// Bound picks skip the ranking, so record them here.
 		if selected != nil && errPick == nil && !countTokens {
-			selectorResetBoost(s.fallback).noteOpus(selected.ID, weightedSelectorStateModel(ctx, model))
+			selectorResetBoost(s.fallback).noteOpus(selected.ID, sessionMetadataString(opts.Metadata, cliproxyexecutor.CanonicalSessionIDMetadataKey), weightedSelectorStateModel(ctx, model))
 		}
 	}()
 	if countTokens {
@@ -4210,9 +4210,11 @@ func (s *SessionAffinitySelector) onResultWithExplicitBinding(res Result) (*expl
 		// keep the session bound to its original credential.
 		return nil, false
 	}
-	// A failure leaves the mark alone, as another session may still be on the account.
-	if res.Success {
-		selectorResetBoost(s.fallback).noteOpus(res.AuthID, nsModel)
+	canonicalID := sessionMetadataString(res.Options.Metadata, cliproxyexecutor.CanonicalSessionIDMetadataKey)
+	if boost := selectorResetBoost(s.fallback); res.Success {
+		boost.noteOpus(res.AuthID, canonicalID, nsModel)
+	} else {
+		boost.releaseOpus(res.AuthID, canonicalID, nsModel)
 	}
 
 	if !res.Success && isHomeLCPPreserveCrossAccountPinMetadata(res.Options.Metadata) {
