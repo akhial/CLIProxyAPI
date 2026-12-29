@@ -382,7 +382,11 @@ Older images stay local until pruned, so rolling back the image is instant.
     an Antigravity account in single-account mode, it treats the reset as pool-wide
     (`ResetAntigravityQuotaPool`): lifting quota cooldowns and dropping stale
     weekly/5-hour hints (and cached collector windows) on all Antigravity accounts
-    without polling inactive ones.
+    without polling inactive ones. An inactive account still marked as out of quota
+    has its quota read once its last sample is 3 hours old
+    (`quota_history_antigravity_recovery.go`), and is available again as soon as it
+    has some left, not only at its weekly reset. This read does not wait for the
+    active account to go idle, a deliberate exception to the isolation above.
   - A 403 TOS_VIOLATION or a revoked grant on any account, from a request or a token
     refresh, stops all Antigravity requests (503 `antigravity_halted`) until the proxy
     restarts.

@@ -270,8 +270,28 @@ func (m *Manager) AntigravityQuotaRecheckDue(authID string) bool {
 	return m.pickNextAntigravityAccount(auths, current, lastModel, now) == ""
 }
 
+// AntigravityRecoveryCheckDue reports whether authID is an inactive account still
+// marked as out of quota. An early reset on it goes unseen, as inactive accounts are
+// not polled, so the collector reads its quota now and then.
+func (m *Manager) AntigravityRecoveryCheckDue(authID string) bool {
+	if !m.antigravitySingleAccountEnabled() || authID == "" {
+		return false
+	}
+	g := &m.antigravityGuard
+	g.mu.Lock()
+	eligible := g.halted == "" && g.active != authID
+	g.mu.Unlock()
+	if !eligible {
+		return false
+	}
+	now := time.Now()
+	auth := findEnabledAuth(m.antigravityAuths(), authID)
+	return auth != nil && (hasQuotaCooldown(auth, now) || antigravityQuotaHintExhausted(authID, now))
+}
+
 // RefreshAntigravityForQuotaRecheck refreshes an expired token on the active
-// account via the manager's refresh path so a cooldown recheck can poll it.
+// account, or on one due for a recovery check, via the manager's refresh path so
+// the collector can poll it.
 func (m *Manager) RefreshAntigravityForQuotaRecheck(ctx context.Context, auth *Auth) (string, error) {
 	if !m.antigravitySingleAccountEnabled() || auth == nil ||
 		canonicalSchedulingProvider(executorKeyFromAuth(auth)) != "antigravity" || isAuthDisabled(auth) {
@@ -281,8 +301,8 @@ func (m *Manager) RefreshAntigravityForQuotaRecheck(ctx context.Context, auth *A
 	g.mu.Lock()
 	allowed := g.halted == "" && g.active == auth.ID
 	g.mu.Unlock()
-	if !allowed {
-		return "", errors.New("antigravity account is not active")
+	if !allowed && !m.AntigravityRecoveryCheckDue(auth.ID) {
+		return "", errors.New("antigravity account is neither active nor due for a recovery check")
 	}
 	refreshed, errRefresh := m.refreshAuthForRequestAtEpoch(ctx, auth.ID, "", auth.RegistrationEpoch)
 	if errRefresh != nil {

@@ -553,6 +553,20 @@ func TestAntigravitySingleAccount_RefreshForQuotaRecheck(t *testing.T) {
 	if token != "fresh-"+active || !slices.Equal(refreshedIDs, []string{active}) {
 		t.Fatalf("token = %q, refreshed = %v; want fresh-%s, [%s]", token, refreshedIDs, active, active)
 	}
+
+	// Once out of quota the inactive account may be refreshed too, but not after a halt.
+	putAuthInQuotaCooldown(manager, inactive, 5*time.Hour)
+	inactiveAuth, _ = manager.GetByID(inactive)
+	if !manager.AntigravityRecoveryCheckDue(inactive) || manager.AntigravityRecoveryCheckDue(active) {
+		t.Fatal("recovery check due: want only the exhausted inactive account")
+	}
+	if token, err = manager.RefreshAntigravityForQuotaRecheck(context.Background(), inactiveAuth); err != nil || token != "fresh-"+inactive {
+		t.Fatalf("refresh of exhausted inactive account = %q, %v; want fresh-%s", token, err, inactive)
+	}
+	manager.antigravityGuard.halted = active
+	if manager.AntigravityRecoveryCheckDue(inactive) {
+		t.Fatal("recovery check due after a halt")
+	}
 }
 
 func TestAntigravitySingleAccount_QuotaPollRenewsLastUsed(t *testing.T) {

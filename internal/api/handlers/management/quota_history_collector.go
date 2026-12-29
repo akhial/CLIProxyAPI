@@ -658,7 +658,8 @@ func (c *quotaHistoryCollector) collect(ctx context.Context, auth *coreauth.Auth
 // prepareAntigravityPoll gates an Antigravity poll so idle accounts are not
 // woken: background polls need an unexpired cached token plus new inference
 // activity (or one baseline), except a single-account cooldown recheck on the
-// active account which may refresh via the manager. Returns the token to use
+// active account and the recovery checks of exhausted inactive ones, which may
+// refresh via the manager. Returns the token to use
 // (empty on manual pollNow), an optional completion callback, and whether to poll.
 func (c *quotaHistoryCollector) prepareAntigravityPoll(ctx context.Context, auth *coreauth.Auth, state *quotaHistoryAuthState, now time.Time, pollNow bool) (string, func(), bool) {
 	mgr := c.antigravityManager()
@@ -669,6 +670,9 @@ func (c *quotaHistoryCollector) prepareAntigravityPoll(ctx context.Context, auth
 			done = func() { mgr.NoteAntigravityQuotaPollDone(auth.ID) }
 		}
 		return "", done, true
+	}
+	if mgr != nil && now.Sub(state.lastSample) >= antigravityRecoveryCheckInterval && mgr.AntigravityRecoveryCheckDue(auth.ID) {
+		return c.prepareAntigravityRecoveryCheck(ctx, mgr, auth, state, now)
 	}
 	// Check the poll schedule before touching guard state or refreshing tokens.
 	if !state.scheduledPollAt.IsZero() {
