@@ -143,9 +143,9 @@ func TestOpusReserveIdleAccountTakesOneSession(t *testing.T) {
 	clock.Advance(5 * time.Minute)
 	pick("four", "a", false)
 	pick("five", "c", false)
-	// A failure that moves the session away reopens the account.
+	// One session's failure must not hide another's activity.
 	s.OnResult(Result{AuthID: "a", Provider: "claude", Model: reserveTestModel, Error: &Error{HTTPStatus: 503}})
-	pick("retry", "a", false)
+	pick("after failure", "c", false)
 	// A reply keeps it busy from when it finishes.
 	clock.Advance(14 * time.Minute)
 	s.OnResult(Result{AuthID: "a", Provider: "claude", Model: reserveTestModel, Success: true})

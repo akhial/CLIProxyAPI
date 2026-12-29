@@ -4210,10 +4210,9 @@ func (s *SessionAffinitySelector) onResultWithExplicitBinding(res Result) (*expl
 		// keep the session bound to its original credential.
 		return nil, false
 	}
-	if boost := selectorResetBoost(s.fallback); res.Success {
-		boost.noteOpus(res.AuthID, nsModel)
-	} else {
-		boost.releaseOpus(res.AuthID, nsModel)
+	// A failure leaves the mark alone, as another session may still be on the account.
+	if res.Success {
+		selectorResetBoost(s.fallback).noteOpus(res.AuthID, nsModel)
 	}
 
 	if !res.Success && isHomeLCPPreserveCrossAccountPinMetadata(res.Options.Metadata) {

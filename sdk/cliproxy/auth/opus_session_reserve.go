@@ -41,13 +41,6 @@ func (b *weeklyResetBoost) noteOpus(authID, model string) {
 	}
 }
 
-// releaseOpus reopens authID after a failed Opus request moved its session away.
-func (b *weeklyResetBoost) releaseOpus(authID, model string) {
-	if b.reserveOpus(model) {
-		b.opusActivity.last.delete(authID)
-	}
-}
-
 // opusIdle reports whether auth had no Opus request within opusReserveIdleAfter.
 func (b *weeklyResetBoost) opusIdle(auth *Auth, now time.Time) bool {
 	last, _, ok := b.opusActivity.last.get(auth.ID)
