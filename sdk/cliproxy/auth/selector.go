@@ -1952,7 +1952,14 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
 	// Local bindings complete inside Pick; failed selections release speculative credit.
 	defer func() { reservation.finish(selected != nil && errPick == nil) }()
 	entry := selectorLogEntry(ctx)
-	if isCountTokensOperationMetadata(opts.Metadata) {
+	countTokens := isCountTokensOperationMetadata(opts.Metadata)
+	defer func() {
+		// Counting tokens spends no quota, so it does not make an account busy.
+		if selected != nil && errPick == nil && !countTokens {
+			selectorResetBoost(s.fallback).notePick(selected.ID)
+		}
+	}()
+	if countTokens {
 		now := time.Now()
 		availabilityCandidates := auths
 		if _, weighted := s.fallback.(*WeightedRoundRobinSelector); weighted {

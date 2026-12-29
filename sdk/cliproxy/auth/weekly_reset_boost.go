@@ -108,6 +108,8 @@ type weeklyResetBoost struct {
 	// fableResetTarget concentrates Fable on one credential with a Fable reset.
 	fableResetTarget   bool
 	opusSessionReserve bool
+	// lastPicked holds when a request last went to each credential, for the Opus reserve.
+	lastPicked *quotaHintRegistry[time.Time]
 }
 
 // selectorResetBoost returns the weekly-reset boost of a weighted selector, if any.
@@ -618,6 +620,7 @@ var (
 	defaultWeeklyQuotaHints  = &quotaHintRegistry[WeeklyQuota]{}
 	defaultSessionQuotaHints = &quotaHintRegistry[SessionQuota]{}
 	defaultRoutingStats      = &quotaHintRegistry[RoutingStats]{}
+	defaultLastPicked        = &quotaHintRegistry[time.Time]{}
 )
 
 // SetWeeklyQuotaHint records a credential's weekly window as observed by a source

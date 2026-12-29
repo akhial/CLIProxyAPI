@@ -28,6 +28,7 @@ func newWeeklyResetTestBoost() (*weeklyResetBoost, *weeklyResetTestClock) {
 		sessionHints:  &quotaHintRegistry[SessionQuota]{},
 		stats:         &quotaHintRegistry[RoutingStats]{},
 		generalResets: &quotaHintRegistry[time.Time]{},
+		lastPicked:    &quotaHintRegistry[time.Time]{},
 	}, clock
 }
 

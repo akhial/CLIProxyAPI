@@ -462,7 +462,9 @@ Older images stay local until pruned, so rolling back the image is instant.
     bindings while existing sessions stay on eligible accounts. Failover and
     the Fable target's protected capacity still apply. Within the eligible
     priority tier the router skips accounts with at most five weekly percentage
-    points available to Opus when another has known headroom. In the last five
+    points available to Opus when another has known headroom. The reserve only
+    protects live sessions, so an account with quota left that got no request
+    for 15 minutes takes a new one, which closes it again. In the last five
     hours it reserves `5 × (hours left / 5)²` points, using the real weekly
     reset, earlier grant expiry, or subscription end. A ranking adjustment
     for traffic or a five-hour usage window does not change that deadline.

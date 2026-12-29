@@ -192,10 +192,13 @@ func TestOpusReserveConfigAndReload(t *testing.T) {
 		coreauth.SetWeeklyQuotaHint(pool[i].ID, coreauth.WeeklyQuota{ResetAt: now.Add(time.Duration(i+1) * 24 * time.Hour), UsedPercent: p}, now)
 	}
 	for i, s := range []coreauth.Selector{a, b} {
-		opts := cliproxyexecutor.Options{OriginalRequest: []byte(`{"session_id":"reserve-check"}`)}
-		got, err := s.Pick(context.Background(), "claude", "claude-opus-5-6", opts, pool)
-		if err != nil || got == nil || got.ID != pool[i].ID {
-			t.Fatalf("reserve=%d, got %v, %v", i, got, err)
+		// The first session goes to the draining account either way. The reserve keeps the second off.
+		for session, want := range []int{0, i} {
+			opts := cliproxyexecutor.Options{OriginalRequest: []byte(fmt.Sprintf(`{"session_id":"reserve-check-%d"}`, session))}
+			got, err := s.Pick(context.Background(), "claude", "claude-opus-5-6", opts, pool)
+			if err != nil || got == nil || got.ID != pool[want].ID {
+				t.Fatalf("reserve=%d session=%d, got %v, %v", i, session, got, err)
+			}
 		}
 	}
 	cfg.Routing.SessionAffinity = false
