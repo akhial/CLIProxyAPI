@@ -10,7 +10,7 @@ import (
 
 // antigravityRecoveryCheckInterval is how old the last sample of an exhausted inactive
 // Antigravity account must be before its quota is read again.
-const antigravityRecoveryCheckInterval = 3 * time.Hour
+const antigravityRecoveryCheckInterval = 6 * time.Hour
 
 // prepareAntigravityRecoveryCheck returns the token to read the quota of an inactive
 // account marked as out of quota, and a callback that makes the account available again

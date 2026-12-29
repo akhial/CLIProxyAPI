@@ -383,7 +383,7 @@ Older images stay local until pruned, so rolling back the image is instant.
     (`ResetAntigravityQuotaPool`): lifting quota cooldowns and dropping stale
     weekly/5-hour hints (and cached collector windows) on all Antigravity accounts
     without polling inactive ones. An inactive account still marked as out of quota
-    has its quota read once its last sample is 3 hours old
+    has its quota read once its last sample is 6 hours old
     (`quota_history_antigravity_recovery.go`), and is available again as soon as it
     has some left, not only at its weekly reset. This read does not wait for the
     active account to go idle, a deliberate exception to the isolation above.

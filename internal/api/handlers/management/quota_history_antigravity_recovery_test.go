@@ -12,7 +12,7 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
-// An exhausted inactive account whose early reset nobody saw is read every 3 hours and
+// An exhausted inactive account whose early reset nobody saw is read every 6 hours and
 // becomes available once it has quota, long before its scheduled weekly reset.
 func TestQuotaHistoryCollector_AntigravityRecoveryCheck(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
@@ -54,12 +54,12 @@ func TestQuotaHistoryCollector_AntigravityRecoveryCheck(t *testing.T) {
 			t.Fatalf("%s: blocked = %v, want %v", name, blocked, wantBlocked)
 		}
 	}
-	step("too soon", time.Hour, http.StatusOK, 1, 0, true)
-	step("still exhausted", 2*time.Hour, http.StatusOK, 0, 1, true)
-	step("waits for the interval", time.Hour, http.StatusOK, 1, 1, true)
-	step("failed read", 2*time.Hour, http.StatusServiceUnavailable, 0, 2, true)
+	step("too soon", 5*time.Hour, http.StatusOK, 1, 0, true)
+	step("still exhausted", time.Hour, http.StatusOK, 0, 1, true)
+	step("waits for the interval", 5*time.Hour, http.StatusOK, 1, 1, true)
+	step("failed read", time.Hour, http.StatusServiceUnavailable, 0, 2, true)
 	step("has quota", 3*time.Hour, http.StatusOK, 1, 3, false)
-	step("no longer checked", 4*time.Hour, http.StatusOK, 1, 3, false)
+	step("no longer checked", 7*time.Hour, http.StatusOK, 1, 3, false)
 	if len(exec.refreshedIDs) == 0 {
 		t.Fatal("expired token of the idle account was not refreshed")
 	}
