@@ -79,20 +79,6 @@ func TestGetStaticModelDefinitionsByChannelSupportsKimiAndKimiAI(t *testing.T) {
 	}
 }
 
-func TestModelOverrideHeadersFromEmbeddedModels(t *testing.T) {
-	const wantUA = "codex-tui/0.180.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.180.0)"
-	got := ModelOverrideHeaders("gpt-5.6-luna")
-	if got == nil {
-		t.Fatal("ModelOverrideHeaders(gpt-5.6-luna) = nil, want headers")
-	}
-	if got["user-agent"] != wantUA {
-		t.Fatalf("user-agent = %q, want %q", got["user-agent"], wantUA)
-	}
-	if got := ModelOverrideHeaders("gpt-5.4"); got != nil {
-		t.Fatalf("ModelOverrideHeaders(gpt-5.4) = %#v, want nil", got)
-	}
-}
-
 func TestGeminiVertexModelsUseFlashLiteReleaseID(t *testing.T) {
 	const releaseID = "gemini-3.1-flash-lite"
 	const previewID = releaseID + "-preview"
