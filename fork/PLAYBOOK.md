@@ -212,7 +212,8 @@ Backend:
 | `sdk/auth/antigravity_models.go`, `sdk/cliproxy/auth/antigravity_model_enums.go`, `sdk/cliproxy/antigravity_models.go`, `internal/runtime/executor/antigravity_executor_request.go`, `antigravity_executor_execute.go` (ACP image generation & gateway catalog) | `AntigravityTieredModelConfig.ImageGeneration` carries the catalog's `imageGenerationModelIds` through parsing, persistence, snapshots and both converters. `antigravityModelsAndCandidatesForHintsWithConfig` calls `appendAntigravityACPFallbackModels` right after `publication.BuildAntigravityCatalog` (which applies the OAuth aliases since v8.1.39); it publishes each fallback through `publication.ApplyOAuthAliases`. `prepareAntigravityRequest` passes each credential's model (with `req.Model`, `baseModel`, and `source`) through `helps.SelectAntigravityACPCatalogModel`, which also keeps gateway-mode suffixed Gemini variants (such as `gemini-helium-xhigh`) at their true catalog `thinkingLevel` instead of downgrading via `thinkingBudget` fallback. `Execute` keeps ACP image requests (`helps.IsAntigravityACPImageRequest`) off `executeClaudeNonStream` and skips their thinking. In `buildRequestForModelDocRouted`, `acpMeta.IsImage` strips the output limit like a title and keeps the agent key order (`isAntigravityOrderedRequestType` includes `image_gen`); `geminiToAntigravityDocForAuthWithACP` treats it as an image model and does not promote ACP requests to `custom_agent`. |
 | `internal/runtime/executor/antigravity_executor_auth.go` (#17) | `antigravityNeedsAccessTokenRefresh` also refreshes a token a 401 rejected (`auth.RejectedAccessToken`), ahead of upstream's `AntigravityRequestTokenReady`. |
 | `internal/misc/antigravity_version.go`, `antigravity_version_test.go`, `sdk/auth/antigravity_models.go` (#21) | Service User-Agents use the agy CLI form (`antigravityServiceUserAgent`, darwin/arm64 by default) instead of upstream's Hub one, so upstream's Hub User-Agent tests are dropped for `TestAntigravityServiceUserAgentsUseCLIForm`; keep upstream's `antigravityFallbackVersion` bumps. Antigravity transports offer ALPN `http/1.1` (`misc.AntigravityNextProtos`) through `configureAntigravityHTTP11Transport`; since v8.1.24 the OAuth refresh client is upstream's `sdkauth.AntigravityOAuthClient`, which uses it. |
-| `internal/runtime/executor/antigravity_executor_credits.go` | `newAntigravityStatusErrWithHeaders` marks `http.StatusNotFound` as `requestScoped = true` so transient Cloud Code 404s do not trigger a 12-hour model cooldown (explicit `model_not_found` errors still cool down via `isExplicitModelNotFoundError`). |
+| `internal/runtime/executor/antigravity_executor_credits.go` | `newAntigravityStatusErrWithHeaders` marks `http.StatusNotFound` as `requestScoped = true` so transient Cloud Code 404s do not trigger a 12-hour model cooldown (explicit `model_not_found` errors still cool down via `isExplicitModelNotFoundError`). Since v8.1.44 upstream has its own 404 branch there: set `requestScoped` inside it (a second `else if` further down never runs). The fork keeps upstream's retry on the same account and skips its escalating backoff (30 s to 12 h) with `!errStatus.requestScoped` in `applyAntigravityUpstreamError`; `TestAntigravityTransientNotFoundRetriesWithoutBackoff` pins both. |
+| `claude_executor_stream.go`, `antigravity_executor_stream.go`, `gemini_executor.go`, `gemini_vertex_executor.go`, `aistudio_executor.go` in `internal/runtime/executor/` (#41) | `ExecuteStream` sets `req`, `opts`, the bodies and `httpResp` to nil before the stream goroutine starts. New upstream code inside that goroutine must use the values saved just above it (`reqModel`, `respRequestID`, `respStatusCode`, `aliasPayload`, `translateOriginalReq`, `translateBody`, …): it still compiles with the cleared ones, then panics or reads nothing. |
 | `internal/api/handlers/management/auth_files_fields.go`, `sdk/auth/manager.go`, `sdk/auth/codex_device.go`, `internal/auth/codex/filename.go` (#29) | `saveTokenRecord` and `Manager.Login` look up superseded Codex credentials with `FindMatchingLegacyCodexCredentials` (fork's `sdk/auth/codex_legacy.go`) next to upstream's legacy Claude/xAI lookups, merge their metadata into the new record, and delete them once it is saved. `buildAuthRecord` keeps `account_id` in the metadata. `filename.go` adds `AccountIDHash`, `IsRecognizedCredentialFileName` and `ParseHashedCredentialIdentity`. In `api_tools.go`, `APICall` also requests a quota-history poll after a Codex usage read or reset claim. |
 
 UI:
@@ -259,6 +260,10 @@ change, re-check the fork feature that depends on them:
   their own client and sends `X-Aicode-Account-Track`; the collector does the same
   (`resolveTokenForAuthWithOptions(…, true)`, `applyQuotaHistoryAccountTrack`). Mirror
   later changes to the v8 path there.
+- **Management routes**: v8.2.0 removed the built-in `/v0/management` routes (404 without
+  authentication). T3 Code's usage panel reads accounts, models and usage from baghdad every 5
+  minutes: it tries v0 first and uses the v8 routes on a 404. Its usage reads now go through the v8
+  `api-call`, so each one also requests a quota-history poll (`RequestQuotaHistoryPoll`).
 - **Provider usage APIs**: if upstream changes `CLAUDE_USAGE_URL`, `CODEX_USAGE_URL`
   or their headers in the UI's `src/utils/quota/constants.ts`, mirror that in
   `quota_history_collector.go`.
@@ -549,6 +554,18 @@ Older images stay local until pruned, so rolling back the image is instant.
   `TestResponsesWebsocketLocalPrewarmAfterWSSwitchToPluginRoute/re-subscribes_upstream_disconnect_watcher…`
   flakes on unmodified upstream too (close code 1006 instead of 1009), mostly under load or
   low `GOMAXPROCS` (`-cpu=1,2,4` reproduces it); the package retry covers it.
+- Since v8.1.42, upstream's `internal/runtime/executor` test
+  `TestClaudeIssue9432_HeaderlessStreamingCommitsBeforeTerminalEvent` also flakes on unmodified
+  upstream under load (`expected cc_prev_req=req_term_2, got ""`); the package retry covers it.
+- v8.2.0 pins Codex client 0.180.0 in `TestModelOverrideHeadersFromEmbeddedModels` and
+  `TestApplyModelHeaderOverridesFromModelConfig` while `models.json` still says 0.154.0, so both
+  fail on unmodified upstream. The `test(codex): drop upstream tests …` commit deletes them; drop
+  that commit once upstream's `models.json` has the version the tests expect.
+- Many upstream tests sync small files to disk and give up after 5 s, and `TMPDIR` on baghdad is on
+  the busy `/srv/work` disk. Put test temp files in memory and keep build files on disk:
+  `mkdir -p /dev/shm/cpa-verify && GOTMPDIR=<dir on disk> TMPDIR=/dev/shm/cpa-verify fork/verify.sh . <tag>`.
+  OAuth login tests in `internal/api/handlers/management` (`timed out waiting for oauth session`) then
+  stop flaking, and `TestClaudeThreadCallerProfileSurvivesMissingCache` takes 1 s instead of minutes.
 - Under heavy host load (another build running), upstream's timing tests can time out:
   `internal/watcher` (config-reload debounce; the fork doesn't touch the package) and
   `internal/api/handlers/management` (OAuth session and plugin config-reload waits).
